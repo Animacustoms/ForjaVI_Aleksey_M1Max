@@ -350,9 +350,12 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 #[cfg(windows)]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     let own = pc_format(resource(this).desc.format);
-    let host = host_resource(this)?;
+    let host = host_copy(this)?;
+    if host.promoted_from == Some(own) {
+        return None;
+    }
     // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    let format = unsafe { host.texture.GetDesc() }.Format.0 as u32;
     (format != own).then_some(own)
 }
 
@@ -907,6 +910,8 @@ pub(crate) struct HostTexture {
     /// Formats views may take besides the texture's own family: the host
     /// took them as castable formats when it made the texture.
     pub(crate) castable: Vec<u32>,
+    /// Original packed encoding when the host renders these texels as RGBA8.
+    pub(crate) promoted_from: Option<u32>,
     /// A host copy or resolve wrote it: its contents are the host's, not
     /// title memory's (`crate::texture`).
     pub(crate) host_written: std::sync::atomic::AtomicBool,
@@ -964,6 +969,7 @@ impl HostTexture {
             texture,
             state: state.into(),
             castable,
+            promoted_from: None,
             host_written: false.into(),
             gpu_written: false.into(),
             heap_writable: false.into(),
@@ -1279,13 +1285,11 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     if d.flags & DEPTH != 0 {
         d.flags &= !UNORDERED;
     }
-    const RENDER_TARGET: u32 = 1;
     d.format = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
         target_format(d.format)
     } else {
         pc_format(d.format)
     };
-    const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
     {
@@ -1299,9 +1303,13 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     Some(d)
 }
 
+#[cfg(windows)]
+const RENDER_TARGET: u32 = 1;
 const DEPTH: u32 = 2;
 #[cfg(windows)]
 const UNORDERED: u32 = 4;
+#[cfg(windows)]
+const DENY_SHADER_RESOURCE: u32 = 8;
 /// Render target, depth, unordered access: what a host texture allows.
 #[cfg(windows)]
 const USES: u32 = 0x7;
@@ -1404,12 +1412,13 @@ fn shared_texture(
     clear: *const c_void,
 ) -> Option<std::sync::Arc<HostTexture>> {
     let d = host_desc(desc)?;
+    let title_format = pc_format(desc.format);
     let key = memory_key(address, desc);
     let mut map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(Default::default);
     let live = key.and_then(|k| map.get(&k)?.upgrade());
     if let Some(t) = &live
-        && takes(t, &d)
+        && takes(t, &d, title_format)
     {
         SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(host) = crate::host::host() {
@@ -1428,7 +1437,9 @@ fn shared_texture(
     if let Some(k) = key {
         let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
         for r in at.get(&address).into_iter().flatten().map(|&r| resource(r as This)) {
-            if memory_key(address, &r.desc) == Some(k) {
+            if memory_key(address, &r.desc) == Some(k)
+                && (!PACKED_16.contains(&title_format) || pc_format(r.desc.format) == title_format)
+            {
                 d.flags |= host_desc(&r.desc).map_or(0, |h| h.flags & USES);
             }
         }
@@ -1436,7 +1447,14 @@ fn shared_texture(
     // shortcut: title textures of a replaced host texture keep it (placed
     // views move to the new one, `texture_at`); copies (`alias_source`)
     // bridge the two where the shapes allow.
+    // A placed SRV can be the first alias materialized for a known target.
+    if PACKED_16.contains(&title_format) && d.flags & (RENDER_TARGET | UNORDERED) != 0 {
+        d.format = target_format(title_format);
+    }
     let mut t = make_texture(&d, state, clear)?;
+    if PACKED_16.contains(&title_format) && d.format == RGBA8_UNORM {
+        t.promoted_from = Some(title_format);
+    }
     t.key = key;
     let t = std::sync::Arc::new(t);
     if let Some(k) = key {
@@ -1457,13 +1475,19 @@ fn shared_texture(
 /// `d` at its memory: its uses, and a view format of its family or
 /// castable list.
 #[cfg(windows)]
-fn takes(t: &HostTexture, d: &ResourceDesc) -> bool {
+fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
     // SAFETY: a live resource.
     let td = unsafe { t.texture.GetDesc() };
     let (flags, own) = (td.Flags.0 as u32, td.Format.0 as u32);
-    d.flags & USES & !flags == 0
-        && (family(d.format) == family(own)
-            || t.castable.iter().any(|&c| family(c) == family(d.format)))
+    if d.flags & USES & !flags != 0 {
+        return false;
+    }
+    if let Some(packed) = t.promoted_from {
+        let permits_sampling = flags & DENY_SHADER_RESOURCE == 0 || d.flags & DENY_SHADER_RESOURCE != 0;
+        return packed == title_format && permits_sampling;
+    }
+    family(d.format) == family(own)
+        || t.castable.iter().any(|&c| family(c) == family(d.format))
 }
 
 /// Whether `this`'s host texture is still its memory's (not replaced by one
