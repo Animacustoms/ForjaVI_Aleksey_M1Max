@@ -534,6 +534,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the float shortcuts (`VICTORY_FAST_MATH=1`); off, nothing.
+    let key = if options.fast_math {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fast math");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -611,6 +620,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         halves_order: crate::mac_switches::halves_order(),
         shader_clean: crate::mac_switches::shader_clean(),
+        fast_math: crate::mac_switches::fast_math(),
     }
 }
 
@@ -1066,6 +1076,18 @@ mod tests {
         let strict = victory_shader::emit::Options { halves_uniform_strict: true, ..off };
         assert_ne!(translation_build(strict), translation_build(victory_shader::emit::Options { halves_order: true, ..strict }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_order: false, ..off }));
+    }
+
+    /// The float shortcuts (`Options::fast_math`) change translations, so
+    /// the cache keys on them; off, the key is the one without them.
+    #[test]
+    fn the_cache_keys_on_fast_math() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { fast_math: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let ordered = victory_shader::emit::Options { halves_order: true, ..off };
+        assert_ne!(translation_build(ordered), translation_build(victory_shader::emit::Options { fast_math: true, ..ordered }));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { fast_math: false, ..off }));
     }
 
     fn shader() -> HostShader {
