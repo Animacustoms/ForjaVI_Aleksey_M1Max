@@ -210,6 +210,25 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/victory-shader-speed.patch`,
+/// the fused pair exchange): whether, with `VICTORY_HALVES_WHOLE_WAVE=1`, a
+/// first-lane read under a narrowed EXEC is handed over across the 32-lane
+/// halves at one group barrier, each half's ballot and its own first lane's
+/// value together, instead of two (`victory_shader::emit::Options::halves_fast_first`).
+/// Only with `VICTORY_HALVES_FAST_FIRST=1`. The same value.
+pub(crate) fn fast_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_HALVES_FAST_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_HALVES_FAST_FIRST=1: a first-lane read under a narrowed EXEC is handed over across the halves at one barrier"
+            );
+        }
+        on
+    })
+}
+
 /// From trustno1-coder/VIctory-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
