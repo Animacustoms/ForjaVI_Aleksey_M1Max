@@ -6031,6 +6031,8 @@ impl Meter {
             // mac: the texture refreshes and the eviction pass split
             // (`VICTORY_NMT_TEX`, nothing without it).
             crate::nmt_tex::log(report_frames, texture_ms, texture_mb);
+            // mac: guarded pages and write faults (`VICTORY_NMT_PAGES`; nothing without it).
+            crate::nmt_pages::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);
