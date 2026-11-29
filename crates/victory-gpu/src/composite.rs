@@ -375,10 +375,21 @@ mod tests {
 
     #[test]
     fn the_720p_output_samples_the_whole_picture_and_overlay() {
+        check_presented_pixels((1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn different_client_aspects_center_the_picture_and_overlay_inside_black_bars() {
+        check_presented_pixels((960, 720), (960, 540));
+        check_presented_pixels((1280, 540), (960, 540));
+    }
+
+    fn check_presented_pixels((w, h): (u32, u32), (image_w, image_h): (u32, u32)) {
         let Some(host) = crate::host::host() else { return };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let compositor = Compositor::new(&host.device).unwrap();
-        let (w, h) = fit_output(1920, 1080, (1280, 720));
+        let left = (w - image_w) / 2;
+        let top = (h - image_h) / 2;
         let stride = (w * 4).next_multiple_of(256);
         let picture_pixel = |x: u32, y: u32| [x as u8, y as u8, 37, 77];
         let overlay_pixel = |x: u32, y: u32| [21, x as u8, y as u8, if (x + y).is_multiple_of(3) { 255 } else { 0 }];
@@ -406,12 +417,16 @@ mod tests {
             unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
             for y in 0..h {
                 for x in 0..w {
-                    let (sx, sy) = ((2 * x + 1) * 1920 / (2 * w), (2 * y + 1) * 1080 / (2 * h));
-                    let mut expected = picture_pixel(sx, sy);
-                    if blend {
-                        let top = overlay_pixel(sx * 2, sy * 2);
-                        if top[3] == 255 { expected = top; }
-                        expected[3] = 255;
+                    let mut expected = [0, 0, 0, 255];
+                    if (left..left + image_w).contains(&x) && (top..top + image_h).contains(&y) {
+                        let sx = (2 * (x - left) + 1) * 1920 / (2 * image_w);
+                        let sy = (2 * (y - top) + 1) * 1080 / (2 * image_h);
+                        expected = picture_pixel(sx, sy);
+                        if blend {
+                            let overlay = overlay_pixel(sx * 2, sy * 2);
+                            if overlay[3] == 255 { expected = overlay; }
+                            expected[3] = 255;
+                        }
                     }
                     // SAFETY: x and y are inside the mapped output footprint.
                     let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
@@ -421,6 +436,7 @@ mod tests {
             // SAFETY: this test owns the finished readback.
             unsafe { back.Unmap(0, None) };
         }
+        eprintln!("verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay");
     }
 
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque
