@@ -277,6 +277,13 @@ pub fn halves_uniform_strict() -> bool {
     crate::mac_switches::uniform_strict()
 }
 
+/// Whether UAV loads after another lane's store get group barriers in
+/// wave64 compute programs (`victory_shader::emit::Options::halves_order`,
+/// `VICTORY_HALVES_ORDER=1`; the rule is in `mac_switches`).
+pub fn halves_order() -> bool {
+    crate::mac_switches::halves_order()
+}
+
 /// Whether programs run in either of those ways here: asked for, on a host
 /// of 32-lane waves (elsewhere the settings change no translation).
 #[cfg(windows)]
@@ -506,6 +513,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the UAV order across 32-lane halves (`VICTORY_HALVES_ORDER=1`);
+    // off, nothing.
+    let key = if options.halves_order {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves order");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -581,6 +598,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         // (`crate::pipeline::builder`).
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
+        halves_order: crate::mac_switches::halves_order(),
     }
 }
 
@@ -1011,6 +1029,19 @@ mod tests {
         let on = victory_shader::emit::Options { halves_uniform_strict: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_uniform_strict: false, ..off }));
+    }
+
+    /// The UAV order across 32-lane halves (`Options::halves_order`)
+    /// changes translations, so the cache keys on it; off, the key is the
+    /// one without it.
+    #[test]
+    fn the_cache_keys_on_halves_order() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { halves_order: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let strict = victory_shader::emit::Options { halves_uniform_strict: true, ..off };
+        assert_ne!(translation_build(strict), translation_build(victory_shader::emit::Options { halves_order: true, ..strict }));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_order: false, ..off }));
     }
 
     fn shader() -> HostShader {
