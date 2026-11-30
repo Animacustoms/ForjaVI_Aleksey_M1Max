@@ -1984,6 +1984,8 @@ pub(crate) mod mirror {
         /// The GPU address of entry 0.
         #[allow(dead_code)] // read by the native recorder (M3)
         pub(crate) gpu: u64,
+        /// Its canonical buffer and the offset of entry 0 in it.
+        buffer: (u32, u64),
     }
 
     impl Mirror {
@@ -2012,7 +2014,7 @@ pub(crate) mod mirror {
                 return None;
             }
             super::private_committed(base, len);
-            let Some((_, gpu)) = super::resolve(base, len) else {
+            let Some((r, gpu)) = super::resolve(base, len) else {
                 tracing::warn!(len, error = ?super::with_client(|c| c.shared().error()).flatten(), "native Metal: mirror heap has no buffer");
                 super::private_released(base);
                 return None;
@@ -2021,8 +2023,19 @@ pub(crate) mod mirror {
                 base,
                 len,
                 gpu,
+                buffer: (r.buffer, r.offset),
                 native: Default::default(),
             })
+        }
+
+        /// The buffer and offset to bind at Metal Shader Converter's
+        /// descriptor heap bind point (`kIRDescriptorHeapBindPoint`, index
+        /// 0) for shaders that index this heap: the host root signature
+        /// indexes heaps directly (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`), so
+        /// translated shaders reach every view through it, not through the
+        /// top-level argument buffer.
+        pub(crate) fn native_buffer(&self) -> (u32, u64) {
+            self.buffer
         }
 
         /// Writes slot `index`'s entry from `view` (none: cleared).

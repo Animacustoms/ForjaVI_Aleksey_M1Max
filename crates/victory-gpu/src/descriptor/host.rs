@@ -914,6 +914,15 @@ impl HostHeap {
         self.marks.as_ref().map(|(buffer, _)| buffer)
     }
 
+    /// The native heap to bind for shaders that index this one: its mirror's
+    /// buffer and offset (`Mirror::native_buffer`), for
+    /// `victory_metal_proto::native::Env::heaps` (`HEAP_INDEX`). `None`
+    /// without a mirror (`VICTORY_METAL_MIRROR` off, or a sampler heap).
+    #[allow(dead_code)] // for the native list encoder (#35, #42)
+    pub(crate) fn native_heap(&self) -> Option<(u32, u64)> {
+        self.mirror.as_ref().map(|m| m.native_buffer())
+    }
+
     /// The native slot and offset of title address `at` for a root view the
     /// shader reads through a view (`native_metal::mirror::Mirror::title_slot`):
     /// `None` without a mirror, `Some(None)` without a native slot.
