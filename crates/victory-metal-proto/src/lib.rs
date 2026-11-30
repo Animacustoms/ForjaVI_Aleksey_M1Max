@@ -140,6 +140,58 @@ impl RootParam {
     pub const UAV: u32 = 4;
 }
 
+/// A root signature's top-level argument buffer, as Metal Shader Converter
+/// lays it out (checked against `IRRootSignatureGetResourceLocations` in
+/// `victory-metal-host`): each parameter in order, constants 4-byte aligned
+/// and 4 bytes a dword, a root view 8 bytes 8-byte aligned; with any static
+/// sampler, one 8-byte pointer to the sampler table after them, 8-byte
+/// aligned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopLevel {
+    /// Each parameter's offset.
+    pub offsets: Vec<u32>,
+    /// The static-sampler table pointer's offset, if there are any.
+    pub samplers: Option<u32>,
+    /// Bytes in all, a multiple of 8.
+    pub size: u32,
+}
+
+impl TopLevel {
+    /// [`TopLevel::new`]'s kind of a constants parameter.
+    pub const CONSTANTS: u32 = RootParam::CONSTANTS;
+    /// [`TopLevel::new`]'s kind of a root view (any of CBV, SRV, UAV).
+    pub const VIEW: u32 = RootParam::SRV;
+    /// The layout of parameters `params` (their [`RootParam`] kind, and for
+    /// constants their dword count), with or without static samplers.
+    pub fn new(params: impl IntoIterator<Item = (u32, u32)>, static_samplers: bool) -> TopLevel {
+        let mut end = 0u32;
+        let offsets = params
+            .into_iter()
+            .map(|(kind, dwords)| {
+                if kind == RootParam::CONSTANTS {
+                    let at = end.next_multiple_of(4);
+                    end = at + 4 * dwords;
+                    at
+                } else {
+                    let at = end.next_multiple_of(8);
+                    end = at + 8;
+                    at
+                }
+            })
+            .collect();
+        let samplers = static_samplers.then(|| {
+            let at = end.next_multiple_of(8);
+            end = at + 8;
+            at
+        });
+        TopLevel {
+            offsets,
+            samplers,
+            size: end.next_multiple_of(8),
+        }
+    }
+}
+
 /// A decoded record.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd<'a> {

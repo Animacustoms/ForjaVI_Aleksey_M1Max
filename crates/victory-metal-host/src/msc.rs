@@ -63,6 +63,8 @@ struct Api {
     compile: unsafe extern "C" fn(P, *const c_char, P, *mut P) -> P,
     root_signature: unsafe extern "C" fn(*const Versioned, *mut P) -> P,
     root_signature_destroy: unsafe extern "C" fn(P),
+    resource_count: unsafe extern "C" fn(P) -> usize,
+    resource_locations: unsafe extern "C" fn(P, *mut ResourceLocation),
     metallib_create: unsafe extern "C" fn() -> P,
     metallib_destroy: unsafe extern "C" fn(P),
     get_metallib: unsafe extern "C" fn(P, u32, P) -> bool,
@@ -209,6 +211,8 @@ fn api() -> Result<&'static Api, String> {
             compile: sym!(c"IRCompilerAllocCompileAndLink"),
             root_signature: sym!(c"IRRootSignatureCreateFromDescriptor"),
             root_signature_destroy: sym!(c"IRRootSignatureDestroy"),
+            resource_count: sym!(c"IRRootSignatureGetResourceCount"),
+            resource_locations: sym!(c"IRRootSignatureGetResourceLocations"),
             metallib_create: sym!(c"IRMetalLibBinaryCreate"),
             metallib_destroy: sym!(c"IRMetalLibBinaryDestroy"),
             get_metallib: sym!(c"IRObjectGetMetalLibBinary"),
@@ -239,6 +243,107 @@ pub struct Converted {
     pub stage_in: Option<Vec<u8>>,
     /// With emulation on: the reflection values the emulation pipeline needs.
     pub emulation: Emulation,
+}
+
+/// `IRResourceLocation`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ResourceLocation {
+    kind: u32,
+    space: u32,
+    slot: u32,
+    offset: u32,
+    size: u64,
+    name: *const c_char,
+}
+
+const _: () = assert!(std::mem::size_of::<ResourceLocation>() == 32);
+
+/// One entry of a root signature's top-level argument buffer, as Metal
+/// Shader Converter lays it out: `IRResourceType` (0 table, 1 constants,
+/// 2 CBV, 3 SRV, 4 UAV, 5 sampler), DXIL space and register, byte offset
+/// and size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub kind: u32,
+    pub space: u32,
+    pub slot: u32,
+    pub offset: u32,
+    pub size: u64,
+}
+
+/// The top-level argument buffer of this root signature, entry by entry
+/// (`IRRootSignatureGetResourceLocations`).
+pub fn top_level_layout(
+    flags: u32,
+    params: impl Iterator<Item = RootParam>,
+    samplers: &[u8],
+) -> Result<Vec<Location>, String> {
+    let api = api()?;
+    let params: Vec<RootParameter1> = params
+        .map(|p| RootParameter1 {
+            kind: p.kind,
+            _pad: 0,
+            u: [p.register, p.space, p.value, 0],
+            visibility: p.visibility,
+            _pad2: 0,
+        })
+        .collect();
+    let samplers: Vec<[u32; 13]> = samplers
+        .as_chunks::<52>()
+        .0
+        .iter()
+        .map(|c| {
+            std::array::from_fn(|i| u32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap()))
+        })
+        .collect();
+    let desc = Versioned {
+        version: ROOT_SIGNATURE_1_1,
+        desc: RootSignatureDescriptor1 {
+            num_parameters: params.len() as u32,
+            parameters: params.as_ptr(),
+            num_static_samplers: samplers.len() as u32,
+            static_samplers: samplers.as_ptr(),
+            flags,
+        },
+    };
+    // SAFETY: the converter's documented calls; the arrays outlive them, the
+    // locations array holds the count asked for, the root signature is
+    // destroyed once.
+    unsafe {
+        let mut err = std::ptr::null_mut();
+        let root = (api.root_signature)(&desc, &mut err);
+        if root.is_null() {
+            if !err.is_null() {
+                (api.error_destroy)(err);
+            }
+            return Err("root signature refused".into());
+        }
+        let n = (api.resource_count)(root);
+        let mut out = vec![
+            ResourceLocation {
+                kind: 0,
+                space: 0,
+                slot: 0,
+                offset: 0,
+                size: 0,
+                name: std::ptr::null(),
+            };
+            n
+        ];
+        (api.resource_locations)(root, out.as_mut_ptr());
+        (api.root_signature_destroy)(root);
+        Ok(out
+            .iter()
+            .map(|l| Location {
+                kind: l.kind,
+                space: l.space,
+                slot: l.slot,
+                offset: l.offset,
+                size: l.size,
+            })
+            .collect())
+    }
 }
 
 /// The metallib of shader `dxil` for `stage` (`IRShaderStage`) with this
@@ -407,5 +512,79 @@ pub fn convert(
         (api.object_destroy)(input);
         (api.root_signature_destroy)(root);
         result
+    }
+}
+
+#[cfg(test)]
+mod layout_check {
+    use super::*;
+    use victory_metal_proto::TopLevel;
+
+    /// `D3D12_STATIC_SAMPLER_DESC` as 13 dwords (point filter, wrap).
+    fn sampler(register: u32) -> Vec<u8> {
+        let words: [u32; 13] = [0, 1, 1, 1, 0, 1, 1, 0, 0, 0x7f7f_ffff, register, 0, 0];
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// `TopLevel::new` gives the offsets the converter gives, on root
+    /// signatures of every mix of constants (odd and even dword counts),
+    /// root views and static samplers (needs Metal Shader Converter; passes
+    /// with a note where it is not installed).
+    #[test]
+    fn the_layout_rule_matches_the_converter() {
+        if api().is_err() {
+            eprintln!("Metal Shader Converter not installed: not checked");
+            return;
+        }
+        // A small deterministic generator: 300 root signatures.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for case in 0..300 {
+            let count = next(7);
+            let params: Vec<RootParam> = (0..count)
+                .map(|i| {
+                    let kind = 1 + next(4);
+                    RootParam {
+                        kind,
+                        register: i,
+                        space: kind,
+                        value: if kind == RootParam::CONSTANTS {
+                            1 + next(9)
+                        } else {
+                            0
+                        },
+                        visibility: 0,
+                    }
+                })
+                .collect();
+            let samplers: Vec<u8> = (0..next(3)).flat_map(sampler).collect();
+            let got = top_level_layout(0xc00, params.iter().copied(), &samplers).unwrap();
+            let ours = TopLevel::new(
+                params.iter().map(|p| (p.kind, p.value)),
+                !samplers.is_empty(),
+            );
+            let theirs: Vec<u32> = got
+                .iter()
+                .filter(|l| l.kind != 0)
+                .map(|l| l.offset)
+                .collect();
+            let table = got.iter().find(|l| l.kind == 0).map(|l| l.offset);
+            assert_eq!(
+                (ours.offsets.clone(), ours.samplers),
+                (theirs, table),
+                "case {case}: {params:?}"
+            );
+            let end = got
+                .iter()
+                .map(|l| l.offset as u64 + l.size)
+                .max()
+                .unwrap_or(0);
+            assert!(u64::from(ours.size) >= end, "case {case}");
+        }
     }
 }
