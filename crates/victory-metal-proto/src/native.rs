@@ -10,6 +10,10 @@ use crate::{Binding, IndirectCall, Record};
 pub const HEAP_INDEX: u32 = 0;
 pub const SAMPLER_INDEX: u32 = 1;
 pub const TOP_LEVEL_INDEX: u32 = 2;
+/// Bindings below this index are the heaps' and the top-level buffer: a draw
+/// binds them to its fragment stage too (draw arguments at 4 and 5 and the
+/// stage-in buffers are the vertex stage's alone).
+pub const SHARED_BIND_POINTS: u32 = 3;
 
 /// One recorded command of a list, as the encoder takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
