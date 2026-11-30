@@ -25,6 +25,115 @@ struct State {
     /// Where the Mac side answers each canonical buffer's GPU address.
     gpu: HashMap<u32, Box<u64>>,
     bytes: usize,
+    /// Title ranges a span buffer was refused over ([`span`]), not tried
+    /// again until their views change.
+    refused_spans: std::collections::HashSet<(usize, usize)>,
+}
+
+/// Span buffers made, and refused by Metal (`Registry::add_span`).
+static SPANS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A buffer over title range `[at, at + len)` that views of several
+/// sections show one after another (`Registry::views_over`), so that a
+/// view of a resource there has one buffer: a resource the title placed
+/// across physical sections (a 174 MB UAV under every differing shadow
+/// sample on ottco-dev#35). NoCopy over the title's own view mapping;
+/// section views are not write-watched. It aliases the sections'
+/// canonical buffers, over the same pages while the views stay, and goes
+/// when a view under it changes ([`free_spans`]). Whether one is there.
+fn span(s: &mut State, at: usize, len: usize) -> bool {
+    let Some((start, bytes)) = s.registry.views_over(at, len) else {
+        return false;
+    };
+    if s.refused_spans.contains(&(start, bytes)) {
+        return false;
+    }
+    let id = s.next;
+    s.next += 1;
+    let reply = Box::new(0u64);
+    let reply_at = &*reply as *const u64 as u64;
+    s.client.push(&Record::make_buffer_reply(
+        id,
+        start as u64,
+        bytes as u64,
+        reply_at,
+    ));
+    s.client.push(&Record::resident(id, true));
+    s.gpu.insert(id, reply);
+    s.registry.add_span(start, bytes, id);
+    let fence = s.client.commit();
+    let made = s.client.wait(fence, WAIT).is_ok()
+        // SAFETY: the Mac side wrote the answer before the wait ended.
+        && s.gpu.get(&id).is_some_and(|g| unsafe { std::ptr::read_volatile(&**g) } != 0);
+    if !made {
+        s.registry.take_spans(start, bytes);
+        s.client.push(&Record::free_buffer(id));
+        s.gpu.remove(&id);
+        s.refused_spans.insert((start, bytes));
+        SPANS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    let n = SPANS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        let (spans, total) = s.registry.span_counts();
+        tracing::info!(
+            spans,
+            mb = total >> 20,
+            made = n,
+            refused = SPANS[1].load(std::sync::atomic::Ordering::Relaxed),
+            "native Metal: span buffers over views of several sections"
+        );
+    }
+    true
+}
+
+/// Ranges [`resolve`] found no buffer for, by what holds their first and
+/// last byte (0 nothing, 1 a view, 2 a private region), and the first ones
+/// logged: what spans would have to cover.
+fn note_unresolved(s: &State, at: usize, len: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static KINDS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let kind = |a: usize| {
+        if s.registry.is_region(a) {
+            2
+        } else if s.registry.run(a).is_some() {
+            1
+        } else {
+            0
+        }
+    };
+    let (first, last) = (kind(at), kind(at + len.max(1) - 1));
+    let n = KINDS[first * 3 + last].fetch_add(1, Relaxed) + 1;
+    if LOGGED.fetch_add(1, Relaxed) < 12 || n.is_power_of_two() && n >= 1024 {
+        let k: Vec<u64> = KINDS.iter().map(|c| c.load(Relaxed)).collect();
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            first,
+            last,
+            first_run = ?s.registry.run(at),
+            last_run = ?s.registry.run(at + len.max(1) - 1),
+            "native Metal: no buffer for a range (first/last: 0 nothing, 1 views, 2 a region); by kind {k:?}"
+        );
+    }
+}
+
+/// Frees span buffers `gone` (views under them changed): after a commit,
+/// since a buffer keeps the pages it was made over (DECISIONS D6); and the
+/// refused spans may be tried again.
+fn free_spans(s: &mut State, gone: Vec<u32>) {
+    s.refused_spans.clear();
+    if gone.is_empty() {
+        return;
+    }
+    s.client.commit();
+    for id in gone {
+        s.client.push(&Record::resident(id, false));
+        s.client.push(&Record::free_buffer(id));
+        s.gpu.remove(&id);
+    }
 }
 
 static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
@@ -47,6 +156,7 @@ pub(crate) fn connect() {
                     next: 1,
                     gpu: HashMap::new(),
                     bytes: 0,
+                    refused_spans: Default::default(),
                 }))
             }
             Err(e) => {
@@ -105,6 +215,8 @@ pub fn section_dropped(key: usize) {
     let Some(mut s) = state() else { return };
     // Its views go with it, wherever they were.
     changed(0, usize::MAX);
+    let gone = s.registry.take_spans(0, usize::MAX);
+    free_spans(&mut s, gone);
     let Some(id) = s.registry.remove_section(key) else {
         return;
     };
@@ -176,6 +288,8 @@ pub fn private_released(at: usize) {
 pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: usize) {
     if let Some(mut s) = state()
         && {
+            let gone = s.registry.take_spans(at, len);
+            free_spans(&mut s, gone);
             let known = s.registry.add_view(at, len, section, offset);
             // The run it is now part of (runs either side may join it).
             let (start, len) = s.registry.run(at).unwrap_or((at, len));
@@ -195,9 +309,13 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: usize) 
 pub(crate) fn view_unmapped(at: usize) {
     if let Some(mut s) = state() {
         // The run it was part of (which it splits).
-        if let Some((start, len)) = s.registry.run(at) {
+        let run = s.registry.run(at);
+        if let Some((start, len)) = run {
             changed(start, len);
         }
+        let (start, len) = run.unwrap_or((at, 1));
+        let gone = s.registry.take_spans(start, len);
+        free_spans(&mut s, gone);
         s.registry.remove_view(at);
     }
 }
@@ -207,7 +325,15 @@ pub(crate) fn view_unmapped(at: usize) {
 #[allow(dead_code)] // M2: bindings and heap entries resolve through it
 pub(crate) fn resolve(at: usize, len: usize) -> Option<(Resolved, u64)> {
     let mut s = state()?;
-    let r = s.registry.resolve(at, len)?;
+    let r = match s.registry.resolve(at, len) {
+        Some(r) => r,
+        // Views of several sections, one after another: a span over them.
+        None if span(&mut s, at, len) => s.registry.resolve(at, len)?,
+        None => {
+            note_unresolved(&s, at, len);
+            return None;
+        }
+    };
     let read = |s: &State| {
         s.gpu.get(&r.buffer).map_or(0, |g| {
             // SAFETY: the Mac side writes the answer once, before the

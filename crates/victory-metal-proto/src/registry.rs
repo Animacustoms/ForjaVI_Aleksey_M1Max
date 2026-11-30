@@ -49,6 +49,11 @@ pub struct Registry {
     views: BTreeMap<usize, View>,
     /// Committed private ranges: start → (length, buffer).
     regions: BTreeMap<usize, (usize, u32)>,
+    /// Buffers over title ranges that views of several sections show one
+    /// after another ([`Registry::views_over`]): start → (length, buffer).
+    /// They alias the sections' canonical buffers, and go when a view under
+    /// them changes ([`Registry::take_spans`]).
+    spans: BTreeMap<usize, (usize, u32)>,
 }
 
 impl Registry {
@@ -162,13 +167,78 @@ impl Registry {
     /// count, as the title's per-page mappings do), or in one committed
     /// private region.
     pub fn resolve(&self, at: usize, len: usize) -> Option<Resolved> {
-        self.resolve_physical(at, len).or_else(|| {
-            let (&base, &(rlen, buffer)) = self.regions.range(..=at).next_back()?;
+        let within = |map: &BTreeMap<usize, (usize, u32)>| {
+            let (&base, &(rlen, buffer)) = map.range(..=at).next_back()?;
             (at.checked_add(len)? <= base + rlen).then_some(Resolved {
                 buffer,
                 offset: (at - base) as u64,
             })
-        })
+        };
+        self.resolve_physical(at, len)
+            .or_else(|| within(&self.regions))
+            .or_else(|| within(&self.spans))
+    }
+
+    /// The title range of the views that show all of `[at, at + len)` one
+    /// after another with no gap, when they are not consecutive bytes of
+    /// one section (views of several sections, or of one section out of
+    /// order; else [`Registry::resolve`] takes it already): their first
+    /// one's start and their length together. A buffer over that title
+    /// range ([`Registry::add_span`]) holds the bytes the title sees there.
+    pub fn views_over(&self, at: usize, len: usize) -> Option<(usize, usize)> {
+        let end = at.checked_add(len)?;
+        let (&first, v) = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(b, v)| **b + v.len > at)?;
+        // Whether the bytes stop being consecutive bytes of one section
+        // somewhere: another section, or the same one at another offset
+        // (pages the title mapped out of order).
+        let (mut to, mut section, mut offset) = (first + v.len, v.section, v.offset + v.len);
+        let mut broken = false;
+        while to < end {
+            let next = self.views.get(&to)?;
+            broken |= next.section != section || next.offset != offset;
+            (section, offset) = (next.section, next.offset + next.len);
+            to += next.len;
+        }
+        broken.then_some((first, to - first))
+    }
+
+    /// A buffer `buffer` over title range `[at, at + len)`, which views of
+    /// several sections show ([`Registry::views_over`]).
+    pub fn add_span(&mut self, at: usize, len: usize, buffer: u32) {
+        self.spans.insert(at, (len, buffer));
+    }
+
+    /// Forgets the spans overlapping `[at, at + len)` (views under them
+    /// change) and returns their buffers, for the caller to free.
+    pub fn take_spans(&mut self, at: usize, len: usize) -> Vec<u32> {
+        let end = at.saturating_add(len);
+        let hit: Vec<usize> = self
+            .spans
+            .iter()
+            .filter(|(b, (l, _))| **b < end && **b + *l > at)
+            .map(|(b, _)| *b)
+            .collect();
+        hit.iter()
+            .filter_map(|b| self.spans.remove(b))
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// Whether a committed private region holds `at`.
+    pub fn is_region(&self, at: usize) -> bool {
+        self.regions
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(b, r)| at < b + r.0)
+    }
+
+    /// Spans known, and their bytes.
+    pub fn span_counts(&self) -> (usize, usize) {
+        (self.spans.len(), self.spans.values().map(|s| s.0).sum())
     }
 
     /// How many bytes from `at` lie in the one canonical buffer `at` resolves
@@ -464,5 +534,41 @@ mod tests {
         assert_eq!(r.next_start(0x10_0000), Some(0x10_0000));
         assert_eq!(r.next_start(0x10_0001), Some(0x20_0000));
         assert_eq!(r.next_start(0x20_0001), None);
+    }
+
+    /// Views of two sections one after another: no canonical buffer holds
+    /// both, `views_over` gives their range, a span over it resolves, and
+    /// changing a view under it takes it away.
+    #[test]
+    fn views_of_several_sections_get_a_span() {
+        let mut r = Registry::default();
+        r.add_section(1, 0x40000, 10);
+        r.add_section(2, 0x40000, 20);
+        assert!(r.add_view(0x10_0000, 0x10000, 1, 0));
+        assert!(r.add_view(0x11_0000, 0x10000, 2, 0x10000));
+        assert!(r.add_view(0x12_0000, 0x10000, 2, 0x20000));
+        assert!(r.resolve(0x10_8000, 0x10000).is_none());
+        // Inside one section's views it resolves already: no span.
+        assert_eq!(r.views_over(0x11_0000, 0x20000), None);
+        // The views under the range only.
+        assert_eq!(r.views_over(0x10_8000, 0x10000), Some((0x10_0000, 0x20000)));
+        assert_eq!(r.views_over(0x10_8000, 0x20000), Some((0x10_0000, 0x30000)));
+        // Past the views: none.
+        assert_eq!(r.views_over(0x10_8000, 0x30000), None);
+        r.add_span(0x10_0000, 0x20000, 30);
+        let got = r.resolve(0x10_8000, 0x10000).unwrap();
+        assert_eq!((got.buffer, got.offset), (30, 0x8000));
+        assert_eq!(r.span_counts(), (1, 0x20000));
+        // The one-section ranges keep their own buffer.
+        assert_eq!(r.resolve(0x11_0000, 0x20000).unwrap().buffer, 20);
+        assert!(r.take_spans(0x12_0000, 0x10000).is_empty());
+        assert_eq!(r.take_spans(0x11_0000, 0x10000), [30]);
+        assert!(r.resolve(0x10_8000, 0x10000).is_none());
+        assert!(r.take_spans(0, usize::MAX).is_empty());
+        // One section's pages mapped out of order need a span too.
+        assert!(r.add_view(0x20_0000, 0x10000, 1, 0x20000));
+        assert!(r.add_view(0x21_0000, 0x10000, 1, 0x10000));
+        assert!(r.resolve(0x20_8000, 0x10000).is_none());
+        assert_eq!(r.views_over(0x20_8000, 0x10000), Some((0x20_0000, 0x20000)));
     }
 }
