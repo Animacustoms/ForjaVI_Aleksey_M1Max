@@ -1541,13 +1541,14 @@ pub(crate) mod recorder {
     }
 
     /// Whole lists encoded, their records and record bytes; lists refused
-    /// for an indirect dispatch, an argument buffer outside the ring, no
-    /// dispatch, a dispatch with no pipeline or argument buffer.
-    static ENCODED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    /// for an indirect record outside the registry (or no scratch), an
+    /// argument buffer outside the ring, no dispatch, a dispatch with no
+    /// pipeline or argument buffer; indirect dispatches in the lists tried.
+    static ENCODED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
     /// Encodes a whole list's native copy (`exec_on`).
     pub(crate) fn encode(ops: &[NativeOp]) {
-        use victory_metal_proto::native::{Heaps, ListOp, Refused, records};
+        use victory_metal_proto::native::{Env, ListOp, Refused, records};
         let mut list = Vec::with_capacity(ops.len());
         for op in ops {
             list.push(match *op {
@@ -1558,11 +1559,26 @@ pub(crate) mod recorder {
                     ENCODED[6].fetch_add(1, Relaxed);
                     return;
                 }
-                NativeOp::DispatchIndirect { .. } => ListOp::DispatchIndirect,
+                NativeOp::DispatchIndirect { pipeline: Some(pipeline), record, args: Some(args) } => {
+                    ListOp::DispatchIndirect { pipeline, record, args }
+                }
+                NativeOp::DispatchIndirect { .. } => {
+                    ENCODED[6].fetch_add(1, Relaxed);
+                    return;
+                }
                 NativeOp::Barrier => ListOp::Barrier,
             });
         }
-        match records(&list, Heaps::default(), super::args::locate) {
+        let indirect = list.iter().filter(|o| matches!(o, ListOp::DispatchIndirect { .. })).count() as u64;
+        let env = Env {
+            scratch: if indirect > 0 { super::args::scratch(16 * indirect) } else { None },
+            widest: crate::indirect::widest(),
+            ..Env::default()
+        };
+        if indirect > 0 {
+            ENCODED[7].fetch_add(indirect, Relaxed);
+        }
+        match records(&list, env, super::args::locate, super::locate_title) {
             Ok(r) => {
                 ENCODED[0].fetch_add(1, Relaxed);
                 ENCODED[1].fetch_add(r.len() as u64, Relaxed);
@@ -1570,7 +1586,7 @@ pub(crate) mod recorder {
             }
             Err(why) => {
                 let i = match why {
-                    Refused::Indirect => 3,
+                    Refused::Record | Refused::Scratch => 3,
                     Refused::Unlocated => 4,
                     Refused::Empty => 5,
                 };
@@ -1692,11 +1708,18 @@ pub(crate) mod recorder {
         if exec_on() {
             let e = load(&ENCODED);
             tracing::info!(
-                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect, {} argument buffer outside the ring, {} no dispatch, {} a dispatch with no pipeline or arguments",
-                e[0], e[1], e[2], e[3], e[4], e[5], e[6]
+                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect record outside the registry, {} argument buffer outside the ring, {} no dispatch, {} a dispatch with no pipeline or arguments; {} indirect dispatches clamped in runs",
+                e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]
             );
         }
     }
+}
+
+/// The registry buffer and offset of title address `at` (12 bytes: an
+/// indirect dispatch record), for a native record to name.
+pub(crate) fn locate_title(at: u64) -> Option<(u32, u64)> {
+    let r = state()?.registry.resolve(at as usize, 12)?;
+    Some((r.buffer, r.offset))
 }
 
 /// Whether `[at, at + len)` lies in one registered buffer.
@@ -2626,6 +2649,19 @@ pub(crate) mod args {
         buffer: u32,
         offset: u64,
         next: AtomicUsize,
+    }
+
+    /// Room for `bytes` of clamped indirect records in the ring (zeroed),
+    /// as the native encoder's scratch.
+    pub(crate) fn scratch(bytes: u64) -> Option<victory_metal_proto::native::Scratch> {
+        let r = Ring::get()?;
+        let len = (bytes as usize).next_multiple_of(16).max(16);
+        let at = r.put(&vec![0; len + 16]).next_multiple_of(16);
+        Some(victory_metal_proto::native::Scratch {
+            buffer: r.buffer,
+            offset: r.offset + at as u64,
+            len: len as u64,
+        })
     }
 
     /// The buffer id and offset of an argument buffer at GPU address `gpu`

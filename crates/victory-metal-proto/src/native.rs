@@ -3,7 +3,7 @@
 //! settled (step 2). The game encodes and counts (`VICTORY_METAL_NATIVE_EXEC`);
 //! `examples/native_list.rs` runs the records under Wine.
 
-use crate::{Binding, Record};
+use crate::{Binding, IndirectCall, Record};
 
 /// `kIRDescriptorHeapBindPoint`, `kIRSamplerHeapBindPoint`,
 /// `kIRArgumentBufferBindPoint` (metal_irconverter_runtime.h).
@@ -18,8 +18,10 @@ pub enum ListOp {
     /// Converter; its threadgroup size is the reflection's), with its
     /// top-level argument buffer at GPU address `args`.
     Dispatch { pipeline: u32, groups: [u32; 3], args: u64 },
-    /// An indirect dispatch (not encoded yet: it needs the clamp, #32).
-    DispatchIndirect,
+    /// An indirect dispatch of one record at title address `record`: the
+    /// run of them up to the next barrier is clamped by one kernel
+    /// (`Cmd::ClampIndirectRun`, #32) at the run's start, into `Env::scratch`.
+    DispatchIndirect { pipeline: u32, record: u64, args: u64 },
     /// A UAV barrier.
     Barrier,
 }
@@ -27,13 +29,37 @@ pub enum ListOp {
 /// Why a list was not encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// An indirect dispatch.
-    Indirect = 0,
+    /// An indirect record in no buffer `title` knows.
+    Record = 0,
     /// An argument buffer in no buffer `locate` knows.
     Unlocated = 1,
     /// A list with no dispatch.
     Empty = 2,
+    /// More indirect dispatches than the scratch room holds (or none).
+    Scratch = 3,
 }
+
+/// Where clamped indirect records go: buffer, offset, bytes (12 a call,
+/// 16-byte aligned).
+#[derive(Clone, Copy, Debug)]
+pub struct Scratch {
+    pub buffer: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// What the encoder binds around a list.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Env {
+    pub heaps: Heaps,
+    pub scratch: Option<Scratch>,
+    /// Dispatches are held to this many groups in x (VIctory's clamp).
+    pub widest: u32,
+}
+
+/// `kind` of a dispatch record for the clamp.
+const DISPATCH: u32 = 2;
+const CLAMPED: u64 = 16;
 
 /// The descriptor heaps' native buffers, bound for shaders that index them
 /// directly (top-level tables reach them through GPU addresses anyway).
@@ -43,38 +69,70 @@ pub struct Heaps {
     pub samplers: Option<(u32, u64)>,
 }
 
-/// The records of `ops`, in order; `locate` maps a GPU address to its
-/// buffer id and offset. Barriers at the start, at the end and doubled are
-/// dropped (a commit orders the work around the list).
+/// The records of `ops`, in order. `args` maps an argument buffer's GPU
+/// address, `title` an indirect record's title address, to a buffer id and
+/// offset. Barriers at the start, at the end and doubled are dropped (a
+/// commit orders the work around the list); each run of indirect dispatches
+/// between barriers is clamped at the run's start.
 pub fn records(
     ops: &[ListOp],
-    heaps: Heaps,
-    locate: impl Fn(u64) -> Option<(u32, u64)>,
+    env: Env,
+    args: impl Fn(u64) -> Option<(u32, u64)>,
+    title: impl Fn(u64) -> Option<(u32, u64)>,
 ) -> Result<Vec<Record>, Refused> {
-    let mut out = Vec::with_capacity(ops.len());
-    let mut barrier = false;
-    for op in ops {
-        match *op {
-            ListOp::Dispatch { pipeline, groups, args } => {
-                let (buffer, offset) = locate(args).ok_or(Refused::Unlocated)?;
-                if barrier {
-                    out.push(Record::barrier());
-                    barrier = false;
+    let mut out = Vec::with_capacity(ops.len() + 4);
+    let mut used = 0u64;
+    let mut dispatched = false;
+    for segment in ops.split(|op| *op == ListOp::Barrier) {
+        if segment.is_empty() {
+            continue;
+        }
+        let mut calls = Vec::new();
+        let mut dests = Vec::new();
+        for op in segment {
+            if let ListOp::DispatchIndirect { record, .. } = *op {
+                let (buffer, offset) = title(record).ok_or(Refused::Record)?;
+                let s = env.scratch.ok_or(Refused::Scratch)?;
+                if used + CLAMPED > s.len {
+                    return Err(Refused::Scratch);
                 }
-                let mut binds = Vec::with_capacity(3);
-                for (index, at) in [(HEAP_INDEX, heaps.resources), (SAMPLER_INDEX, heaps.samplers)] {
-                    if let Some((buffer, offset)) = at {
-                        binds.push(Binding { buffer, index, offset });
-                    }
-                }
-                binds.push(Binding { buffer, index: TOP_LEVEL_INDEX, offset });
-                out.push(Record::dispatch(pipeline, groups, [0; 3], &binds, 0, &[]));
+                let dest = Binding { buffer: s.buffer, index: 0, offset: s.offset + used };
+                used += CLAMPED;
+                calls.push(IndirectCall { kind: DISPATCH, args: Binding { buffer, index: 0, offset }, dest });
+                dests.push(dest);
             }
-            ListOp::DispatchIndirect => return Err(Refused::Indirect),
-            ListOp::Barrier => barrier = !out.is_empty(),
+        }
+        if dispatched {
+            out.push(Record::barrier());
+        }
+        if !calls.is_empty() {
+            out.push(Record::clamp_indirect_run(env.widest, &calls));
+        }
+        let mut dests = dests.into_iter();
+        for op in segment {
+            let (pipeline, at) = match *op {
+                ListOp::Dispatch { pipeline, args: a, .. } | ListOp::DispatchIndirect { pipeline, args: a, .. } => (pipeline, a),
+                ListOp::Barrier => continue,
+            };
+            let (buffer, offset) = args(at).ok_or(Refused::Unlocated)?;
+            let mut binds = Vec::with_capacity(3);
+            for (index, h) in [(HEAP_INDEX, env.heaps.resources), (SAMPLER_INDEX, env.heaps.samplers)] {
+                if let Some((buffer, offset)) = h {
+                    binds.push(Binding { buffer, index, offset });
+                }
+            }
+            binds.push(Binding { buffer, index: TOP_LEVEL_INDEX, offset });
+            out.push(match *op {
+                ListOp::Dispatch { groups, .. } => Record::dispatch(pipeline, groups, [0; 3], &binds, 0, &[]),
+                _ => {
+                    let d = dests.next().expect("one clamped copy per indirect dispatch");
+                    Record::dispatch_indirect(pipeline, [0; 3], d, &binds, 0, &[])
+                }
+            });
+            dispatched = true;
         }
     }
-    if out.is_empty() {
+    if !dispatched {
         return Err(Refused::Empty);
     }
     Ok(out)
@@ -95,14 +153,29 @@ mod tests {
         ListOp::Dispatch { pipeline: 3, groups: [2, 1, 1], args }
     }
 
+    fn env() -> Env {
+        Env {
+            heaps: Heaps { resources: Some((9, 0)), samplers: None },
+            scratch: Some(Scratch { buffer: 5, offset: 256, len: 32 }),
+            widest: 1 << 20,
+        }
+    }
+
+    fn title(addr: u64) -> Option<(u32, u64)> {
+        (0x5000..0x6000).contains(&addr).then(|| (8, addr - 0x5000))
+    }
+
+    fn decoded(r: &[Record]) -> Vec<Vec<u8>> {
+        r.iter().map(Record::encoded).collect()
+    }
+
     #[test]
     fn dispatches_bind_the_top_level_buffer_and_keep_inner_barriers() {
         let ops = [ListOp::Barrier, dispatch(BASE + 64), ListOp::Barrier, ListOp::Barrier, dispatch(BASE + 128), ListOp::Barrier];
-        let heaps = Heaps { resources: Some((9, 0)), samplers: None };
-        let r = records(&ops, heaps, locate).unwrap();
-        assert_eq!(r.len(), 3);
-        let cmds: Vec<_> = r.iter().map(|r| r.encoded()).collect();
-        let cmds: Vec<_> = cmds.iter().map(|b| decode(b).unwrap().0.unwrap()).collect();
+        let r = records(&ops, env(), locate, title).unwrap();
+        let bytes = decoded(&r);
+        let cmds: Vec<_> = bytes.iter().map(|b| decode(b).unwrap().0.unwrap()).collect();
+        assert_eq!(cmds.len(), 3);
         match &cmds[0] {
             Cmd::Dispatch { pipeline: 3, groups: [2, 1, 1], threads: [0, 0, 0], buffers, .. } => {
                 let b: Vec<_> = buffers.iter().collect();
@@ -121,9 +194,42 @@ mod tests {
     }
 
     #[test]
-    fn indirect_unlocated_and_empty_lists_are_refused() {
-        assert_eq!(records(&[dispatch(BASE), ListOp::DispatchIndirect], Heaps::default(), locate).err(), Some(Refused::Indirect));
-        assert_eq!(records(&[dispatch(0x10)], Heaps::default(), locate).err(), Some(Refused::Unlocated));
-        assert_eq!(records(&[ListOp::Barrier], Heaps::default(), locate).err(), Some(Refused::Empty));
+    fn indirect_runs_are_clamped_at_their_start() {
+        let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE + 32 };
+        let ops = [dispatch(BASE), ind(0x5010), ind(0x5020), ListOp::Barrier, ind(0x5100)];
+        let mut e = env();
+        e.scratch = Some(Scratch { buffer: 5, offset: 256, len: 48 });
+        let r = records(&ops, e, locate, title).unwrap();
+        let bytes = decoded(&r);
+        let cmds: Vec<_> = bytes.iter().map(|b| decode(b).unwrap().0.unwrap()).collect();
+        let kinds: Vec<_> = cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::ClampIndirectRun { calls, .. } => format!("clamp{}", calls.len()),
+                Cmd::Dispatch { .. } => "d".into(),
+                Cmd::DispatchIndirect { .. } => "i".into(),
+                Cmd::Barrier => "b".into(),
+                c => format!("{c:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["clamp2", "d", "i", "i", "b", "clamp1", "i"]);
+        let Cmd::ClampIndirectRun { widest, calls } = &cmds[0] else { unreachable!() };
+        assert_eq!(*widest, 1 << 20);
+        let c: Vec<_> = calls.iter().collect();
+        assert_eq!((c[0].kind, c[0].args.buffer, c[0].args.offset, c[0].dest.offset), (2, 8, 0x10, 256));
+        assert_eq!((c[1].args.offset, c[1].dest.offset), (0x20, 272));
+        let Cmd::DispatchIndirect { indirect, threads: [0, 0, 0], .. } = &cmds[3] else { panic!() };
+        assert_eq!((indirect.buffer, indirect.offset), (5, 272));
+        let Cmd::DispatchIndirect { indirect, .. } = &cmds[6] else { panic!() };
+        assert_eq!(indirect.offset, 288);
+    }
+
+    #[test]
+    fn unlocated_overfull_and_empty_lists_are_refused() {
+        let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE };
+        assert_eq!(records(&[ind(0x10)], env(), locate, title).err(), Some(Refused::Record));
+        assert_eq!(records(&[ind(0x5000), ind(0x5000), ind(0x5000)], env(), locate, title).err(), Some(Refused::Scratch));
+        assert_eq!(records(&[dispatch(0x10)], env(), locate, title).err(), Some(Refused::Unlocated));
+        assert_eq!(records(&[ListOp::Barrier], env(), locate, title).err(), Some(Refused::Empty));
     }
 }
