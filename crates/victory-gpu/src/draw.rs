@@ -3161,6 +3161,13 @@ fn native_targets(handles: &[u64], depth: u64) -> Option<NativeTargets> {
             Some(one(record.resource, record.whole_2d(3, 3))?)
         }
     };
+    // No target at all (a draw that only writes through views): there is no
+    // size to keep a scissor inside (`size` is still its start value, which
+    // `native_draw_op` read as -1 and panicked on) and a render pass needs an
+    // attachment, so this is a refusal like the others.
+    if colors.is_empty() && depth.is_none() {
+        return None;
+    }
     Some(NativeTargets { colors, depth, size })
 }
 
@@ -3178,6 +3185,15 @@ mod tests {
     mod tracked_rows;
 
     use super::*;
+
+    /// A draw with no render target and no depth target is not a native
+    /// one: its target size would stay `u32::MAX`, which the scissor clamp
+    /// in `native_draw_op` turned into `clamp(0, -1)` and a panic
+    /// (`VICTORY_METAL_NATIVE_DRAWS` with `VICTORY_METAL_RECORD`, prison cell).
+    #[test]
+    fn no_targets_make_no_native_target_set() {
+        assert!(native_targets(&[], 0).is_none());
+    }
 
     /// Mesh draws are recorded with zero object and mesh threads (the Mac
     /// side runs the bound pipeline's from its reflection).
