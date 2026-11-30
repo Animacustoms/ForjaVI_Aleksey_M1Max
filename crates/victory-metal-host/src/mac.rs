@@ -1170,6 +1170,7 @@ impl Server {
                 self.convert(job, reply);
             }
             Cmd::FreeBuffer { id } => {
+                crate::identity::forget_buffer_views(id);
                 self.buffers.remove(&id);
                 self.resident.retain(|&r| r != id);
             }
@@ -1196,6 +1197,32 @@ impl Server {
                 if reply != 0 {
                     // SAFETY: the PE side names 8 bytes of its memory for the answer.
                     unsafe { (reply as *mut u64).write_volatile(id) };
+                }
+            }
+            Cmd::MakeBufferView {
+                view,
+                buffer,
+                format,
+                elements,
+                offset,
+                reply,
+            } => {
+                let (resource, misalign) = self.buffers.get(&buffer).map_or((0, 0), |b| {
+                    crate::identity::make_buffer_view(
+                        &self.device,
+                        ProtocolObject::from_ref(&**b),
+                        buffer,
+                        view,
+                        format,
+                        elements,
+                        offset,
+                    )
+                });
+                if reply != 0 {
+                    // SAFETY: the PE side names 16 bytes of its memory for the answer.
+                    unsafe {
+                        (reply as *mut [u64; 2]).write_volatile([resource, u64::from(misalign)])
+                    };
                 }
             }
             Cmd::Resident { id, on } => {

@@ -1122,6 +1122,79 @@ pub(crate) mod textures {
         }
     }
 
+    /// Whether typed buffer views get texture buffer views
+    /// (`VICTORY_METAL_TYPED=1`, bridge on).
+    pub(crate) fn typed_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TYPED") && super::on())
+    }
+
+    /// Whether views that need a fold (a start off Metal's 16-byte grid)
+    /// get an entry too (`VICTORY_METAL_TYPED_FOLD=1`): only for shaders that
+    /// add the entry's misalignment to their indices, which none do yet.
+    pub(crate) fn fold_allowed() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TYPED_FOLD"))
+    }
+
+    /// Texture buffer views asked of the Mac side by their buffer, offset in
+    /// it, format and elements: its bridge texture id, `gpuResourceID` and
+    /// gap (resource 0: refused).
+    type BufferViews = HashMap<(u32, u64, u32, u32), (u32, u64, u32)>;
+    static BUFFER_VIEWS: Mutex<Option<BufferViews>> = Mutex::new(None);
+    /// Typed views by what became of them: asked, served, left alone for
+    /// needing a fold that is not allowed, refused (Metal).
+    pub(crate) static BUFFER_VIEW_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Metal's offset alignment for texture buffers on Apple GPUs; the Mac
+    /// side's answer has the gap it really made.
+    const TEXEL_ALIGN: u64 = 16;
+
+    /// The texture buffer view of a typed buffer view of title memory
+    /// `[start, start + bytes)` in `DXGI_FORMAT` `format`: its
+    /// `gpuResourceID` and gap, made on the Mac side the first time (waiting
+    /// for it there, once per distinct view). `None` when the switch is off,
+    /// the view has no registry buffer or format, or Metal refused it.
+    /// shortcut: one wait per distinct view; batch the asks if a title makes
+    /// many (the census line counts them).
+    pub(crate) fn buffer_view(start: u64, bytes: u64, format: u32) -> Option<(u64, u32)> {
+        if !typed_enabled() {
+            return None;
+        }
+        let f = victory_metal_proto::texel::format(format)?;
+        let elements = u32::try_from(bytes / u64::from(f.bytes)).ok()?;
+        let (buffer, offset) = super::resolve_buffer(start as usize, bytes as usize)?;
+        if elements == 0 || (offset % TEXEL_ALIGN != 0 && !fold_allowed()) {
+            BUFFER_VIEW_COUNTS[2].fetch_add(1, Relaxed);
+            return None;
+        }
+        let key = (buffer, offset, format, elements);
+        let mut views = BUFFER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let views = views.get_or_insert_default();
+        let &mut (_, resource, misalign) = match views.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                BUFFER_VIEW_COUNTS[0].fetch_add(1, Relaxed);
+                let id = new_id();
+                let reply = Box::new([0u64; 2]);
+                let at = std::ptr::from_ref(&*reply) as u64;
+                let in_time = super::push_and_wait(&victory_metal_proto::Record::make_buffer_view(
+                    id, buffer, format, elements, offset, at,
+                ));
+                if !in_time {
+                    // The Mac side may still write the answer: keep its memory.
+                    Box::leak(reply);
+                    return None;
+                }
+                // SAFETY: the Mac side wrote the answer before the wait
+                // ended (or never: zeros).
+                let [resource, misalign] = unsafe { std::ptr::read_volatile(&*reply) };
+                BUFFER_VIEW_COUNTS[if resource == 0 { 3 } else { 1 }].fetch_add(1, Relaxed);
+                e.insert((id, resource, misalign as u32))
+            }
+        };
+        (resource != 0).then_some((resource, misalign))
+    }
+
     impl Drop for Native {
         fn drop(&mut self) {
             let views = std::mem::take(self.views.get_mut().unwrap_or_else(|e| e.into_inner()));
@@ -1798,6 +1871,16 @@ pub(crate) mod census {
                 "native Metal mirror heaps: {with} entries written with a buffer address ({part} of views showing part of their buffer, {typed} of typed views), {zero} as zero ({past} views running past their buffer; {})",
                 super::mirror::zero_counts()
             );
+            if super::textures::typed_enabled() {
+                let c = &super::textures::BUFFER_VIEW_COUNTS;
+                tracing::info!(
+                    "native Metal typed buffer views (asked of the Mac side, served, left alone for needing a fold, refused): {}, {}, {}, {}",
+                    c[0].load(Relaxed),
+                    c[1].load(Relaxed),
+                    c[2].load(Relaxed),
+                    c[3].load(Relaxed)
+                );
+            }
             let t = super::mirror::texture_counts();
             tracing::info!(
                 "native Metal mirror texture views: {} written with the bridge texture, {} with a texture view; not yet: no bridge texture {}, mips past the texture's {}, slices past it {}, another format {}, a swizzle {}, another dimension or plane {}, no host texture {}, view refused {}",
@@ -2454,7 +2537,7 @@ pub(crate) mod mirror {
         // for now; their texture buffer view, for shaders that read them
         // with a format (typed views stay typed on the host:
         // `descriptor::host`), is not made yet.
-        let part = |at: u64, len: u64, typed: bool| {
+        let part = |at: u64, len: u64, typed: Option<u32>| {
             let (start, bytes) = crate::descriptor::host::buffer_range(view)?;
             if start < at || start.checked_add(bytes)? > at.saturating_add(len) {
                 VIEWS_PAST_END.fetch_add(1, Relaxed);
@@ -2465,13 +2548,25 @@ pub(crate) mod mirror {
                 VIEWS_PART.fetch_add(1, Relaxed);
             }
             let mut entry = buffer(start, bytes)?;
-            if typed {
-                // The converter's typed-buffer bit, with no texture buffer
-                // view yet (`textureViewID` 0): raw reads have the address,
-                // format reads nothing, and `Mirror::written` says the slot
-                // is not done.
+            if let Some(format) = typed {
+                // The converter's typed-buffer bit: raw reads have the
+                // address. With `VICTORY_METAL_TYPED=1` a texture buffer
+                // view gives format reads (`textures::buffer_view`); without
+                // one `textureViewID` stays 0 and `Mirror::written` says the
+                // slot is not done.
                 entry[2] |= TYPED_BUFFER;
                 VIEWS_TYPED.fetch_add(1, Relaxed);
+                if let Some((resource, misalign)) =
+                    super::textures::buffer_view(start, bytes, format)
+                {
+                    entry = victory_metal_proto::texel::entry(
+                        entry[0],
+                        resource,
+                        misalign,
+                        bytes,
+                        super::textures::fold_allowed(),
+                    );
+                }
             }
             Some(entry)
         };
@@ -2495,7 +2590,7 @@ pub(crate) mod mirror {
                 part(
                     data as u64,
                     len,
-                    !super::census::raw_or_structured(d, unordered),
+                    (!super::census::raw_or_structured(d, unordered)).then_some(d[0]),
                 )
             }
             View::Placed(unordered, resource, desc) if resource[0] == 1 => {
@@ -2503,7 +2598,11 @@ pub(crate) mod mirror {
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 // The plain view description comes first, as for `Shader` and
                 // `Unordered` (`descriptor::host` reads it the same way).
-                part(at, len, !super::census::raw_or_structured(desc, *unordered))
+                part(
+                    at,
+                    len,
+                    (!super::census::raw_or_structured(desc, *unordered)).then_some(desc[0]),
+                )
             }
             View::Unordered(..) => {
                 zero(true, Zero::None, None);

@@ -154,6 +154,102 @@ pub fn forget(id: u32) {
     }
 }
 
+/// Texture buffer views of NoCopy buffers ([`make_buffer_view`]), by the
+/// bridge buffer they view, so they go with it ([`forget_buffer_views`]).
+static BUFFER_VIEWS: Mutex<Option<HashMap<u32, Vec<u32>>>> = Mutex::new(None);
+/// Texture buffer views made, and refused (by `texel` or by Metal).
+static BUFFER_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The most elements a texture buffer view is asked for; Metal refuses
+/// what a device cannot (its limit depends on the pixel format).
+const MAX_TEXEL_WIDTH: u64 = 1 << 28;
+
+/// Makes bridge texture `view`, a texture buffer view of `buffer` (the
+/// NoCopy buffer of bridge buffer `id`) in `DXGI_FORMAT` `format` showing
+/// `elements` elements from byte `offset`, folded to the device's alignment
+/// ([`victory_metal_proto::texel::fold`]). The view's `gpuResourceID` and
+/// its gap in elements; `(0, 0)` if refused.
+pub fn make_buffer_view(
+    device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+    buffer: &ProtocolObject<dyn objc2_metal::MTLBuffer>,
+    id: u32,
+    view: u32,
+    format: u32,
+    elements: u32,
+    offset: u64,
+) -> (u64, u32) {
+    use objc2_metal::{
+        MTLBuffer, MTLDevice, MTLPixelFormat, MTLResourceOptions, MTLTextureDescriptor,
+        MTLTextureUsage,
+    };
+    use victory_metal_proto::texel;
+    let made = (|| {
+        let f = texel::format(format)?;
+        let pixel = MTLPixelFormat(f.metal as usize);
+        let align = device.minimumTextureBufferAlignmentForPixelFormat(pixel) as u32;
+        let fold = texel::fold(
+            offset,
+            f.bytes,
+            elements,
+            align,
+            MAX_TEXEL_WIDTH,
+            buffer.length() as u64,
+        )
+        .ok()?;
+        // SAFETY: a plain descriptor; the range is inside the buffer
+        // (checked by the fold).
+        let texture = unsafe {
+            let d = MTLTextureDescriptor::textureBufferDescriptorWithPixelFormat_width_resourceOptions_usage(
+                pixel,
+                fold.width as usize,
+                MTLResourceOptions::StorageModeShared,
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+            );
+            buffer.newTextureWithDescriptor_offset_bytesPerRow(
+                &d,
+                fold.offset as usize,
+                fold.width as usize * f.bytes as usize,
+            )
+        }?;
+        Some((texture, fold.misalign))
+    })();
+    let Some((texture, misalign)) = made else {
+        if BUFFER_MADE[1].fetch_add(1, Relaxed) < 10 {
+            eprintln!(
+                "victory-metal: texture buffer view refused: buffer {id} format {format} {elements} elements at {offset:#x}"
+            );
+        }
+        return (0, 0);
+    };
+    BUFFER_MADE[0].fetch_add(1, Relaxed);
+    let resource = texture.gpuResourceID().to_raw();
+    TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .insert(view, Kept(texture));
+    BUFFER_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .entry(id)
+        .or_default()
+        .push(view);
+    (resource, misalign)
+}
+
+/// Bridge buffer `id` went: its texture buffer views go too.
+pub fn forget_buffer_views(id: u32) {
+    let views = BUFFER_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|b| b.remove(&id));
+    for view in views.into_iter().flatten() {
+        forget(view);
+    }
+}
+
 /// Whether the probe is on.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -428,5 +524,95 @@ mod tests {
         let mut ms = desc(3, 1280, 720, 1, 1);
         ms.samples = 4;
         assert!(!matches(&ms, &made(4, 1280, 720, 1, 1, 1)));
+    }
+
+    /// A texture buffer view on a real buffer: aligned, and folded into the
+    /// width when the start is not on Metal's grid, reading the elements the
+    /// view names.
+    #[test]
+    fn buffer_views_fold_to_the_alignment() {
+        use objc2_metal::{
+            MTLCreateSystemDefaultDevice, MTLDevice, MTLRegion, MTLResourceOptions,
+            MTLTexture,
+        };
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let floats: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let bytes = floats.len() * 4;
+        let buffer = unsafe {
+            device.newBufferWithBytes_length_options(
+                std::ptr::NonNull::new(floats.as_ptr() as *mut _).unwrap(),
+                bytes,
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .unwrap();
+        // R32Float (DXGI 41) from float 8: aligned, from float 5: one gap.
+        for (view, first, gap) in [(9_001u32, 8usize, 0u32), (9_002, 5, 1), (9_003, 7, 3)] {
+            let (resource, misalign) =
+                make_buffer_view(&device, &buffer, 77, view, 41, 10, first as u64 * 4);
+            assert_ne!(resource, 0, "view of float {first}");
+            assert_eq!(misalign, gap);
+            let t = texture(view).unwrap();
+            assert_eq!(t.width(), (10 + gap) as usize);
+            let mut out = vec![0f32; t.width()];
+            // SAFETY: a shared buffer-backed texture, read into `out`.
+            unsafe {
+                t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    std::ptr::NonNull::new(out.as_mut_ptr().cast()).unwrap(),
+                    t.width() * 4,
+                    MTLRegion {
+                        origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                        size: objc2_metal::MTLSize { width: t.width(), height: 1, depth: 1 },
+                    },
+                    0,
+                );
+            }
+            // The view's first element is at `misalign` in the Metal view.
+            for k in 0..10 {
+                assert_eq!(out[gap as usize + k], (first + k) as f32);
+            }
+        }
+        // A format with no texture buffer, and a view past the end.
+        assert_eq!(make_buffer_view(&device, &buffer, 77, 9_010, 29, 4, 0), (0, 0));
+        assert_eq!(make_buffer_view(&device, &buffer, 77, 9_011, 41, 65, 0), (0, 0));
+        forget_buffer_views(77);
+        assert!(texture(9_001).is_none() && texture(9_003).is_none());
+    }
+
+    /// The proto table's pixel format numbers are Metal's, and every format
+    /// in it has a texture buffer on this device (or is named here as one
+    /// Metal refuses).
+    #[test]
+    fn typed_formats_are_metal_formats() {
+        use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat, MTLResourceOptions};
+        use victory_metal_proto::texel;
+        assert_eq!(texel::format(2).unwrap().metal as usize, MTLPixelFormat::RGBA32Float.0);
+        assert_eq!(texel::format(41).unwrap().metal as usize, MTLPixelFormat::R32Float.0);
+        assert_eq!(texel::format(26).unwrap().metal as usize, MTLPixelFormat::RG11B10Float.0);
+        assert_eq!(texel::format(24).unwrap().metal as usize, MTLPixelFormat::RGB10A2Unorm.0);
+        assert_eq!(texel::format(87).unwrap().metal as usize, MTLPixelFormat::BGRA8Unorm.0);
+        assert_eq!(texel::format(67).unwrap().metal as usize, MTLPixelFormat::RGB9E5Float.0);
+        assert_eq!(texel::format(18).unwrap().metal as usize, MTLPixelFormat::RG32Sint.0);
+        assert_eq!(texel::format(58).unwrap().metal as usize, MTLPixelFormat::R16Snorm.0);
+        assert_eq!(texel::format(64).unwrap().metal as usize, MTLPixelFormat::R8Sint.0);
+        assert_eq!(texel::format(37).unwrap().metal as usize, MTLPixelFormat::RG16Snorm.0);
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let buffer = device
+            .newBufferWithLength_options(1 << 16, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let mut refused = Vec::new();
+        for dxgi in 0..130u32 {
+            if texel::format(dxgi).is_none() {
+                continue;
+            }
+            if make_buffer_view(&device, &buffer, 5, 20_000 + dxgi, dxgi, 16, 0) == (0, 0) {
+                refused.push(dxgi);
+            }
+        }
+        eprintln!("texture buffer formats Metal refuses here: {refused:?}");
+        // The common ones are served on every Apple GPU.
+        for dxgi in [2, 3, 4, 10, 12, 16, 17, 18, 28, 30, 34, 36, 41, 42, 43, 54, 57, 61, 62] {
+            assert!(!refused.contains(&dxgi), "{dxgi}");
+        }
     }
 }
