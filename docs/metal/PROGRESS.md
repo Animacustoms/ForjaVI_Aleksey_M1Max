@@ -1,0 +1,108 @@
+# Progress
+
+## 28 Nov 2026
+- Audits done (read-only): our GPU pipeline and backend seam, Native-Victory-macOS, our Wine dependency. Findings in ARCHITECTURE.md, DECISIONS.md.
+- Environment: Xcode license accepted, Metal toolchain installed. Metal Shader Converter not installed yet.
+- **M0 passed** (`tools/metal/m0/`, `run.sh`). Our x86_64 Metal dylib is injected into the Wine process (`DYLD_INSERT_LIBRARIES`) and served through a mailbox in shared memory.
+  - Round trip: 0.20 µs.
+  - `newBufferWithBytesNoCopy` works over MEM_PRIVATE (64 KiB–256 MiB) and over MEM_MAPPED memory: placeholder views, two views of one section, and plain `MapViewOfFile`.
+  - Subranges at 4, 16 and 64 KiB offsets work.
+  - Coherent in both directions, also across aliased views. Making a buffer takes 11–48 µs, whatever the size.
+  - GPU writes land in PAGE_READONLY memory without a fault.
+- Metal Shader Converter 4.0 beta 3 installed (by the owner). The probe of our DXIL through it is running.
+
+- **M1 bridge works** (`crates/victory-metal-proto`, `crates/victory-metal-host`, `tools/metal/bridge/run.sh`).
+  - The command ring has unit tests (4, including wraparound across threads); clippy is clean.
+  - The end-to-end test under Wine passes: coherence over private memory and section views; dispatch, commit and fences.
+- **Aliasing result (owner's M2 question 3).**
+  - Correct:
+    - several buffers over the same range;
+    - buffers over two views of one section;
+    - one buffer with overlapping offsets.
+  - Wrong: *partially overlapping* buffer objects within one command buffer. Lost updates: 250–295k of 2M words. No barrier form helps (`memoryBarrierWithScope`, a concurrent encoder plus a barrier, a new encoder). Only a command buffer boundary does.
+  - Rule (DECISIONS D6): one Metal buffer per title mapping, bindings as offsets.
+
+- **MSC probe done** (DECISIONS D8): all 30,725 unique GTA VI shaders convert on target macOS 26 and Apple9.
+- **Binding/sync study done** (BINDING_SYNC.md): explicit root signature, a 24-byte table entry per heap slot, typed buffers as texture views, GPU-side bottom-of-pipe writes.
+- **Section views at different offsets also race** → canonical buffer per section (DECISIONS D7). Measured with 4 and 8 GiB: not wired, the first use costs 0.1–0.5 s once.
+- `VICTORY_METAL=1` in `tools/macos/victory.sh`: builds and injects the dylib through `/usr/bin/env`, since `caffeinate` (SIP) drops `DYLD_*`. victory-gpu connects after the D3D12 device (`native_metal.rs`); nothing is routed yet. The release build is clean.
+
+- **Bridge v2:**
+  - MakeBuffer returns the GPU address into PE memory.
+  - `Resident` (`useResource` on every encoder).
+  - The default barrier is `memoryBarrierWithScope`.
+  - Verified: a kernel reaches its data only through a GPU address in an argument buffer, as MSC's heap entries do.
+- **Address registry** (`victory_metal_proto::registry`, 4 tests) and the glue in victory-gpu (`native_metal.rs`):
+  - with `VICTORY_METAL=1`, each physical section gets one canonical NoCopy buffer over xmem's own whole view (`Section::whole`), kept resident;
+  - the title's views come in through the existing `physical_mapped`/`physical_unmapped` hooks;
+  - `resolve(addr, len)` → (canonical buffer, offset, GPU address).
+  - Hooks in `xmem.rs`: after a section is made, and before it drops.
+  - The bridge connects on the first memory hook, before the device exists.
+  - Private (VirtualAlloc) title memory is not covered yet.
+- **In the game** (prison-cell bench, same build):
+  - `VICTORY_METAL=1` connects to the dylib, and the title's three physical sections get canonical buffers: 710 MB, 185 MB and 6.09 GB.
+  - With the bridge: 183 ms/frame (5.46 fps). Without: 193 ms/frame (5.19 fps). Within noise; the bridge run even translated 3,265 shaders live.
+  - The D3D12 path is unaffected.
+
+- **First end-to-end shader works** (`tools/metal/msc-smoke`, `examples/msc_smoke.rs`; BINDING_SYNC.md §5):
+  - a GFX10 wave32 compute program goes through our emitter (Wine-mode options, real root signature with view marks) → MSC (macOS 26, Apple9) → bridge → M5 Pro GPU;
+  - 0 of 64 words wrong, in 2 table offsets, 2 runs; 547–570 µs dispatch plus commit plus wait;
+  - top-level argument buffer layout as MSC reflects it: constants first, then 8 bytes per root view;
+  - heap entry `{gpuVA, 0, byte length}`; slot = (table offset + range offset) / 32;
+  - write marks work unchanged;
+  - gotchas: MSC segfaults on `"A | B"` flag strings in the root signature JSON; a NoCopy buffer's GPU address ≠ its CPU address.
+- **Private memory measured:**
+  - NoCopy over reserved-only pages is refused;
+  - after decommit and recommit, a live buffer keeps the old pages (262,144 of 262,144 words stale), while a buffer made again is coherent.
+  - → The registry gets private regions per commit, and a commit replaces the overlapping regions (DECISIONS D9). Commit hook in `XMemVirtualAlloc`, release in `XMemFreeDefault`; 6 registry tests.
+- **Descriptor census** (`native_metal::census`, in `make_marked`, so every path counts).
+  - Prison cell: 59.3 million slots made (about 250,000 a second).
+  - Breakdown:
+    - **70.8 % raw or structured buffers that resolve in the registry**, so they could be native now;
+    - 3.4 % buffers outside it;
+    - 6.1 % typed buffers;
+    - 8.8 % textures;
+    - 10.8 % other (a resource with neither buffer bytes nor a texture copy).
+  - 95 % of buffer views resolve.
+  - Cost: none measurable (190 vs 193 ms).
+  - Private regions in the game: 8 regions, 4.5 GB, beside 7.1 GB of physical sections.
+
+- **Submission census** (N5): 7,479 empty, **0 compute only**, 2,448 draws only, 22,468 both (3,319,351 dispatches, about 148 per submission).
+  - Routing whole compute-only submissions natively is not possible in GTA VI.
+  - Routing single dispatches needs GPU-side ordering against D3DMetal's queue.
+- **DXIL → pipeline inside the dylib** (`victory-metal-host/src/msc.rs`, `libmetalirconverter` via `dlopen`, macOS 26 and Apple9, entry `victory_main`; ring command `MakeComputeDxil`, VERSION 3):
+  - the smoke test passes with DXIL instead of a prebuilt metallib;
+  - 4 conversion threads keep the ring free;
+  - a dispatch on a pipeline still converting waits for it.
+- victory-gpu sends every compute pipeline it makes (same DXIL, same root signature) to the native side.
+  - **Game run N6: 1,192 of 1,192 compute pipelines made natively, 0 refused.**
+  - Frame time unchanged: 188 ms.
+- **Probe (a) passes** (`VICTORY_METAL_SPY=1`, `victory-metal-host/src/spy.rs`; runs N7 and N8).
+  - D3DMetal commits through **Metal 4 queues** (`AGXG17XFamilyCommandQueue_mtlnext`):
+    - about 8,700 commits of one command buffer each;
+    - about 17,400 `signalEvent:value:` (2 per commit) and about 2,160 `waitForEvent:value:`;
+    - 13 distinct events.
+  - Legacy command buffers: only 5–9 in the whole run.
+  - D3DMetal's fences are Metal events on Metal 4 queues, and our dylib sees both the queue objects and the events. So the native queue can wait for D3DMetal's last signal (`encodeWaitForEvent`), and D3DMetal's queue can be made to wait for ours (`waitForEvent:` on its queue before its next commit). That is GPU-side ordering without CPU stalls, and makes M2 (a) possible.
+
+- **D3D12 ↔ native interop, measured** (`examples/d3d_interop.rs`, `tools/metal/interop/run.sh`). This is a real D3D12 queue under D3DMetal; our buffers are NoCopy views of its mapped upload and readback buffers.
+  - **B, native write, `BeforeD3D`, then D3D12 copy:** exact, 16.7M words. Without ordering, every word is wrong. D3DMetal's queue really does wait for our event.
+  - **A, D3D12 copy (held 30 ms behind a gate), `AfterD3D`, then native +1:**
+    - 24 of 30 runs wrong, but only in the first roughly 1.2M words (about 5 MB);
+    - with a long dispatch in between, 0 of 20 wrong;
+    - without ordering, every word is wrong.
+    - So the GPU ordering holds, but data D3DMetal writes into its mapped readback memory arrives after the signal, from the start of the buffer (it looks like a CPU copy after completion; not proven).
+  - Consequence: order on the GPU (D10), but exchange data only through title memory the backend shares itself, never through D3DMetal's mapped heaps or its shadows.
+  - Native dispatches pay off where their inputs and outputs live in title memory and the D3D12 work in the same submission does not depend on them. Otherwise whole submissions natively (M3).
+
+## Backlog (by priority)
+1. M2: the first end-to-end shader, our emitter → MSC → bridge → GPU, with a verified result (an agent is on it).
+2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.
+3. M2: route the title's compute dispatches with buffer-only bindings to the bridge, behind a switch.
+2. M1 rest: `VICTORY_METAL=1` in victory.sh and play scripts; a registry from title mapping to buffer in victory-gpu (one buffer per VirtualAlloc region or section view).
+3. M2: the native compute path.
+
+## Technical debt
+- The game-side code does not route title work to the native queue yet; everything native is measured beside the D3D12 path (`VICTORY_METAL=1`).
+- The spy hooks (`spy.rs`) swap methods on Apple's GPU classes. They are D3DMetal and macOS specific, so they are checked at start-up (D10).
+- victory-gpu and victory-hle are not rustfmt-clean in general (2,012 places before this work). The new crates and `native_metal.rs` are formatted.
