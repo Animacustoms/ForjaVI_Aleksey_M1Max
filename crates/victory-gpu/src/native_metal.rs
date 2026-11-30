@@ -1124,6 +1124,15 @@ pub(crate) mod textures {
         }
     }
 
+    /// Whether the Mac side keeps the textures the bridge holds resident
+    /// through a residency set on its queue (`VICTORY_METAL_TEXTURE_RESIDENCY=1`,
+    /// read there too), so a shader that indexes the heap itself reads
+    /// textures no table names without a `useResource` each pass.
+    pub(crate) fn residency_set() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TEXTURE_RESIDENCY") && base().is_some())
+    }
+
     /// Whether typed buffer views get texture buffer views
     /// (`VICTORY_METAL_TYPED=1`, bridge on).
     pub(crate) fn typed_enabled() -> bool {
@@ -2459,13 +2468,19 @@ pub(crate) mod recorder {
                 .map(|(name, n)| format!("{name} {n}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let bindless = if super::textures::residency_set() {
+                "their textures are kept resident by the Mac side's residency set"
+            } else {
+                "their textures are not declared"
+            };
             tracing::info!(
-                "native Metal texture binds (per-bind check): {} draws and dispatches read textures or samplers, {} served natively ({} textures declared in use); stopped by: {by}; {} binds index the heap itself (their textures are not declared)",
+                "native Metal texture binds (per-bind check): {} draws and dispatches read textures or samplers, {} served natively ({} textures declared in use); stopped by: {by}; {} binds index the heap itself ({bindless})",
                 n[0],
                 n[1],
                 TEXTURES_DECLARED.load(Relaxed),
                 BINDLESS_BINDS.load(Relaxed)
             );
+            crate::draw::native_slots::report();
         }
         let c = load(&COPIES);
         tracing::info!(

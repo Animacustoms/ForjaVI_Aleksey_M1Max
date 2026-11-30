@@ -138,6 +138,10 @@ struct NativeTargets {
 /// mac: table entries a list prepared already (`VICTORY_TABLE_MEMO`).
 pub(crate) mod table_memo;
 
+/// The per-bind texture check of native draw lists and its counters
+/// (`VICTORY_METAL_NATIVE_DRAWS=1`).
+pub(crate) mod native_slots;
+
 /// Where the clamps of a run of indirect draws go: `clamps`, the host list
 /// before the one at `into`, still open, as long as that one has `writes`
 /// dispatches and copies (a later one may write the arguments). Those of
@@ -1066,7 +1070,9 @@ impl State {
                 self.host_roots[1] = if compute { root } else { 0 };
             }
             if per_slot && texture_block.is_none() {
-                texture_block = self.native_texture_slots(compute, &t.used, &made, &mut declared).err();
+                texture_block = self
+                    .native_texture_slots(compute, &t.used, &made, t.host.heap, &mut declared)
+                    .err();
             }
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
@@ -1424,63 +1430,6 @@ impl State {
         if block.is_none() {
             self.native_textures = declared;
         }
-    }
-
-    /// The textures and samplers `used` reads through tables, against the
-    /// mirrors of the heaps the tables lie in (`VICTORY_METAL_NATIVE_DRAWS=1`):
-    /// the bridge texture of each texture slot is added to `found`; the
-    /// first slot the native side has nothing for stops the bind. `made`:
-    /// the stage's tables made afresh, whose descriptors are in dynamic slots.
-    fn native_texture_slots(
-        &self,
-        compute: bool,
-        used: &[UsedResource],
-        made: &[(u8, u32)],
-        found: &mut Vec<victory_metal_proto::TextureUse>,
-    ) -> Result<(), crate::native_metal::recorder::TextureBlock> {
-        use crate::native_metal::recorder::TextureBlock::{NoMirror, NoSampler, NoTexture, Unmapped};
-        for u in used {
-            let sampler = u.kind == ResourceType::Sampler;
-            if !sampler && !(matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8) {
-                continue;
-            }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)).filter(|_| u.root == RootType::Table)
-            else {
-                return Err(Unmapped);
-            };
-            let (heap, index) = match made.iter().find(|m| m.0 == u.slot) {
-                // Dynamic slots are the view heaps' (32-byte descriptors).
-                Some(_) if sampler => return Err(Unmapped),
-                Some(&(_, at)) => (self.heap_of(table), Some(at / 32 + u.table_offset_dwords / 8)),
-                None => {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    let heap = self.heap_of(handle);
-                    (heap, heap.and_then(|h| h.index(handle)))
-                }
-            };
-            let (Some(heap), Some(index)) = (heap, index) else {
-                return Err(Unmapped);
-            };
-            let Some(host) = heap.host() else {
-                return Err(Unmapped);
-            };
-            match host.native_slot_written(index) {
-                None => return Err(NoMirror),
-                Some(false) => return Err(if sampler { NoSampler } else { NoTexture }),
-                Some(true) => {}
-            }
-            if sampler {
-                continue;
-            }
-            let Some(Some(t)) = host.native_texture(index) else {
-                return Err(NoTexture);
-            };
-            match found.iter_mut().find(|f| f.texture == t.texture) {
-                Some(f) => f.write |= t.write,
-                None => found.push(t),
-            }
-        }
-        Ok(())
     }
 
     /// The heap index of a raw view (`uav`: unordered access) of the host

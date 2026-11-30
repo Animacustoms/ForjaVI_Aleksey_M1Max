@@ -135,6 +135,20 @@ impl Heap {
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
+    /// How many descriptors `handle` lies past this heap's last (0 for a
+    /// handle inside the heap or before it): for the native texture check's
+    /// counters (`crate::draw::native_slots`).
+    #[cfg(windows)]
+    pub(crate) fn overshoot(&self, handle: u64) -> u64 {
+        let Some(step) = increment(self.desc.kind).map(u64::from) else {
+            return 0;
+        };
+        let Some(at) = handle.checked_sub(self.start) else {
+            return 0;
+        };
+        (at / step + 1).saturating_sub(u64::from(self.desc.count))
+    }
+
     /// The descriptor handle for title slot `index` in this heap, if in range.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -178,6 +192,15 @@ fn unregister_heap(heaps: &mut Vec<Registration>, at: usize) {
 
 #[cfg(any(windows, test))]
 static AMBIGUOUS_RANGE: std::sync::Once = std::sync::Once::new();
+
+/// Whether `handle` lies in a registered shader-visible heap, bound by the
+/// list or not: for the native texture check's counters
+/// (`crate::draw::native_slots`).
+#[cfg(windows)]
+pub(crate) fn in_shader_heap(handle: u64) -> bool {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().any(|&(start, end, _)| (start..end).contains(&handle))
+}
 
 /// The heap owning `handle`, if exactly one registered range contains it.
 #[cfg(any(windows, test))]
