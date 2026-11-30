@@ -8,6 +8,8 @@
 #[cfg(target_os = "macos")]
 pub mod depth;
 #[cfg(target_os = "macos")]
+pub mod indirect;
+#[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 pub mod msc;

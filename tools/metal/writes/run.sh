@@ -1,15 +1,15 @@
 #!/bin/bash
-# Builds victory-metal-host (x86_64 Mac dylib) and the bridge's write_values
-# and copy_buffers tests (PE), and runs them under VIctory's Wine with the
+# Builds victory-metal-host (x86_64 Mac dylib) and the bridge's write_values,
+# copy_buffers and indirect tests (PE), and runs them under VIctory's Wine with the
 # dylib injected, in a Wine prefix of its own (it never touches the game's).
-# No metallib needed. Arguments name the tests to run (default: both).
+# No metallib needed. Arguments name the tests to run (default: all three).
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 OUT=${WRITES_OUT:-$ROOT/target/metal-writes}; mkdir -p "$OUT"
 cargo build -q --release -p victory-metal-host --target x86_64-apple-darwin
-TESTS=${*:-write_values copy_buffers}
+TESTS=${*:-write_values copy_buffers indirect}
 for t in $TESTS; do
     cargo build -q --release -p victory-metal-proto --example "$t" --target x86_64-pc-windows-gnullvm
 done

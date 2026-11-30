@@ -183,6 +183,8 @@ fn serve(shared: Shared) {
         byte_copy: None,
         samplers: crate::sampler::Samplers::default(),
         depth: crate::depth::DepthStates::default(),
+        clamp: None,
+        budget: None,
     };
     shared.header().alive.store(1, Ordering::Release);
     // The byte-copy kernel now (about 0.2 s to compile), not at the first
@@ -258,6 +260,12 @@ struct Server {
     samplers: crate::sampler::Samplers,
     /// Depth and stencil states of [`Cmd::MakeDepthStencil`], by id.
     depth: crate::depth::DepthStates,
+    /// The indirect clamp kernel (`crate::indirect::CLAMP`), compiled the
+    /// first time a record comes (`None` inside: Metal refused it).
+    clamp: Option<Option<Pipeline>>,
+    /// The open command buffer's indirect budget word, by that buffer's
+    /// address (`Cmd::ClampIndirect`).
+    budget: Option<(usize, Buffer)>,
 }
 
 /// A compute pipeline to convert from DXIL and make.
@@ -583,6 +591,102 @@ impl Server {
 
     /// The byte-copy kernel, compiled from [`BYTE_COPY`] the first time
     /// (Metal's own compiler, so no toolchain is needed).
+    /// Indirect records clamped on the GPU (`Cmd::ClampIndirect`): the
+    /// kernel of [`crate::indirect::CLAMP`], one group of 64, in the open
+    /// compute encoder, then a buffer barrier so the indirect work after it
+    /// reads what it wrote. The budget is per command buffer.
+    fn clamp_indirect(
+        &mut self,
+        shared: &Shared,
+        [kind, stride, records, widest]: [u32; 4],
+        args: victory_metal_proto::Binding,
+        count: Option<victory_metal_proto::Binding>,
+        dest: victory_metal_proto::Binding,
+    ) {
+        if records == 0 {
+            return;
+        }
+        if kind > 3 || stride % 4 != 0 || args.offset % 4 != 0 || dest.offset % 4 != 0 {
+            shared.fail(&format!("indirect clamp of kind {kind}, stride {stride}: not done"));
+            return;
+        }
+        let size = [16u64, 20, 12, 12][kind as usize];
+        let len = u64::from(stride) * u64::from(records - 1) + size;
+        let get = |b: victory_metal_proto::Binding, len: u64| {
+            self.buffers
+                .get(&b.buffer)
+                .filter(|buf| b.offset + len <= buf.length() as u64)
+                .cloned()
+        };
+        let (Some(a), Some(d)) = (get(args, len), get(dest, len)) else {
+            shared.fail(&format!("indirect clamp of {records} records outside its buffers"));
+            return;
+        };
+        let c = match count {
+            Some(c) => match get(c, 4) {
+                Some(b) => Some((b, c.offset)),
+                None => {
+                    shared.fail("indirect count outside its buffer");
+                    return;
+                }
+            },
+            None => None,
+        };
+        if self.clamp.is_none() {
+            let made = crate::indirect::compile(&self.device, crate::indirect::CLAMP, "victory_clamp_indirect");
+            if let Err(e) = &made {
+                shared.fail(&format!("indirect clamp kernel: {e}"));
+            }
+            self.clamp = Some(made.ok());
+        }
+        let Some(Some(pipeline)) = self.clamp.clone() else {
+            return;
+        };
+        if !self.open_encoder(shared) {
+            return;
+        }
+        let Some((cb, Some(enc))) = &self.open else {
+            return;
+        };
+        let key = Retained::as_ptr(cb) as *const () as usize;
+        if self.budget.as_ref().is_none_or(|(k, _)| *k != key) {
+            let Some(b) = self.device.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared) else {
+                shared.fail("no indirect budget word");
+                return;
+            };
+            self.budget = Some((key, b));
+        }
+        let Some((_, budget)) = &self.budget else {
+            return;
+        };
+        let p = crate::indirect::Params {
+            kind,
+            stride,
+            records,
+            counted: c.is_some() as u32,
+            widest,
+        };
+        enc.setComputePipelineState(&pipeline);
+        // SAFETY: live buffers, the ranges checked above.
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&a), args.offset as usize, 0);
+            enc.setBuffer_offset_atIndex(Some(&d), dest.offset as usize, 1);
+            enc.setBuffer_offset_atIndex(Some(budget), 0, 2);
+            match &c {
+                Some((b, at)) => enc.setBuffer_offset_atIndex(Some(b), *at as usize, 3),
+                None => enc.setBuffer_offset_atIndex(Some(budget), 0, 3),
+            }
+            enc.setBytes_length_atIndex(
+                NonNull::from(&p).cast(),
+                std::mem::size_of::<crate::indirect::Params>(),
+                4,
+            );
+        }
+        let one = |n| MTLSize { width: n, height: 1, depth: 1 };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(one(1), one(64));
+        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
     fn byte_copy(&mut self, shared: &Shared) -> Option<Pipeline> {
         if self.byte_copy.is_none() {
             let made = self
@@ -971,6 +1075,81 @@ impl Server {
                 };
                 enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
             }
+            Cmd::DispatchIndirect {
+                pipeline,
+                threads,
+                indirect,
+                buffers,
+                bytes_index,
+                bytes,
+            } => {
+                if self.pending.contains(&pipeline) {
+                    self.collect(shared, true);
+                }
+                if !self.pipelines.contains_key(&pipeline) {
+                    shared.fail(&format!("indirect dispatch with unknown pipeline {pipeline}"));
+                    return;
+                }
+                let Some(args) = self.buffers.get(&indirect.buffer).cloned() else {
+                    shared.fail(&format!("indirect dispatch reads unknown buffer {}", indirect.buffer));
+                    return;
+                };
+                if !self.open_encoder(shared) {
+                    return;
+                }
+                let p = &self.pipelines[&pipeline];
+                let Some((_, Some(enc))) = &self.open else {
+                    return;
+                };
+                enc.setComputePipelineState(p);
+                for b in buffers.iter() {
+                    let Some(buf) = self.buffers.get(&b.buffer) else {
+                        shared.fail(&format!("dispatch binds unknown buffer {}", b.buffer));
+                        return;
+                    };
+                    // SAFETY: a live buffer; the offset is the title's.
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize)
+                    };
+                }
+                if let Some(ptr) = NonNull::new(bytes.as_ptr() as *mut std::ffi::c_void)
+                    .filter(|_| !bytes.is_empty())
+                {
+                    // SAFETY: Metal copies the bytes during the call.
+                    unsafe { enc.setBytes_length_atIndex(ptr, bytes.len(), bytes_index as usize) };
+                }
+                let size = MTLSize {
+                    width: threads[0] as usize,
+                    height: threads[1] as usize,
+                    depth: threads[2] as usize,
+                };
+                // SAFETY: a live buffer; the clamp wrote three words there.
+                unsafe {
+                    enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                        &args,
+                        indirect.offset as usize,
+                        size,
+                    )
+                };
+            }
+            Cmd::ClampIndirect {
+                kind,
+                stride,
+                records,
+                widest,
+                args,
+                count,
+                dest,
+            } => self.clamp_indirect(shared, [kind, stride, records, widest], args, count, dest),
+            Cmd::MakeLibrarySource { id, source } => match self
+                .device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+            {
+                Ok(l) => {
+                    self.libraries.insert(id, l);
+                }
+                Err(e) => shared.fail(&format!("library {id} from source: {}", e.localizedDescription())),
+            },
             Cmd::WriteValues { writes } => self.write_values(shared, writes),
             Cmd::CopyBuffers { copies } => self.copy_buffers(shared, copies),
             Cmd::Barrier => match self.barrier {

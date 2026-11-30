@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -91,6 +91,9 @@ pub enum Op {
     CopyBuffers = 14,
     MakeSamplers = 15,
     MakeDepthStencil = 16,
+    ClampIndirect = 17,
+    DispatchIndirect = 18,
+    MakeLibrarySource = 19,
 }
 
 impl Op {
@@ -113,6 +116,9 @@ impl Op {
             14 => Op::CopyBuffers,
             15 => Op::MakeSamplers,
             16 => Op::MakeDepthStencil,
+            17 => Op::ClampIndirect,
+            18 => Op::DispatchIndirect,
+            19 => Op::MakeLibrarySource,
             _ => return None,
         })
     }
@@ -330,6 +336,38 @@ pub enum Cmd<'a> {
     /// through a staging buffer. Offsets and lengths are 4-byte multiples.
     CopyBuffers {
         copies: BufferCopies<'a>,
+    },
+    /// The title's indirect records bounded on the GPU into `dest`, at the
+    /// same stride, after the work before it (VIctory's clamp, done by a
+    /// kernel of the Mac side): `records` of `kind` (0 draw, 1 indexed
+    /// draw, 2 dispatch, 3 mesh dispatch) at `args`, `stride` bytes apart;
+    /// with `count`, the records past the title's count are written empty,
+    /// as Metal has no count buffer. Dispatches are held to `widest` groups
+    /// in x. Offsets and the stride are 4-byte multiples.
+    ClampIndirect {
+        kind: u32,
+        stride: u32,
+        records: u32,
+        widest: u32,
+        args: Binding,
+        count: Option<Binding>,
+        dest: Binding,
+    },
+    /// [`Cmd::Dispatch`] with its group counts read by the GPU from
+    /// `indirect` (three words, as [`Cmd::ClampIndirect`] writes them).
+    DispatchIndirect {
+        pipeline: u32,
+        threads: [u32; 3],
+        indirect: Binding,
+        buffers: Bindings<'a>,
+        bytes_index: u32,
+        bytes: &'a [u8],
+    },
+    /// Library `id` from Metal source, compiled by Metal at run time (no
+    /// toolchain), for [`Cmd::MakeCompute`].
+    MakeLibrarySource {
+        id: u32,
+        source: &'a str,
     },
 }
 
@@ -775,6 +813,62 @@ impl Record {
         }
         r
     }
+    /// [`Cmd::ClampIndirect`]; the bindings' `index` is not used.
+    #[allow(clippy::too_many_arguments)] // the clamp's inputs, as D3D12 gives them
+    pub fn clamp_indirect(
+        kind: u32,
+        stride: u32,
+        records: u32,
+        widest: u32,
+        args: Binding,
+        count: Option<Binding>,
+        dest: Binding,
+    ) -> Record {
+        let c = count.unwrap_or(Binding { buffer: 0, index: 0, offset: 0 });
+        Record::new(Op::ClampIndirect)
+            .u32(kind)
+            .u32(stride)
+            .u32(records)
+            .u32(widest)
+            .u32(count.is_some() as u32)
+            .u32(args.buffer)
+            .u32(c.buffer)
+            .u32(dest.buffer)
+            .u64(args.offset)
+            .u64(c.offset)
+            .u64(dest.offset)
+    }
+    pub fn dispatch_indirect(
+        pipeline: u32,
+        threads: [u32; 3],
+        indirect: Binding,
+        buffers: &[Binding],
+        bytes_index: u32,
+        bytes: &[u8],
+    ) -> Record {
+        let mut r = Record::new(Op::DispatchIndirect).u32(pipeline);
+        for v in threads {
+            r = r.u32(v);
+        }
+        r = r
+            .u32(indirect.buffer)
+            .u32(0)
+            .u64(indirect.offset)
+            .u32(buffers.len() as u32)
+            .u32(bytes_index)
+            .u32(bytes.len() as u32)
+            .u32(0);
+        for b in buffers {
+            r = r.u32(b.buffer).u32(b.index).u64(b.offset);
+        }
+        r.raw(bytes)
+    }
+    pub fn make_library_source(id: u32, source: &str) -> Record {
+        Record::new(Op::MakeLibrarySource)
+            .u32(id)
+            .u32(source.len() as u32)
+            .raw(source.as_bytes())
+    }
     pub fn make_depth_stencil(id: u32, desc: &DepthStencilDesc, reply: u64) -> Record {
         let mut r = Record::new(Op::MakeDepthStencil).u32(id).u32(0).u64(reply);
         for v in desc {
@@ -986,6 +1080,50 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 samplers: &p[24..24 + 52 * n],
                 table: u64_at(p, 8),
                 reply: u64_at(p, 16),
+            })
+        }
+        Op::ClampIndirect => {
+            need(56)?;
+            let b = |buffer, offset| Binding { buffer, index: 0, offset };
+            Some(Cmd::ClampIndirect {
+                kind: u32_at(p, 0),
+                stride: u32_at(p, 4),
+                records: u32_at(p, 8),
+                widest: u32_at(p, 12),
+                args: b(u32_at(p, 20), u64_at(p, 32)),
+                count: (u32_at(p, 16) != 0).then(|| b(u32_at(p, 24), u64_at(p, 40))),
+                dest: b(u32_at(p, 28), u64_at(p, 48)),
+            })
+        }
+        Op::DispatchIndirect => {
+            need(48)?;
+            let (nbuf, bytes_index, nbytes) = (
+                u32_at(p, 32) as usize,
+                u32_at(p, 36),
+                u32_at(p, 40) as usize,
+            );
+            need(48 + 16 * nbuf + nbytes)?;
+            let b = 48 + 16 * nbuf;
+            Some(Cmd::DispatchIndirect {
+                pipeline: u32_at(p, 0),
+                threads: [u32_at(p, 4), u32_at(p, 8), u32_at(p, 12)],
+                indirect: Binding {
+                    buffer: u32_at(p, 16),
+                    index: 0,
+                    offset: u64_at(p, 24),
+                },
+                buffers: Bindings(&p[48..b]),
+                bytes_index,
+                bytes: &p[b..b + nbytes],
+            })
+        }
+        Op::MakeLibrarySource => {
+            need(8)?;
+            let n = u32_at(p, 4) as usize;
+            need(8 + n)?;
+            Some(Cmd::MakeLibrarySource {
+                id: u32_at(p, 0),
+                source: std::str::from_utf8(&p[8..8 + n]).map_err(|_| DecodeError::Short(op))?,
             })
         }
         Op::MakeDepthStencil => {
@@ -1288,6 +1426,12 @@ mod tests {
         s.push(&Record::make_samplers(&smp, 0xd000, 0xe000), || {});
         let ds: DepthStencilDesc = std::array::from_fn(|k| k as u32 + 1);
         s.push(&Record::make_depth_stencil(7, &ds, 0xf000), || {});
+        let bind = |buffer, offset| Binding { buffer, index: 0, offset };
+        s.push(&Record::clamp_indirect(2, 12, 300, 1 << 20, bind(3, 0x40), Some(bind(4, 0x8)), bind(5, 0x100)), || {});
+        s.push(&Record::clamp_indirect(1, 20, 2, 0, bind(3, 0), None, bind(5, 0)), || {});
+        let bb = [Binding { buffer: 6, index: 1, offset: 0x10 }];
+        s.push(&Record::dispatch_indirect(9, [64, 1, 1], bind(5, 0x18), &bb, 3, &[1, 2, 3, 4]), || {});
+        s.push(&Record::make_library_source(11, "kernel void k() {}"), || {});
         let mut n = 0;
         drain(&s, |c| {
             match (n, c) {
@@ -1393,11 +1537,40 @@ mod tests {
                         reply: 0xf000,
                     },
                 ) => assert_eq!(desc, ds),
+                (
+                    15,
+                    Cmd::ClampIndirect {
+                        kind: 2,
+                        stride: 12,
+                        records: 300,
+                        widest: 1048576,
+                        args,
+                        count: Some(count),
+                        dest,
+                    },
+                ) => assert_eq!((args.buffer, args.offset, count.buffer, count.offset, dest.buffer, dest.offset), (3, 0x40, 4, 0x8, 5, 0x100)),
+                (16, Cmd::ClampIndirect { kind: 1, count: None, records: 2, .. }) => {}
+                (
+                    17,
+                    Cmd::DispatchIndirect {
+                        pipeline: 9,
+                        threads: [64, 1, 1],
+                        indirect,
+                        buffers,
+                        bytes_index: 3,
+                        bytes,
+                    },
+                ) => {
+                    assert_eq!((indirect.buffer, indirect.offset), (5, 0x18));
+                    assert_eq!(buffers.iter().collect::<Vec<_>>(), bb);
+                    assert_eq!(bytes, [1, 2, 3, 4]);
+                }
+                (18, Cmd::MakeLibrarySource { id: 11, source }) => assert_eq!(source, "kernel void k() {}"),
                 (n, c) => panic!("record {n}: {c:?}"),
             }
             n += 1;
         });
-        assert_eq!(n, 15);
+        assert_eq!(n, 19);
     }
 
     /// Many records of varying size through a small ring: wraps land at every
