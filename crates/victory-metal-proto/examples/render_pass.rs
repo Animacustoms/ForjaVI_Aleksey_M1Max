@@ -63,6 +63,8 @@ using Tri = metal::mesh<V, void, 3, 1, metal::topology::triangle>;
         m.set_primitive_count(1);
     }
 }
+struct Top { device const float4 *pixel; };
+fragment float4 victory_test_fs_ptr(V in [[stage_in]], device const Top &top [[buffer(2)]]) { return top.pixel[0]; }
 kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) { x[0] += 1; }
 }
@@ -343,6 +345,36 @@ kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_p
         let (p, _) = r.read()?;
         let us = t.elapsed().as_secs_f64() * 1e6;
         r.check(&format!("1000 draws in one pass ({:.2} µs a draw)", us / 1000.0), p[INSIDE] == [255, 0, 0, 255], format!("inside {:?}", p[INSIDE]), us);
+
+        // 15. The fragment stage reads the top-level buffer bound at index 2
+        //     (converted pixel shaders do), and what that names by GPU
+        //     address only: a second buffer, resident (the game's heaps
+        //     and tables), is in use by the render pass.
+        const TOP: usize = 0x500;
+        const PIXEL: usize = 0x600;
+        let reply = Box::new(0u64);
+        r.c.push(&Record::make_buffer_reply(2, mem as u64, LEN as u64, &*reply as *const u64 as u64));
+        r.c.push(&Record::resident(2, true));
+        let f = r.c.commit();
+        r.c.wait(f, T)?;
+        // SAFETY: the Mac side wrote the address before the wait ended.
+        let gpu = unsafe { (&*reply as *const u64).read_volatile() };
+        if gpu == 0 {
+            return Err("no GPU address for the second buffer".into());
+        }
+        r.c.push(&Record::make_render_source(5, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs_ptr"));
+        // SAFETY: inside the committed memory, aligned.
+        unsafe {
+            (mem.add(TOP) as *mut u64).write(gpu + PIXEL as u64);
+            (mem.add(PIXEL) as *mut [f32; 4]).write([0.0, 0.5, 1.0, 1.0]);
+        }
+        r.triangle(0.5, [1.0, 0.0, 0.0, 1.0]);
+        r.c.push(&Record::begin_pass(&[clear(blue)], None));
+        r.state(5, 0);
+        r.c.push(&Record::draw(3, [3, 1, 0, 0], &[r.at(VERTS, 0), r.at(TOP, 2)]));
+        r.c.push(&Record::end_pass());
+        let (p, us) = r.read()?;
+        r.check("a fragment stage reads the buffer at index 2 and a resident buffer through it", p[INSIDE] == [0, 128, 255, 255] && p[OUTSIDE] == [64, 128, 191, 255], format!("inside {:?}", p[INSIDE]), us);
         Ok(r.failures)
     }
 }

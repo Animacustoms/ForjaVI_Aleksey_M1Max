@@ -9,7 +9,7 @@ use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLLibrary, MTLResource,
-    MTLIndexType, MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder, MTLResourceOptions, MTLResourceUsage,
+    MTLIndexType, MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderStages, MTLResourceOptions, MTLResourceUsage,
     MTLSharedEvent, MTLSize, MTLTexture,
 };
 use std::collections::{HashMap, HashSet};
@@ -366,9 +366,31 @@ impl Server {
                 return false;
             };
             // SAFETY: a live buffer.
-            unsafe { enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize) };
+            unsafe {
+                enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
+                // The converter's fragment stages read the same heap, sampler
+                // and top-level argument buffers (indices 0 to 2); the vertex
+                // stage's draw arguments and stage-in buffers are its own.
+                if b.index < victory_metal_proto::native::SHARED_BIND_POINTS {
+                    enc.setFragmentBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
+                }
+            }
         }
         true
+    }
+
+    /// Marks the resident buffers in use by every stage of a render pass,
+    /// as [`Self::encoder`] does for compute: the argument buffers name
+    /// them by GPU address only.
+    fn render_resident(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        let stages = MTLRenderStages::Vertex | MTLRenderStages::Fragment | MTLRenderStages::Object | MTLRenderStages::Mesh;
+        for b in self.resident.iter().filter_map(|id| self.buffers.get(id)) {
+            enc.useResource_usage_stages(
+                ProtocolObject::from_ref(&**b),
+                MTLResourceUsage::Read | MTLResourceUsage::Write,
+                stages,
+            );
+        }
     }
 
     /// Binds a mesh dispatch's buffers to the object and mesh stages.
@@ -387,6 +409,9 @@ impl Server {
             unsafe {
                 enc.setObjectBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
                 enc.setMeshBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
+                if b.index < victory_metal_proto::native::SHARED_BIND_POINTS {
+                    enc.setFragmentBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
+                }
             }
         }
         true
@@ -1229,6 +1254,13 @@ impl Server {
                 self.resident.retain(|&r| r != id);
                 if on {
                     self.resident.push(id);
+                    if let (Some(enc), Some(b)) = (&self.render, self.buffers.get(&id)) {
+                        enc.useResource_usage_stages(
+                            ProtocolObject::from_ref(&**b),
+                            MTLResourceUsage::Read | MTLResourceUsage::Write,
+                            MTLRenderStages::Vertex | MTLRenderStages::Fragment | MTLRenderStages::Object | MTLRenderStages::Mesh,
+                        );
+                    }
                     if let (Some((_, Some(enc))), Some(b)) = (&self.open, self.buffers.get(&id)) {
                         enc.useResource_usage(
                             ProtocolObject::from_ref(&**b),
@@ -1471,7 +1503,10 @@ impl Server {
                     return;
                 };
                 match cb.renderCommandEncoderWithDescriptor(&d) {
-                    Some(r) => self.render = Some(r),
+                    Some(r) => {
+                        self.render_resident(&r);
+                        self.render = Some(r);
+                    }
                     None => shared.fail("no render encoder"),
                 }
             }
@@ -1504,13 +1539,8 @@ impl Server {
                     shared.fail("draw outside a pass");
                     return;
                 };
-                for b in buffers.iter() {
-                    let Some(buf) = self.buffers.get(&b.buffer) else {
-                        shared.fail(&format!("draw binds unknown buffer {}", b.buffer));
-                        return;
-                    };
-                    // SAFETY: a live buffer.
-                    unsafe { enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize) };
+                if !self.bind_draw_buffers(shared, enc, buffers) {
+                    return;
                 }
                 // Metal Shader Converter's draw arguments and index type
                 // (`IRRuntimeDrawPrimitives`): `IRRuntimeDrawParams`, then
@@ -1661,13 +1691,8 @@ impl Server {
                     shared.fail(&format!("indirect draw reads unknown buffer {}", indirect.buffer));
                     return;
                 };
-                for b in buffers.iter() {
-                    let Some(buf) = self.buffers.get(&b.buffer) else {
-                        shared.fail(&format!("draw binds unknown buffer {}", b.buffer));
-                        return;
-                    };
-                    // SAFETY: a live buffer.
-                    unsafe { enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize) };
+                if !self.bind_draw_buffers(shared, enc, buffers) {
+                    return;
                 }
                 let non_indexed: u16 = 0;
                 // SAFETY: a live buffer; the clamp wrote the arguments there.

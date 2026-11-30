@@ -234,3 +234,9 @@ VERSION 16 added op 35 (`MakeBufferView`) after 34, so nothing moved. Ops 0 to 2
 - The game-side code does not route title work to the native queue yet; everything native is measured beside the D3D12 path (`VICTORY_METAL=1`).
 - The spy hooks (`spy.rs`) swap methods on Apple's GPU classes. They are D3DMetal and macOS specific, so they are checked at start-up (D10).
 - victory-gpu and victory-hle are not rustfmt-clean in general (2,012 places before this work). The new crates and `native_metal.rs` are formatted.
+
+## 30 Nov 2026 (native-submissions)
+- **Native draw lists, encode and validate** (RENDER_PATH.md, "Native draw lists"): `native::records` takes targets, clears and draws and cuts the render passes; the game records them behind `VICTORY_METAL_NATIVE_DRAWS=1|census` (off by default, nothing pushed); Wine test `native_draws` (9 cases, pixels) passes on an M5 Pro.
+- **Fixed on the Mac side:** draws bound heap, sampler and top-level buffers to the vertex stage only, and render encoders never made resident buffers resident. Test: `render_pass` case 15 (a pixel stage reading a resident buffer through the top-level buffer).
+- **Fixed in the recorder:** an indirect dispatch that was not one record (`max > 1` or a count buffer) left no op in a list that still counted as whole; it now stops the list (`INDIRECT`).
+- **Blockers found for whole draw lists, in order of size:** mesh threadgroup sizes on the Mac side, texture and sampler slots per bind (#29), render targets without a bridge texture. Not run on real game lists yet (no game in this session).

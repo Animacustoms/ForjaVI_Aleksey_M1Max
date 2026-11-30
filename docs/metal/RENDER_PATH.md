@@ -78,3 +78,25 @@ What remains:
 - What this says about the order of work:
   1. GPU-side value writes (BINDING_SYNC §2.3: a tiny dispatch storing the value into title memory) come first. They are in nearly every submission, and on their own they free 8 % of submissions.
   2. Then native textures, which every draw needs (as render targets) and which 44 % of dispatches read.
+
+## Native draw lists (step 4, first half: encode and validate; nothing pushed)
+`VICTORY_METAL_NATIVE_DRAWS=1` (needs `VICTORY_METAL_NATIVE_EXEC=1`; off by default). `=census` is the same with texture and sampler descriptors not stopping a list, to see how far the encoder gets on real lists: encode only, never to be used with execution.
+
+What exists:
+- **Encoder** (`victory_metal_proto::native::records`, host tests under x86_64-apple-darwin). A list is `ListOp`s: `Targets`, `ClearColor`, `ClearDepth`, `Draw` (direct, indexed, mesh, and the single-record indirect ones), plus the dispatches and barriers of #37. Passes are cut here the way the pass plan counted them:
+  - a clear before a pass's first draw is its load action; a clear of a target after a draw ends the pass and is the next one's load action;
+  - a clear of another texture, a clear still held at a barrier, a dispatch, a target change or the list's end is a pass of its own, in order;
+  - a barrier or dispatch ends the pass; `RenderState` is set once a pass and again only when a draw's state differs;
+  - a draw binds the heap (0), sampler heap (1) and top-level buffer (2), and vertex slot `s` at `VERTEX_BUFFER_INDEX + s` (6, `kIRVertexBufferBindPoint`);
+  - indirect draws are clamped by the run at the segment's start, scratch 16 bytes a record (32 for indexed).
+- **Mac side fixes found by running it** (`render_pass` test 15): a draw bound its argument buffers to the vertex stage only, so a converted pixel shader read nothing; and a render encoder never marked the resident buffers in use (compute encoders did), so anything an argument buffer reaches by GPU address was unmapped in a pass. Indices 0-2 now go to the fragment stage too, and `BeginPass` and `Resident` call `useResource` for every stage.
+- **Game side** (`draw.rs`, `list.rs`, `native_metal.rs`): targets, whole-target clears and draws are recorded beside the D3D12 calls as `NativeOp::Render`. Render pipelines now register their native id. Render state comes from what the title set (first viewport, first scissor clamped to the smallest target, stencil reference, blend factor) and from the host pipeline (`native_raster`, `native_depth`).
+- **Tests:** 8 encoder tests (host); `tools/metal/writes/run.sh native_draws` (Wine, M5 Pro: 9 cases checked by pixels: clear as load action, a pixel stage reading the top-level buffer, two states in one pass, load without clear, a barrier between passes, a clear in the middle, a clear of another texture, indexed, indirect clamped); `render_pass` case 15.
+
+What still stops a draw list being whole (each has a reason bit in the recorder line):
+1. **Textures and samplers** (`TEXTURES`): the mirror needs a native entry for every slot a draw reads (`HostHeap::native_slot_written`), checked per bind instead of the stage-level test. This is #29's texture views, another agent's area. Native render passes also need the sampled textures made resident on the render encoder (`useResource` on the bridge textures); only buffers are today.
+2. **Mesh draws** (`render state`): `DrawMesh` takes the object and mesh threads a group, and nothing on the PE side or in `msc.rs` has them for a mesh pipeline (compute has `tg_size` from the reflection). They come from the converter's stage reflection, or from the DXIL's `numthreads`, with zero meaning "the pipeline's" on the Mac side. GTA VI draws mostly through mesh dispatches, so this is the biggest one.
+3. **Render targets without a bridge texture** (`render targets`): only textures matched in a key window (`VICTORY_METAL_TEXTURES=1`), whole 2D single-sample views of mip 0. Array, mip and MSAA views are not attached.
+4. **Unverified on real shaders:** vertex slot index 6 + slot and stage-in; no DXIL draw has run on the Mac side yet (the Wine tests use Metal source).
+5. **Step 2 (shadow compare, memory coherence) is still open** for any push: the native copy would write title memory beside D3DMetal's.
+6. Depth bounds (no Metal counterpart), partial clears, adjacency and patch topologies, rectangles (`render state`).
