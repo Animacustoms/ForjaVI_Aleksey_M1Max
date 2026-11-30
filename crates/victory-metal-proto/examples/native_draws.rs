@@ -6,7 +6,8 @@
 //! and checked from the CPU: render passes cut from targets, clears and
 //! draws, state set once per pass, a pixel stage reading the top-level
 //! buffer, vertex buffers at the converter's bind point, indexed and
-//! indirect draws, a dispatch between passes.
+//! indirect draws, mesh dispatches (direct and indirect), a dispatch between
+//! passes.
 //!   native_draws.exe
 //! Built and run by tools/metal/writes/run.sh (`native_draws`).
 
@@ -50,6 +51,8 @@ mod win {
     /// pixel stage returns the vertex color.
     const FROM_TOP: u32 = 1;
     const FROM_VERTEX: u32 = 2;
+    /// A mesh pipeline (no vertex slots; its pixel stage returns the vertex color).
+    const MESH: u32 = 3;
     const BLUE: [u8; 4] = [64, 128, 191, 255];
     const LOWER_LEFT: usize = (SIDE as usize - 4) * SIDE as usize + 4;
     const UPPER_RIGHT: usize = 4 * SIDE as usize + (SIDE as usize - 4);
@@ -65,6 +68,20 @@ vertex V victory_test_vs(uint vid [[vertex_id]], device const float4 *v [[buffer
     o.pos = v[2 * vid];
     o.color = v[2 * vid + 1];
     return o;
+}
+using Tri = metal::mesh<V, void, 3, 1, metal::topology::triangle>;
+// Group 0 draws the lower left half, group 1 the upper right one.
+[[mesh]] void victory_test_mesh(Tri m, uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    if (t == 0) {
+        float s = g == 0 ? 1.0 : -1.0;
+        V a;
+        a.color = float4(0.0, 1.0, 1.0, 1.0);
+        a.pos = float4(-s, -s, 0.5, 1.0); m.set_vertex(0, a);
+        a.pos = float4(s, -s, 0.5, 1.0); m.set_vertex(1, a);
+        a.pos = float4(-s, s, 0.5, 1.0); m.set_vertex(2, a);
+        m.set_index(0, 0); m.set_index(1, 1); m.set_index(2, 2);
+        m.set_primitive_count(1);
+    }
 }
 struct Top { device const float4 *pixel; };
 fragment float4 victory_test_fs_top(V in [[stage_in]], device const Top &top [[buffer(2)]]) { return top.pixel[0]; }
@@ -200,6 +217,7 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         r.c.push(&Record::make_library_source(1, SHADERS));
         r.c.push(&Record::make_render_source(FROM_TOP, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs_top"));
         r.c.push(&Record::make_render_source(FROM_VERTEX, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs"));
+        r.c.push(&Record::make_render_source_as(MESH, 1, true, &[RGBA8], 0, "victory_test_mesh", "victory_test_fs"));
         // SAFETY: inside the committed memory, aligned.
         unsafe {
             (mem.add(TOP) as *mut u64).write(r.gpu_at(PIXEL));
@@ -281,6 +299,27 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         unsafe { std::slice::from_raw_parts_mut(mem.add(RECORD) as *mut u32, 4) }.copy_from_slice(&[0, 1, 0, 0]);
         let (_, p) = r.run(&ops, COLOR)?;
         r.check("an indirect draw of no vertices", p[LOWER_LEFT] == BLUE, format!("{:?}", p[LOWER_LEFT]));
+
+        // 8. Mesh dispatches in a list: one group draws the lower left half;
+        //    an indirect one (2x5x5, x only after the clamp) draws both.
+        let cyan = [0, 255, 255, 255];
+        let mesh = |r: &Run, geometry| {
+            let mut op = r.draw(MESH, VERTS_A, geometry);
+            if let ListOp::Draw(d) = &mut op {
+                d.vertex.clear();
+            }
+            op
+        };
+        let one = Geometry::Mesh { groups: [1, 1, 1], object: [1, 1, 1], mesh: [32, 1, 1] };
+        let ops = [Run::targets(), Run::blue(), mesh(&r, one)];
+        let (n, p) = r.run(&ops, COLOR)?;
+        r.check("a mesh dispatch of 1 group", p[LOWER_LEFT] == cyan && p[UPPER_RIGHT] == BLUE, format!("{n} records, {:?} and {:?}", p[LOWER_LEFT], p[UPPER_RIGHT]));
+        // SAFETY: inside the committed memory.
+        unsafe { std::slice::from_raw_parts_mut(mem.add(RECORD) as *mut u32, 4) }.copy_from_slice(&[2, 5, 5, 0]);
+        let indirect = Geometry::MeshIndirect { record: mem as u64 + RECORD as u64, object: [1, 1, 1], mesh: [32, 1, 1] };
+        let ops = [Run::targets(), Run::blue(), mesh(&r, indirect)];
+        let (n, p) = r.run(&ops, COLOR)?;
+        r.check("an indirect mesh dispatch, clamped by the list's clamp run", p[LOWER_LEFT] == cyan && p[UPPER_RIGHT] == cyan, format!("{n} records, {:?} and {:?}", p[LOWER_LEFT], p[UPPER_RIGHT]));
         Ok(r.failures)
     }
 }

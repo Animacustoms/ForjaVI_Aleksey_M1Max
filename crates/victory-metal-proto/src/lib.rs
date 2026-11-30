@@ -850,6 +850,10 @@ pub const STAGE_COMPUTE: u32 = 8;
 pub const STAGE_VERTEX: u32 = 1;
 /// Metal Shader Converter's geometry stage (`IRShaderStageGeometry`).
 pub const STAGE_GEOMETRY: u32 = 7;
+/// Metal Shader Converter's mesh stage (`IRShaderStageMesh`).
+pub const STAGE_MESH: u32 = 5;
+/// Metal Shader Converter's amplification stage (`IRShaderStageAmplification`).
+pub const STAGE_AMPLIFICATION: u32 = 6;
 /// A `flags` bit of [`Cmd::MakeComputeDxil`]: convert with geometry and
 /// tessellation emulation on (a vertex stage becomes an object function, a
 /// geometry stage a mesh function). Not passed on to the root signature.

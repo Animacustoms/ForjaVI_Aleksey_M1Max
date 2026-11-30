@@ -168,6 +168,8 @@ fn serve(shared: Shared) {
         pipelines: HashMap::new(),
         functions: HashMap::new(),
         render_pipelines: HashMap::new(),
+        mesh_threads: HashMap::new(),
+        bound_render: 0,
         unknown_formats: HashSet::new(),
         parked: Vec::new(),
         open: None,
@@ -244,6 +246,11 @@ struct Server {
     /// Graphics stages' functions, by their ids, for render pipelines.
     functions: HashMap<u32, crate::render::Stage>,
     render_pipelines: HashMap<u32, crate::render::RenderPipeline>,
+    /// Converted mesh pipelines' mesh threadgroup sizes: what a mesh draw
+    /// asking for none (`mesh` all 0) runs per group.
+    mesh_threads: HashMap<u32, [u32; 3]>,
+    /// The render pipeline the open pass's state last named.
+    bound_render: u32,
     /// DXGI formats seen without a Metal match (each logged once).
     unknown_formats: HashSet<u32>,
     /// Render pipelines waiting for their stages' conversions.
@@ -391,6 +398,16 @@ impl Server {
                 stages,
             );
         }
+    }
+
+    /// The object and mesh threads of a mesh draw: as asked, or (all 0) the
+    /// bound converted pipeline's.
+    fn mesh_sizes(&self, shared: &Shared, object: [u32; 3], mesh: [u32; 3]) -> Option<([u32; 3], [u32; 3])> {
+        let sizes = mesh_sizes(object, mesh, self.mesh_threads.get(&self.bound_render).copied());
+        if sizes.is_none() {
+            shared.fail(&format!("mesh draw of pipeline {} with no threadgroup size", self.bound_render));
+        }
+        sizes
     }
 
     /// Binds a mesh dispatch's buffers to the object and mesh stages.
@@ -994,6 +1011,9 @@ impl Server {
         let code = match made {
             Ok(p) => {
                 self.render_pipelines.insert(desc.id, p);
+                if let Some(t) = desc.mesh.then(|| self.functions.get(&desc.first).and_then(|f| f.threads)).flatten() {
+                    self.mesh_threads.insert(desc.id, t);
+                }
                 1
             }
             Err(r) => {
@@ -1526,6 +1546,7 @@ impl Server {
                     return;
                 }
                 crate::pass::set_state(enc, &st, p, depth);
+                self.bound_render = st.pipeline;
             }
             Cmd::Draw {
                 primitive,
@@ -1647,6 +1668,7 @@ impl Server {
                 if !self.bind_mesh_buffers(shared, enc, buffers) {
                     return;
                 }
+                let Some((object, mesh)) = self.mesh_sizes(shared, object, mesh) else { return };
                 let size = |v: [u32; 3]| MTLSize { width: v[0] as usize, height: v[1] as usize, depth: v[2] as usize };
                 enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(size(groups), size(object), size(mesh));
             }
@@ -1667,6 +1689,7 @@ impl Server {
                 if !self.bind_mesh_buffers(shared, enc, buffers) {
                     return;
                 }
+                let Some((object, mesh)) = self.mesh_sizes(shared, object, mesh) else { return };
                 let size = |v: [u32; 3]| MTLSize { width: v[0] as usize, height: v[1] as usize, depth: v[2] as usize };
                 // SAFETY: a live buffer; the clamp wrote three group counts.
                 unsafe {
@@ -1879,12 +1902,23 @@ fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Mad
             stage_in,
             library: job.emulation.then_some(lib),
             emulation: converted.emulation,
+            threads: converted.threads,
         }));
     }
     device
         .newComputePipelineStateWithFunction_error(&f)
         .map(|p| Made::Pipeline(p, converted.threads))
         .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
+}
+
+/// A mesh draw's `(object, mesh)` threads a group. `mesh` all 0 asks for the
+/// pipeline's own (`pipeline`, from the converter's reflection; `None`: not
+/// known, no draw); `object` all 0 is one thread, as for a pipeline without
+/// an object (amplification) stage, where Metal ignores it.
+pub(crate) fn mesh_sizes(object: [u32; 3], mesh: [u32; 3], pipeline: Option<[u32; 3]>) -> Option<([u32; 3], [u32; 3])> {
+    let mesh = if mesh == [0; 3] { pipeline? } else { mesh };
+    let object = if object == [0; 3] { [1; 3] } else { object };
+    Some((object, mesh))
 }
 
 unsafe extern "C" {
@@ -1941,5 +1975,22 @@ fn describe_range(addr: u64, len: u64) -> String {
             "mapped in {parts} parts, but {a:#x} has protection {prot:#x}, maximum {max:#x}"
         ),
         None => format!("fully mapped read-write in {parts} parts"),
+    }
+}
+
+#[cfg(test)]
+mod mesh_size_tests {
+    use super::mesh_sizes;
+
+    #[test]
+    fn zero_mesh_threads_are_the_pipelines() {
+        assert_eq!(mesh_sizes([0; 3], [0; 3], Some([128, 1, 1])), Some(([1, 1, 1], [128, 1, 1])));
+        assert_eq!(mesh_sizes([0; 3], [0; 3], None), None);
+    }
+
+    #[test]
+    fn sizes_asked_for_win() {
+        assert_eq!(mesh_sizes([32, 1, 1], [64, 1, 1], Some([128, 1, 1])), Some(([32, 1, 1], [64, 1, 1])));
+        assert_eq!(mesh_sizes([0; 3], [8, 4, 2], None), Some(([1, 1, 1], [8, 4, 2])));
     }
 }
