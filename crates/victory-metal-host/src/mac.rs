@@ -1088,6 +1088,30 @@ impl Server {
                 self.resident.retain(|&r| r != id);
             }
             Cmd::ForgetTexture { id } => crate::identity::forget(id),
+            Cmd::MakeTextureView {
+                view,
+                texture,
+                texture_type,
+                first_mip,
+                mips,
+                first_slice,
+                slices,
+                reply,
+            } => {
+                let id = crate::identity::make_view(&victory_metal_proto::TextureView {
+                    view,
+                    texture,
+                    texture_type,
+                    first_mip,
+                    mips,
+                    first_slice,
+                    slices,
+                });
+                if reply != 0 {
+                    // SAFETY: the PE side names 8 bytes of its memory for the answer.
+                    unsafe { (reply as *mut u64).write_volatile(id) };
+                }
+            }
             Cmd::Resident { id, on } => {
                 self.resident.retain(|&r| r != id);
                 if on {

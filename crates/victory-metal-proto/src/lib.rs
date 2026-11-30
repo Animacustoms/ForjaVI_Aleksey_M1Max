@@ -79,6 +79,21 @@ pub struct Header {
     /// Mac side keeps that texture under the key until
     /// [`Cmd::ForgetTexture`].
     pub texture_resource: AtomicU64,
+    /// That texture's `MTLTextureType` plus 1 (0: not told).
+    pub texture_type: AtomicU32,
+}
+
+/// What a [`Cmd::MakeTextureView`] makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextureView {
+    pub view: u32,
+    pub texture: u32,
+    /// `MTLTextureType`.
+    pub texture_type: u32,
+    pub first_mip: u32,
+    pub mips: u32,
+    pub first_slice: u32,
+    pub slices: u32,
 }
 
 /// A host texture's description, as D3D12 has it: what the Mac side checks
@@ -156,6 +171,7 @@ pub enum Op {
     MakeLibrarySource = 19,
     ClampIndirectRun = 20,
     ForgetTexture = 21,
+    MakeTextureView = 34,
 }
 
 impl Op {
@@ -183,6 +199,7 @@ impl Op {
             19 => Op::MakeLibrarySource,
             20 => Op::ClampIndirectRun,
             21 => Op::ForgetTexture,
+            34 => Op::MakeTextureView,
             _ => return None,
         })
     }
@@ -290,6 +307,21 @@ pub enum Cmd<'a> {
     /// the Mac side lets go of the `MTLTexture` it kept for it.
     ForgetTexture {
         id: u32,
+    },
+    /// Bridge texture `view`: a view of bridge texture `texture` in its own
+    /// pixel format, of `MTLTextureType` `texture_type`, mips from
+    /// `first_mip` for `mips`, slices from `first_slice` for `slices`. Its
+    /// `gpuResourceID` (0 if Metal refused it) is written at `reply`, 8
+    /// bytes of PE memory. Let go of with [`Cmd::ForgetTexture`].
+    MakeTextureView {
+        view: u32,
+        texture: u32,
+        texture_type: u32,
+        first_mip: u32,
+        mips: u32,
+        first_slice: u32,
+        slices: u32,
+        reply: u64,
     },
     /// A metallib, carried in the ring.
     MakeLibrary {
@@ -874,6 +906,19 @@ impl Record {
     pub fn forget_texture(id: u32) -> Record {
         Record::new(Op::ForgetTexture).u32(id)
     }
+    /// [`Cmd::MakeTextureView`].
+    pub fn make_texture_view(v: &TextureView, reply: u64) -> Record {
+        Record::new(Op::MakeTextureView)
+            .u32(v.view)
+            .u32(v.texture)
+            .u32(v.texture_type)
+            .u32(v.first_mip)
+            .u32(v.mips)
+            .u32(v.first_slice)
+            .u32(v.slices)
+            .u32(0)
+            .u64(reply)
+    }
     pub fn make_library(id: u32, metallib: &[u8]) -> Record {
         Record::new(Op::MakeLibrary)
             .u32(id)
@@ -1101,6 +1146,19 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
         Op::ForgetTexture => {
             need(4)?;
             Some(Cmd::ForgetTexture { id: u32_at(p, 0) })
+        }
+        Op::MakeTextureView => {
+            need(40)?;
+            Some(Cmd::MakeTextureView {
+                view: u32_at(p, 0),
+                texture: u32_at(p, 4),
+                texture_type: u32_at(p, 8),
+                first_mip: u32_at(p, 12),
+                mips: u32_at(p, 16),
+                first_slice: u32_at(p, 20),
+                slices: u32_at(p, 24),
+                reply: u64_at(p, 32),
+            })
         }
         Op::MakeLibrary => {
             need(8)?;
@@ -1477,11 +1535,23 @@ impl Shared {
             slot.store(w, Ordering::Relaxed);
         }
         h.texture_resource.store(0, Ordering::Relaxed);
+        h.texture_type.store(0, Ordering::Relaxed);
         h.texture_key.store(key, Ordering::Release);
     }
-    /// Mac side: the window's texture is matched; its `gpuResourceID`.
-    pub fn set_texture_resource(&self, id: u64) {
-        self.header().texture_resource.store(id, Ordering::Release);
+    /// Mac side: the window's texture is matched; its `gpuResourceID` and
+    /// `MTLTextureType`.
+    pub fn set_texture_resource(&self, id: u64, texture_type: u32) {
+        let h = self.header();
+        h.texture_type.store(texture_type + 1, Ordering::Relaxed);
+        h.texture_resource.store(id, Ordering::Release);
+    }
+    /// PE side, with [`Shared::texture_resource`]: the matched texture's
+    /// `MTLTextureType`, if the Mac side told it.
+    pub fn texture_type(&self) -> Option<u32> {
+        self.header()
+            .texture_type
+            .load(Ordering::Acquire)
+            .checked_sub(1)
     }
     /// PE side, before closing the window: the `gpuResourceID` of the
     /// texture the Mac side matched in it, if it did.
@@ -1570,17 +1640,44 @@ mod tests {
         pe.open_texture_window(7, &d);
         assert_eq!(mac.texture_window(), Some((7, d)));
         assert_eq!(pe.texture_resource(), None);
-        mac.set_texture_resource(0x1234);
+        mac.set_texture_resource(0x1234, 3);
         assert_eq!(pe.texture_resource(), Some(0x1234));
+        assert_eq!(pe.texture_type(), Some(3));
         pe.close_texture_window();
         assert_eq!(mac.texture_window(), None);
         // The next window starts with no texture matched.
         pe.open_texture_window(8, &d);
         assert_eq!(pe.texture_resource(), None);
+        assert_eq!(pe.texture_type(), None);
         pe.push(&Record::forget_texture(7), || {});
+        let v = TextureView {
+            view: 9,
+            texture: 7,
+            texture_type: 3,
+            first_mip: 1,
+            mips: 4,
+            first_slice: 2,
+            slices: 6,
+        };
+        pe.push(&Record::make_texture_view(&v, 0xabcd_0000), || {});
         let mut got = Vec::new();
-        drain(&mac, |c| got.push(matches!(c, Cmd::ForgetTexture { id: 7 })));
-        assert_eq!(got, [true]);
+        drain(&mac, |c| {
+            got.push(match c {
+                Cmd::ForgetTexture { id: 7 } => true,
+                Cmd::MakeTextureView {
+                    view: 9,
+                    texture: 7,
+                    texture_type: 3,
+                    first_mip: 1,
+                    mips: 4,
+                    first_slice: 2,
+                    slices: 6,
+                    reply: 0xabcd_0000,
+                } => true,
+                _ => false,
+            })
+        });
+        assert_eq!(got, [true, true]);
     }
 
     #[test]

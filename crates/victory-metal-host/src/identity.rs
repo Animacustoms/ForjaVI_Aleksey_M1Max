@@ -53,6 +53,95 @@ pub fn texture(id: u32) -> Option<Texture> {
         .map(|k| k.0.clone())
 }
 
+/// Views made, and refused (no such texture, a range or type Metal does
+/// not take).
+static VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether `MTLTextureType` `from` can be viewed as `to` (Metal's texture
+/// view rules; anything else is refused before Metal sees it).
+pub fn view_type_ok(from: usize, to: usize) -> bool {
+    // 0 1D, 1 1D array, 2 2D, 3 2D array, 4 2D MS, 5 cube, 6 cube array,
+    // 7 3D, 8 2D MS array.
+    match from {
+        0 | 1 => matches!(to, 0 | 1),
+        2 => matches!(to, 2 | 3),
+        3 | 6 => matches!(to, 2 | 3 | 5 | 6),
+        5 => matches!(to, 2 | 3 | 5),
+        7 => to == 7,
+        4 => to == 4,
+        8 => matches!(to, 4 | 8),
+        _ => false,
+    }
+}
+
+/// Slices a texture of `texture_type` with `array` array elements has, for
+/// a view's slice range (cubes have six a cube; 3D textures one).
+pub fn slices_of(texture_type: usize, array: usize) -> usize {
+    match texture_type {
+        5 => 6,
+        6 => 6 * array,
+        7 => 1,
+        _ => array,
+    }
+}
+
+/// Makes bridge texture `v.view`, a view of bridge texture `v.texture` in
+/// its own pixel format; its `gpuResourceID`, 0 if refused.
+pub fn make_view(v: &victory_metal_proto::TextureView) -> u64 {
+    use objc2_foundation::NSRange;
+    use objc2_metal::MTLTextureType;
+    let made = (|| {
+        let t = texture(v.texture)?;
+        let (from, to) = (t.textureType().0, v.texture_type as usize);
+        let (levels, slices) = (t.mipmapLevelCount(), slices_of(from, t.arrayLength()));
+        let (first_mip, mips) = (v.first_mip as usize, v.mips as usize);
+        let (first_slice, count) = (v.first_slice as usize, v.slices as usize);
+        let cube_ok =
+            !matches!(to, 5 | 6) || (count > 0 && count % 6 == 0 && (to == 6 || count == 6));
+        if !view_type_ok(from, to)
+            || !cube_ok
+            || mips == 0
+            || count == 0
+            || first_mip + mips > levels
+            || first_slice + count > slices
+        {
+            return None;
+        }
+        // SAFETY: the ranges are inside the texture (checked above).
+        unsafe {
+            t.newTextureViewWithPixelFormat_textureType_levels_slices(
+                t.pixelFormat(),
+                MTLTextureType(to),
+                NSRange::new(first_mip, mips),
+                NSRange::new(first_slice, count),
+            )
+        }
+    })();
+    let Some(view) = made else {
+        if VIEWS[1].fetch_add(1, Relaxed) < 10 {
+            let t = texture(v.texture);
+            eprintln!(
+                "victory-metal: texture view refused: {v:?} of {:?}",
+                t.map(|t| (
+                    t.textureType().0,
+                    t.mipmapLevelCount(),
+                    t.arrayLength(),
+                    t.pixelFormat().0
+                ))
+            );
+        }
+        return 0;
+    };
+    VIEWS[0].fetch_add(1, Relaxed);
+    let id = view.gpuResourceID().to_raw();
+    TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .insert(v.view, Kept(view));
+    id
+}
+
 /// The PE side let go of bridge texture `id`.
 pub fn forget(id: u32) {
     let gone = TEXTURES
@@ -204,7 +293,7 @@ pub fn made(kind: usize, descriptor: *mut c_void, texture: *mut c_void) {
         {
             // SAFETY: as above.
             unsafe { Shared::new(base as *mut u8) }
-                .set_texture_resource(t.gpuResourceID().to_raw());
+                .set_texture_resource(t.gpuResourceID().to_raw(), t.textureType().0 as u32);
             TEXTURES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -241,7 +330,7 @@ fn report() {
         .map(|((dxgi, mtl), n)| format!("{dxgi}->{mtl}: {n}"))
         .collect();
     eprintln!(
-        "victory-metal: texture identity: {} made; windows with textures {}: one matching {one}, several matching {several}, only mismatches {wrong}; windows that got none {} (up to the last that got one); outside windows (device, heap+offset, heap, buffer) {:?}, before the ring {}; bridge textures kept {}, let go {}, held {}; formats (DXGI->Metal) {}",
+        "victory-metal: texture identity: {} made; windows with textures {}: one matching {one}, several matching {several}, only mismatches {wrong}; windows that got none {} (up to the last that got one); outside windows (device, heap+offset, heap, buffer) {:?}, before the ring {}; bridge textures kept {}, let go {}, held {}; views made {}, refused {}; formats (DXGI->Metal) {}",
         MADE.load(Relaxed),
         c.keys.len(),
         c.highest.saturating_sub(c.keys.len() as u64),
@@ -254,6 +343,8 @@ fn report() {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |t| t.len()),
+        VIEWS[0].load(Relaxed),
+        VIEWS[1].load(Relaxed),
         formats.join(", ")
     );
 }
@@ -293,6 +384,17 @@ mod tests {
             samples: 1,
             format: 70,
         }
+    }
+
+    /// Metal's texture view rules, and the slices a view can name.
+    #[test]
+    fn texture_view_types_and_slices() {
+        assert!(view_type_ok(3, 5) && view_type_ok(3, 2) && view_type_ok(6, 6));
+        assert!(!view_type_ok(2, 5) && !view_type_ok(7, 2) && !view_type_ok(5, 6));
+        assert_eq!(slices_of(5, 1), 6);
+        assert_eq!(slices_of(6, 2), 12);
+        assert_eq!(slices_of(7, 1), 1);
+        assert_eq!(slices_of(3, 8), 8);
     }
 
     /// Size, mips (0: the full chain), layers (3D depth, cubes six each)

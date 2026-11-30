@@ -983,6 +983,16 @@ pub(crate) fn with_client<T>(f: impl FnOnce(&mut Client) -> T) -> Option<T> {
     state().map(|mut s| f(&mut s.client))
 }
 
+/// Pushes `rec` and waits (up to [`WAIT`]) until the Mac side has done it
+/// and the work before it: for records whose answer the caller reads
+/// right away. Whether it was done in time.
+fn push_and_wait(rec: &Record) -> bool {
+    let Some(mut s) = state() else { return false };
+    s.client.push(rec);
+    let fence = s.client.commit();
+    s.client.wait(fence, WAIT).is_ok()
+}
+
 /// Texture identity, step 1 (`VICTORY_METAL_TEXTURES=1`, ottco-dev#29 item
 /// 1): each host texture is made inside a key window in the ring header
 /// (`Shared::open_texture_window`), so the Mac side can tell which
@@ -990,6 +1000,7 @@ pub(crate) fn with_client<T>(f: impl FnOnce(&mut Client) -> T) -> Option<T> {
 /// Count only: the PE side counts the windows it opened, the Mac side what
 /// was made in them.
 pub(crate) mod textures {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
     use victory_metal_proto::{Shared, TextureDesc};
@@ -1029,11 +1040,54 @@ pub(crate) mod textures {
         /// The host texture's description, for telling views of all of it
         /// from views of part of it (`mirror`'s texture entries).
         pub(crate) desc: TextureDesc,
+        /// The `MTLTextureType` D3DMetal made it with, if the Mac side said.
+        pub(crate) mtl_type: Option<u32>,
+        /// Its texture views made so far (bridge texture id and
+        /// `gpuResourceID`, 0 if refused), by what they show.
+        views: Mutex<HashMap<(u32, u32, u32, u32, u32), (u32, u64)>>,
+    }
+
+    impl Native {
+        /// The `gpuResourceID` of a texture view of it showing `s`, made on
+        /// the Mac side the first time (waiting for it there: few distinct
+        /// views, each made once); `None` if Metal refused it.
+        pub(crate) fn view(&self, s: &super::mirror::Shape) -> Option<u64> {
+            let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(_, resource)) = views.get(&s.key()) {
+                return (resource != 0).then_some(resource);
+            }
+            let id = new_id();
+            let reply = Box::new(0u64);
+            let v = victory_metal_proto::TextureView {
+                view: id,
+                texture: self.id,
+                texture_type: s.texture_type,
+                first_mip: s.first_mip,
+                mips: s.mips,
+                first_slice: s.first_slice,
+                slices: s.slices,
+            };
+            let at = std::ptr::from_ref::<u64>(&reply) as u64;
+            super::push_and_wait(&victory_metal_proto::Record::make_texture_view(&v, at));
+            // SAFETY: the Mac side wrote the answer before the wait ended
+            // (or never: 0).
+            let resource = unsafe { std::ptr::read_volatile(&*reply) };
+            views.insert(s.key(), (id, resource));
+            (resource != 0).then_some(resource)
+        }
     }
 
     impl Drop for Native {
         fn drop(&mut self) {
-            super::with_client(|c| c.push(&victory_metal_proto::Record::forget_texture(self.id)));
+            let views = std::mem::take(self.views.get_mut().unwrap_or_else(|e| e.into_inner()));
+            super::with_client(|c| {
+                for (id, resource) in views.into_values() {
+                    if resource != 0 {
+                        c.push(&victory_metal_proto::Record::forget_texture(id));
+                    }
+                }
+                c.push(&victory_metal_proto::Record::forget_texture(self.id));
+            });
             FORGOTTEN.fetch_add(1, Relaxed);
         }
     }
@@ -1060,6 +1114,8 @@ pub(crate) mod textures {
             id: key as u32,
             resource,
             desc: d,
+            mtl_type: shared.texture_type(),
+            views: Mutex::default(),
         });
         shared.close_texture_window();
         if native.is_some() {
@@ -1698,15 +1754,17 @@ pub(crate) mod census {
             );
             let t = super::mirror::texture_counts();
             tracing::info!(
-                "native Metal mirror texture views: {} written (all of a bridge texture); not yet: no bridge texture {}, part of the mips {}, part of the slices {}, another format {}, a swizzle {}, another dimension or plane {}, no host texture {}",
-                t[7],
+                "native Metal mirror texture views: {} written with the bridge texture, {} with a texture view; not yet: no bridge texture {}, mips past the texture's {}, slices past it {}, another format {}, a swizzle {}, another dimension or plane {}, no host texture {}, view refused {}",
+                t[8],
+                t[9],
                 t[0],
                 t[1],
                 t[2],
                 t[3],
                 t[4],
                 t[5],
-                t[6]
+                t[6],
+                t[7]
             );
             let (n, by) = super::render_counts();
             tracing::info!(
@@ -2369,10 +2427,11 @@ pub(crate) mod mirror {
         )
     }
 
-    /// Texture views (`VICTORY_METAL_TEXTURES=1`): entries written, by
-    /// [`TextureWhy`] otherwise.
-    static TEXTURE_VIEWS: [AtomicU64; TextureWhy::KINDS + 1] =
-        [const { AtomicU64::new(0) }; TextureWhy::KINDS + 1];
+    /// Texture views (`VICTORY_METAL_TEXTURES=1`): not written, by
+    /// [`TextureWhy`]; then written with the bridge texture itself, and
+    /// with a texture view of it.
+    static TEXTURE_VIEWS: [AtomicU64; TextureWhy::KINDS + 2] =
+        [const { AtomicU64::new(0) }; TextureWhy::KINDS + 2];
 
     /// Why a texture view's entry is not written (yet).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2380,135 +2439,209 @@ pub(crate) mod mirror {
         /// Its host texture has no bridge texture (made outside a key
         /// window, or the probe is off).
         NoBridge = 0,
-        /// A view of some of the mips (or of a mip other than the first).
+        /// Mips past the texture's.
         Mips = 1,
-        /// A view of some of the array slices (or depth slices).
+        /// Slices past the texture's, or depth slices of a 3D texture.
         Slices = 2,
         /// Another format than the texture's.
         Format = 3,
         /// A component mapping other than the identity.
         Swizzle = 4,
-        /// A dimension other than the texture's (a cube view, a 2D view of
-        /// an array, an MSAA view), or a plane other than the first.
+        /// A plane other than the first, or a dimension with no view.
         Dimension = 5,
         /// A title texture with no host texture (one the host could not
         /// make).
         NoHost = 6,
+        /// Metal (or our check of its rules) refused the texture view.
+        Refused = 7,
     }
 
     impl TextureWhy {
-        pub(crate) const KINDS: usize = 7;
+        pub(crate) const KINDS: usize = 8;
     }
 
-    /// The `{gpuVA = 0, textureViewID, metadata = 0}` entry Metal Shader
-    /// Converter reads for a texture, when `d` views all of the bridge
-    /// texture `native` as it is (D3DMetal's `MTLTexture` itself, with no
-    /// view of it); none otherwise, counted by why.
-    fn texture_entry(
-        native: Option<&super::textures::Native>,
-        d: &[u32; 10],
-        unordered: bool,
-    ) -> Option<[u64; 3]> {
-        let verdict = native
-            .ok_or(TextureWhy::NoBridge)
-            .and_then(|n| whole_view(d, unordered, &n.desc).map(|()| n.resource));
-        let k = match verdict {
-            Ok(_) => TextureWhy::KINDS,
-            Err(why) => why as usize,
-        };
-        TEXTURE_VIEWS[k].fetch_add(1, Relaxed);
-        verdict.ok().map(|resource| [0, resource, 0])
+    /// What a texture view shows, in Metal's terms: `MTLTextureType`, mips
+    /// and slices (cubes six a cube, 3D textures one), and the minimum LOD
+    /// clamp's bits (what the converter's entry carries as metadata).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct Shape {
+        pub(crate) texture_type: u32,
+        pub(crate) first_mip: u32,
+        pub(crate) mips: u32,
+        pub(crate) first_slice: u32,
+        pub(crate) slices: u32,
+        pub(crate) min_lod: u32,
     }
 
-    /// Whether texture view `d` (D3D12's description words) shows all of a
-    /// texture of description `t`: every mip from the first, every slice,
-    /// its format, the identity mapping, its own dimension, plane 0.
-    pub(crate) fn whole_view(
-        d: &[u32; 10],
-        unordered: bool,
-        t: &victory_metal_proto::TextureDesc,
-    ) -> Result<(), TextureWhy> {
-        use TextureWhy::*;
-        // D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D.
-        let (layers, depth) = match t.dimension {
-            4 => (1, t.depth_or_array.max(1)),
-            _ => (t.depth_or_array.max(1), 1),
-        };
+    impl Shape {
+        /// The same view without its LOD clamp (which is in the entry, not
+        /// in the texture view).
+        pub(crate) fn key(&self) -> (u32, u32, u32, u32, u32) {
+            (
+                self.texture_type,
+                self.first_mip,
+                self.mips,
+                self.first_slice,
+                self.slices,
+            )
+        }
+    }
+
+    /// `MTLTextureType`s.
+    const TYPE_CUBE: u32 = 5;
+    const TYPE_CUBE_ARRAY: u32 = 6;
+
+    /// The mips and slices a texture of description `t` has, in Metal's
+    /// terms (3D textures have one slice).
+    fn extent(t: &victory_metal_proto::TextureDesc) -> (u32, u32) {
         let mips = if t.mips == 0 {
             32 - t.width.max(t.height).max(1).leading_zeros()
         } else {
             t.mips
         };
-        let all = |n: u32, of: u32| n == u32::MAX || n == of;
+        let slices = if t.dimension == 4 {
+            1
+        } else {
+            t.depth_or_array.max(1)
+        };
+        (mips, slices)
+    }
+
+    /// What texture view `d` (D3D12's description words) shows of a texture
+    /// of description `t`, or why it can't be shown natively yet.
+    pub(crate) fn view_shape(
+        d: &[u32; 10],
+        unordered: bool,
+        t: &victory_metal_proto::TextureDesc,
+    ) -> Result<Shape, TextureWhy> {
+        use TextureWhy::*;
+        let (total_mips, total_slices) = extent(t);
         if d[0] != t.format {
             return Err(Format);
         }
-        if unordered {
-            // D3D12_UAV_DIMENSION: 2 1D, 3 1D array, 4 2D, 5 2D array,
-            // 6 2D MS, 7 2D MS array, 8 3D. One mip: `MipSlice` in word 2.
-            if mips != 1 || d[2] != 0 {
-                return Err(Mips);
-            }
-            match (d[1], t.dimension) {
-                // 2D: `PlaneSlice` in word 3.
-                (2, 2) if layers == 1 => Ok(()),
-                (4, 3) if layers == 1 => (d[3] == 0).then_some(()).ok_or(Dimension),
-                // Arrays: `FirstArraySlice`, `ArraySize` in words 3 and 4
-                // (then the 2D array's `PlaneSlice`); 3D: `FirstWSlice`,
-                // `WSize`.
-                (3, 2) | (5, 3) | (8, 4) => {
-                    let of = if d[1] == 8 { depth } else { layers };
-                    if d[3] != 0 || !all(d[4], of) {
-                        Err(Slices)
-                    } else if d[1] == 5 && d[5] != 0 {
-                        Err(Dimension)
-                    } else {
-                        Ok(())
-                    }
+        // (type, first mip, mips or MAX, first slice, slices or MAX, plane,
+        // LOD clamp word).
+        let (ty, first_mip, mips, first_slice, slices, plane, lod) = if unordered {
+            // D3D12_UAV_DIMENSION: one mip, `MipSlice` in word 2.
+            match d[1] {
+                2 => (0, d[2], 1, 0, 1, 0, None),
+                3 => (1, d[2], 1, d[3], d[4], 0, None),
+                4 => (2, d[2], 1, 0, 1, d[3], None),
+                5 => (3, d[2], 1, d[3], d[4], d[5], None),
+                6 => (4, 0, 1, 0, 1, 0, None),
+                7 => (8, 0, 1, d[2], d[3], 0, None),
+                // 3D: `FirstWSlice`, `WSize`; Metal views take all of it.
+                8 if d[3] == 0 && (d[4] == u32::MAX || d[4] == t.depth_or_array.max(1)) => {
+                    (7, d[2], 1, 0, 1, 0, None)
                 }
-                _ => Err(Dimension),
+                8 => return Err(Slices),
+                _ => return Err(Dimension),
             }
         } else {
-            // D3D12_SRV_DIMENSION: 2 1D, 3 1D array, 4 2D, 5 2D array,
-            // 6 2D MS, 7 2D MS array, 8 3D, 9 cube, 10 cube array.
-            // `Shader4ComponentMapping` in word 2; `MostDetailedMip` and
-            // `MipLevels` in words 4 and 5.
+            // D3D12_SRV_DIMENSION; `Shader4ComponentMapping` in word 2,
+            // `MostDetailedMip` and `MipLevels` in words 4 and 5.
             const IDENTITY: u32 = 0x1688;
             if d[2] != IDENTITY {
                 return Err(Swizzle);
             }
-            if d[4] != 0 || !all(d[5], mips) {
-                return Err(Mips);
-            }
-            match (d[1], t.dimension) {
-                (2, 2) | (8, 4) if layers == 1 => Ok(()),
-                // 2D: `PlaneSlice` in word 6.
-                (4, 3) if layers == 1 => (d[6] == 0).then_some(()).ok_or(Dimension),
-                // Arrays: `FirstArraySlice`, `ArraySize` in words 6 and 7
-                // (then the 2D array's `PlaneSlice`).
-                (3, 2) | (5, 3) => {
-                    if d[6] != 0 || !all(d[7], layers) {
-                        Err(Slices)
-                    } else if d[1] == 5 && d[8] != 0 {
-                        Err(Dimension)
+            match d[1] {
+                2 => (0, d[4], d[5], 0, 1, 0, Some(6)),
+                3 => (1, d[4], d[5], d[6], d[7], 0, Some(8)),
+                4 => (2, d[4], d[5], 0, 1, d[6], Some(7)),
+                5 => (3, d[4], d[5], d[6], d[7], d[8], Some(9)),
+                6 => (4, 0, 1, 0, 1, 0, None),
+                7 => (8, 0, 1, d[4], d[5], 0, None),
+                8 => (7, d[4], d[5], 0, 1, 0, Some(6)),
+                9 => (TYPE_CUBE, d[4], d[5], 0, 6, 0, Some(6)),
+                // `First2DArrayFace`, `NumCubes`.
+                10 => {
+                    let cubes = if d[7] == u32::MAX {
+                        total_slices.saturating_sub(d[6]) / 6
                     } else {
-                        Ok(())
-                    }
+                        d[7]
+                    };
+                    (TYPE_CUBE_ARRAY, d[4], d[5], d[6], 6 * cubes, 0, Some(8))
                 }
-                _ => Err(Dimension),
+                _ => return Err(Dimension),
             }
+        };
+        if plane != 0 {
+            return Err(Dimension);
         }
+        let mips = if mips == u32::MAX {
+            total_mips.saturating_sub(first_mip)
+        } else {
+            mips
+        };
+        let slices = if slices == u32::MAX {
+            total_slices.saturating_sub(first_slice)
+        } else {
+            slices
+        };
+        if mips == 0 || first_mip.saturating_add(mips) > total_mips {
+            return Err(Mips);
+        }
+        if slices == 0 || first_slice.saturating_add(slices) > total_slices {
+            return Err(Slices);
+        }
+        Ok(Shape {
+            texture_type: ty,
+            first_mip,
+            mips,
+            first_slice,
+            slices,
+            min_lod: lod.map_or(0, |w| d[w]),
+        })
     }
 
-    /// Texture view entries not written, by [`TextureWhy`], then written.
-    pub(crate) fn texture_counts() -> [u64; TextureWhy::KINDS + 1] {
+    /// Whether `s` shows all of a texture of description `t` as it is: its
+    /// own `MTLTextureType` `mtl_type`, every mip, every slice.
+    pub(crate) fn whole(s: &Shape, t: &victory_metal_proto::TextureDesc, mtl_type: u32) -> bool {
+        let (mips, slices) = extent(t);
+        s.texture_type == mtl_type
+            && s.first_mip == 0
+            && s.mips == mips
+            && s.first_slice == 0
+            && s.slices == slices
+    }
+
+    /// The `{gpuVA = 0, textureViewID, metadata = LOD clamp}` entry Metal
+    /// Shader Converter reads for a texture: D3DMetal's `MTLTexture` itself
+    /// when `d` views all of the bridge texture `native` as it is, else a
+    /// texture view of it (made on the Mac side the first time); none when
+    /// it can't be shown natively yet, counted by why.
+    fn texture_entry(
+        native: Option<&super::textures::Native>,
+        d: &[u32; 10],
+        unordered: bool,
+    ) -> Option<[u64; 3]> {
+        let entry = (|| -> Result<([u64; 3], usize), TextureWhy> {
+            let n = native.ok_or(TextureWhy::NoBridge)?;
+            let s = view_shape(d, unordered, &n.desc)?;
+            if n.mtl_type.is_some_and(|ty| whole(&s, &n.desc, ty)) {
+                return Ok(([0, n.resource, u64::from(s.min_lod)], TextureWhy::KINDS));
+            }
+            let id = n.view(&s).ok_or(TextureWhy::Refused)?;
+            Ok(([0, id, u64::from(s.min_lod)], TextureWhy::KINDS + 1))
+        })();
+        let k = match entry {
+            Ok((_, k)) => k,
+            Err(why) => why as usize,
+        };
+        TEXTURE_VIEWS[k].fetch_add(1, Relaxed);
+        entry.ok().map(|(e, _)| e)
+    }
+
+    /// Texture view entries not written, by [`TextureWhy`], then written
+    /// with the bridge texture itself and with a texture view.
+    pub(crate) fn texture_counts() -> [u64; TextureWhy::KINDS + 2] {
         std::array::from_fn(|k| TEXTURE_VIEWS[k].load(Relaxed))
     }
 
     #[cfg(test)]
     mod tests {
         use super::NativeSlots;
-        use super::{TextureWhy, whole_view};
+        use super::{Shape, TextureWhy, view_shape, whole};
         use victory_metal_proto::TextureDesc;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2556,42 +2689,65 @@ pub(crate) mod mirror {
             }
         }
 
-        /// Views of all of a texture as it is take D3DMetal's texture
-        /// itself; any other view needs a texture view, by why.
+        fn shape(texture_type: u32, mips: (u32, u32), slices: (u32, u32)) -> Shape {
+            Shape {
+                texture_type,
+                first_mip: mips.0,
+                mips: mips.1,
+                first_slice: slices.0,
+                slices: slices.1,
+                min_lod: 0,
+            }
+        }
+
+        /// What D3D12 views show in Metal's terms, which of them show a
+        /// whole texture as it is, and why the rest can't be shown yet.
         #[test]
-        fn whole_texture_views_are_told_apart() {
+        fn texture_views_take_their_shape() {
             let t = texture(3, 1, 8);
-            assert_eq!(whole_view(&words(&srv_2d(0, u32::MAX)), false, &t), Ok(()));
-            assert_eq!(whole_view(&words(&srv_2d(0, 8)), false, &t), Ok(()));
+            let full = view_shape(&words(&srv_2d(0, u32::MAX)), false, &t).unwrap();
+            assert_eq!(full, shape(2, (0, 8), (0, 1)));
+            assert!(whole(&full, &t, 2));
+            // A whole view of a texture D3DMetal made as another type is not.
+            assert!(!whole(&full, &t, 3));
             // 0 mips in the description: the full chain (256 wide: 9).
+            assert!(whole(
+                &view_shape(&words(&srv_2d(0, 9)), false, &texture(3, 1, 0)).unwrap(),
+                &texture(3, 1, 0),
+                2
+            ));
+            // Some of the mips: a view.
+            let lower = view_shape(&words(&srv_2d(2, u32::MAX)), false, &t).unwrap();
+            assert_eq!(lower, shape(2, (2, 6), (0, 1)));
+            assert!(!whole(&lower, &t, 2));
             assert_eq!(
-                whole_view(&words(&srv_2d(0, 9)), false, &texture(3, 1, 0)),
-                Ok(())
-            );
-            assert_eq!(
-                whole_view(&words(&srv_2d(1, u32::MAX)), false, &t),
+                view_shape(&words(&srv_2d(4, 5)), false, &t),
                 Err(TextureWhy::Mips)
             );
+            let mut clamped = srv_2d(0, u32::MAX);
+            // SAFETY: the 2D member of a 2D view.
+            unsafe { clamped.Anonymous.Texture2D.ResourceMinLODClamp = 2.0 };
             assert_eq!(
-                whole_view(&words(&srv_2d(0, 1)), false, &t),
-                Err(TextureWhy::Mips)
+                view_shape(&words(&clamped), false, &t).unwrap().min_lod,
+                2.0f32.to_bits()
             );
             let mut srgb = srv_2d(0, u32::MAX);
             srgb.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
             assert_eq!(
-                whole_view(&words(&srgb), false, &t),
+                view_shape(&words(&srgb), false, &t),
                 Err(TextureWhy::Format)
             );
             let mut swizzled = srv_2d(0, u32::MAX);
             swizzled.Shader4ComponentMapping = 0;
             assert_eq!(
-                whole_view(&words(&swizzled), false, &t),
+                view_shape(&words(&swizzled), false, &t),
                 Err(TextureWhy::Swizzle)
             );
-            // A 2D view of an array, and a slice of an array.
+            // A 2D view of an array: slice 0 of it.
+            let arr = texture(3, 6, 8);
             assert_eq!(
-                whole_view(&words(&srv_2d(0, u32::MAX)), false, &texture(3, 6, 8)),
-                Err(TextureWhy::Dimension)
+                view_shape(&words(&srv_2d(0, u32::MAX)), false, &arr).unwrap(),
+                shape(2, (0, 8), (0, 1))
             );
             let array = |first: u32, size: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -2608,15 +2764,34 @@ pub(crate) mod mirror {
                     },
                 },
             };
+            let all = view_shape(&words(&array(0, u32::MAX)), false, &arr).unwrap();
+            assert_eq!(all, shape(3, (0, 8), (0, 6)));
+            assert!(whole(&all, &arr, 3));
             assert_eq!(
-                whole_view(&words(&array(0, 6)), false, &texture(3, 6, 8)),
-                Ok(())
+                view_shape(&words(&array(2, 1)), false, &arr).unwrap(),
+                shape(3, (0, 8), (2, 1))
             );
             assert_eq!(
-                whole_view(&words(&array(2, 1)), false, &texture(3, 6, 8)),
+                view_shape(&words(&array(5, 2)), false, &arr),
                 Err(TextureWhy::Slices)
             );
-            // Unordered access: one mip, so only a texture with one.
+            // A cube view of an array of six.
+            let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: u32::MAX,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            let c = view_shape(&words(&cube), false, &arr).unwrap();
+            assert_eq!(c, shape(5, (0, 8), (0, 6)));
+            assert!(whole(&c, &arr, 5) && !whole(&c, &arr, 3));
+            // Unordered access: one mip.
             let uav = |slice: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -2627,22 +2802,35 @@ pub(crate) mod mirror {
                     },
                 },
             };
-            assert_eq!(whole_view(&words(&uav(0)), true, &texture(3, 1, 1)), Ok(()));
-            assert_eq!(whole_view(&words(&uav(0)), true, &t), Err(TextureWhy::Mips));
-            let volume = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            assert!(whole(
+                &view_shape(&words(&uav(0)), true, &texture(3, 1, 1)).unwrap(),
+                &texture(3, 1, 1),
+                2
+            ));
+            assert_eq!(
+                view_shape(&words(&uav(3)), true, &t).unwrap(),
+                shape(2, (3, 1), (0, 1))
+            );
+            let volume = |first: u32, size: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Texture3D: D3D12_TEX3D_UAV {
                         MipSlice: 0,
-                        FirstWSlice: 0,
-                        WSize: u32::MAX,
+                        FirstWSlice: first,
+                        WSize: size,
                     },
                 },
             };
+            let v = texture(4, 32, 1);
+            assert!(whole(
+                &view_shape(&words(&volume(0, u32::MAX)), true, &v).unwrap(),
+                &v,
+                7
+            ));
             assert_eq!(
-                whole_view(&words(&volume), true, &texture(4, 32, 1)),
-                Ok(())
+                view_shape(&words(&volume(4, 8)), true, &v),
+                Err(TextureWhy::Slices)
             );
         }
 
