@@ -193,6 +193,13 @@
 - **A mistake of mine, recorded:** I read `info[2]` (inheritance) of `vm_region_submap_info_64` as the protection (it is `info[0]`) and "restored" every segment to read-only after the creation. The title then faulted in a loop and hung for 8 minutes (run N26, stopped by hand). Removed.
 - **Textures, hybrid path (probe, `VICTORY_METAL_SPY=1`):** D3DMetal makes every texture with `newTextureWithDescriptor:` on the Metal device, on several threads, never through heaps or buffers (RGBA16F 960×540, RG11B10 and so on). Native draws can use these `MTLTexture`s directly if each is matched to its title resource. Candidates: PE-side key window around the creation, or the texture's label if D3DMetal sets one from `SetName`.
 
+- **Typed buffers as texture buffer views** (`VICTORY_METAL_TYPED=1`, off by default; ring VERSION 16, `Cmd::MakeBufferView`, `victory_metal_proto::texel`).
+  - Mac side (`identity::make_buffer_view`): an `MTLTextureTypeTextureBuffer` view of the bridge buffer in the view's format, at the offset rounded down to `minimumTextureBufferAlignmentForPixelFormat`, with the gap folded into the width in elements (as dx12-metal does); answers the `gpuResourceID` and the gap. Kept as a bridge texture, gone with its buffer.
+  - PE side (`textures::buffer_view`, `mirror::entry`): the typed entry becomes `{gpuVA, textureViewID, bytes | gap << 32 | typed bit}`, asked once per distinct (buffer, offset, format, elements). `Mirror::written` counts it as done.
+  - A view with a gap stays the unfinished entry unless `VICTORY_METAL_TYPED_FOLD=1`: this MSC ignores the metadata gap (BINDING_SYNC section 8), so the shader has to add it to its indices and take it off `GetDimensions` (what dx12-metal does by patching DXIL `GetDimensions & 15`). That patch is not made.
+  - Tested: texel tables and fold arithmetic, the record round trip (proto, host); on a real device (x86_64-apple-darwin) aligned and folded views read the elements they name, and every format in the table, RG11B10 and RGB9E5 included, gets a texture buffer. No Wine test and no in-game run yet.
+  - Still open: the emitter side of the gap (index add, `GetDimensions`), RGB32 (raw only), UAV typed stores through the view, batching the asks (one wait each now), views of placed typed buffers' lifetime on the PE side.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.
