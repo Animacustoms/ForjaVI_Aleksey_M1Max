@@ -826,6 +826,16 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// Whether the view shows mip 0 of a 2D texture as a whole: no description (the default
+    /// view), or one of dimension `dimension` (2D: 4 for a render target view, 3 for a depth
+    /// one) whose mip slice, word `mip` of the description, is 0 (2 for a render target view,
+    /// 3 for a depth one, after its flags). The native render pass attaches the bridge
+    /// texture itself.
+    #[cfg(windows)]
+    pub(crate) fn whole_2d(&self, dimension: u32, mip: usize) -> bool {
+        self.described == 0 || (self.desc[1] == dimension && self.desc[mip] == 0)
+    }
+
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
     #[cfg(windows)]

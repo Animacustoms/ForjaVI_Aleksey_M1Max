@@ -69,6 +69,9 @@ pub(crate) struct State {
     depth: usize,
     /// The native render passes this list's work would make (census).
     pub(crate) pass_plan: crate::native_metal::census::PassPlan,
+    /// The bridge textures of the targets set, when every one has one
+    /// (`VICTORY_METAL_NATIVE_DRAWS`).
+    native_targets: Option<NativeTargets>,
     /// The GPU address of the last bind's native argument buffer, if whole.
     native_args_at: Option<u64>,
     /// Its indirect calls since its last barrier (census).
@@ -114,6 +117,15 @@ pub(crate) struct State {
     /// mac: draws by viewport and target size (`VICTORY_RENDER_SIZE_LOG=1`,
     /// `crate::render_size`; empty without it).
     render_size: crate::render_size::Tally,
+}
+
+/// The bridge textures of a list's render targets and depth target, and the
+/// smallest of their sizes (a native scissor stays inside it).
+#[derive(Clone, Debug, PartialEq)]
+struct NativeTargets {
+    colors: Vec<u32>,
+    depth: Option<u32>,
+    size: (u32, u32),
 }
 
 /// mac: table entries a list prepared already (`VICTORY_TABLE_MEMO`).
@@ -574,6 +586,15 @@ impl State {
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         self.fixed.targets = Some((handles.to_vec(), depth));
+        if crate::native_metal::recorder::draws_on() {
+            self.native_targets = native_targets(handles, depth);
+            match &self.native_targets {
+                Some(t) => list.native_op(crate::native_metal::recorder::NativeOp::Render(
+                    victory_metal_proto::native::ListOp::Targets { colors: t.colors.clone(), depth: t.depth },
+                )),
+                None => list.block_native(crate::native_metal::recorder::TARGETS),
+            }
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -869,7 +890,13 @@ impl State {
                         || (matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8)
                 })
             });
-            let targets = !compute && (!self.targets.is_empty() || self.depth != 0);
+            // Draws into targets with a bridge texture each are native when
+            // draw lists are (`VICTORY_METAL_NATIVE_DRAWS`; `census`: with
+            // textures no blocker either, for the encoder's coverage only).
+            let targets = !compute
+                && (!self.targets.is_empty() || self.depth != 0)
+                && !(crate::native_metal::recorder::draws_on() && self.native_targets.is_some());
+            let textures = textures && crate::native_metal::recorder::draws_mode() != 2;
             crate::native_metal::recorder::bind(list, p.pso.as_raw() as usize, compute, targets, textures);
         }
         self.pass_plan.work(compute, !compute && p.native_raster.is_none() && crate::native_metal::pipelines_on());
@@ -1870,6 +1897,11 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    // The native draw needs the pipeline's object and mesh
+                    // threadgroup sizes, which the Mac side doesn't have yet.
+                    if crate::native_metal::recorder::draws_on() {
+                        list.block_native(crate::native_metal::recorder::PASSES);
+                    }
                     true
                 }
                 Err(_) => false,
@@ -2367,12 +2399,85 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.native_draw(
+                list,
+                victory_metal_proto::native::Geometry::Direct {
+                    vertices: count,
+                    instances,
+                    first_vertex: from,
+                    first_instance,
+                },
+                rects,
+            );
         }
         if !ran {
             drop_for(Cause::DrawNotRun);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "draw");
         }
+    }
+
+    /// Records the draw just made on the host list as a native one
+    /// (`VICTORY_METAL_NATIVE_DRAWS`): its render state as the title set
+    /// it, its argument buffer and vertex buffers. `refused`: the draw is
+    /// one the native side can't take (rectangles, an index format it has
+    /// no type for).
+    fn native_draw(&self, list: &HostList, geometry: victory_metal_proto::native::Geometry, refused: bool) {
+        use crate::native_metal::recorder::{NativeOp, PASSES};
+        if !crate::native_metal::recorder::draws_on() {
+            return;
+        }
+        match self.native_draw_op(geometry).filter(|_| !refused) {
+            Some(Some(draw)) => list.native_op(NativeOp::Render(victory_metal_proto::native::ListOp::Draw(draw))),
+            // An empty scissor: nothing is drawn.
+            Some(None) => {}
+            None => list.block_native(PASSES),
+        }
+    }
+
+    /// The native copy of the bound draw; `Some(None)` for one that draws
+    /// nothing (its scissor is empty), `None` if the native side can't take
+    /// it.
+    fn native_draw_op(&self, geometry: victory_metal_proto::native::Geometry) -> Option<Option<victory_metal_proto::native::Draw>> {
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let t = self.native_targets.as_ref()?;
+        let pipeline = crate::native_metal::native_id(p.pso.as_raw() as usize)?;
+        let raster = p.native_raster?;
+        let depth_stencil = p.native_depth?.id;
+        // `D3D_PRIMITIVE_TOPOLOGY`: points, lines, line strip, triangles,
+        // triangle strip; Metal's primitive types 0 to 4. The rest (adjacency,
+        // patches, the console's) are not native.
+        let primitive = match self.topology {
+            t @ 1..=5 => t - 1,
+            _ => return None,
+        };
+        let v = self.fixed.viewports.as_ref()?.first()?;
+        let r = self.fixed.scissors.as_ref()?.first()?;
+        let (x, y) = (r.left.max(0) as u32, r.top.max(0) as u32);
+        let (right, bottom) = (r.right.clamp(0, t.size.0 as i32) as u32, r.bottom.clamp(0, t.size.1 as i32) as u32);
+        if right <= x || bottom <= y {
+            return Some(None);
+        }
+        let state = victory_metal_proto::RenderState {
+            pipeline,
+            depth_stencil,
+            raster,
+            viewport: [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth],
+            scissor: [x, y, right - x, bottom - y],
+            stencil_ref: self.fixed.stencil_ref.unwrap_or(0),
+            blend: self.fixed.blend_factor.flatten().unwrap_or([1.0; 4]),
+        };
+        let vertex = (0..32u32)
+            .filter(|&slot| p.slots & 1 << slot != 0 && self.vertex[slot as usize].address != 0)
+            .map(|slot| (slot, self.vertex[slot as usize].address))
+            .collect();
+        Some(Some(victory_metal_proto::native::Draw {
+            state,
+            primitive,
+            geometry,
+            args: self.native_args_at?,
+            vertex,
+        }))
     }
 
     /// Whether the bound pipeline's geometry shader completes rectangles.
@@ -2462,6 +2567,15 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            let geometry = victory_metal_proto::native::Geometry::Indexed {
+                // `DXGI_FORMAT_R16_UINT` is 57, `R32_UINT` 42; Metal's index types 0 and 1.
+                index_type: u32::from(self.index.format == 42),
+                indices: self.index.address,
+                counts: [indices, instances, first],
+                base_vertex: base,
+                first_instance,
+            };
+            self.native_draw(list, geometry, !matches!(self.index.format, 57 | 42));
         }
         if !ran {
             drop_for(Cause::DrawNotRun);
@@ -2713,13 +2827,28 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
-        if kind == DISPATCH && max == 1 && count.is_none() {
+        // The native copy clamps one record a call.
+        let single = max == 1 && count.is_none();
+        if kind == DISPATCH && single {
             list.native_op(crate::native_metal::recorder::NativeOp::DispatchIndirect {
                 pipeline: crate::pipeline::host_pipeline(self.pipeline as This)
                     .and_then(|p| crate::native_metal::native_id(p.pso.as_raw() as usize)),
                 record: arguments,
                 args: self.native_args_at,
             });
+        } else if !single {
+            list.block_native(crate::native_metal::recorder::INDIRECT);
+        } else if kind == DRAW {
+            self.native_draw(list, victory_metal_proto::native::Geometry::DirectIndirect { record: arguments }, false);
+        } else if kind == INDEXED {
+            let geometry = victory_metal_proto::native::Geometry::IndexedIndirect {
+                index_type: u32::from(self.index.format == 42),
+                indices: self.index.address,
+                record: arguments,
+            };
+            self.native_draw(list, geometry, !matches!(self.index.format, 57 | 42));
+        } else if kind == MESH && crate::native_metal::recorder::draws_on() {
+            list.block_native(crate::native_metal::recorder::PASSES);
         }
         // A listed frame, or any frame for a traced shader: what the records
         // held (after the clamp).
@@ -2985,6 +3114,30 @@ pub(crate) fn counted_dispatches() -> u64 {
 
 const TRIANGLE_FAN: u32 = 6;
 const RECTANGLES: u32 = 17;
+
+/// The bridge textures of render target views at `handles` and depth view
+/// `depth` (0: none), if every one is the whole of a 2D texture with one.
+fn native_targets(handles: &[u64], depth: u64) -> Option<NativeTargets> {
+    let mut size = (u32::MAX, u32::MAX);
+    let mut one = |resource: This, whole: bool| {
+        let (id, w, h) = crate::native_metal::target_texture(resource, whole)?;
+        size = (size.0.min(w), size.1.min(h));
+        Some(id)
+    };
+    let mut colors = Vec::with_capacity(handles.len());
+    for &h in handles {
+        let record = crate::descriptor::rtv_record(h)?;
+        colors.push(one(record.resource, record.whole_2d(4, 2))?);
+    }
+    let depth = match depth {
+        0 => None,
+        d => {
+            let record = crate::descriptor::dsv_record(d)?;
+            Some(one(record.resource, record.whole_2d(3, 3))?)
+        }
+    };
+    Some(NativeTargets { colors, depth, size })
+}
 
 /// Indirect argument kinds (PC numbering) of dispatches and mesh dispatches.
 pub(crate) const INDIRECT_DISPATCH: u32 = 2;

@@ -1279,11 +1279,37 @@ extern "system" fn clear_rtv(
             }
             crate::native_metal::census::pass(1);
             with_state(this, |_, s| s.pass_plan.clear(record.resource as usize));
+            native_clear(list, record.resource, record.whole_2d(4, 2) && rects.is_none(), |texture| {
+                victory_metal_proto::native::ListOp::ClearColor { texture, color: *color }
+            });
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
+}
+
+/// A clear of `resource` as a native op (`VICTORY_METAL_NATIVE_DRAWS`): of
+/// the whole of a texture that has a bridge texture, else the list stops
+/// being whole.
+#[cfg(windows)]
+fn native_clear(
+    list: &crate::host::HostList,
+    resource: This,
+    whole: bool,
+    op: impl FnOnce(u32) -> victory_metal_proto::native::ListOp,
+) {
+    use crate::native_metal::recorder::{NativeOp, PASSES, TARGETS, draws_on};
+    if !draws_on() {
+        return;
+    }
+    if !whole {
+        list.block_native(PASSES);
+    } else if let Some((id, ..)) = crate::native_metal::target_texture(resource, true) {
+        list.native_op(NativeOp::Render(op(id)));
+    } else {
+        list.block_native(TARGETS);
+    }
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1321,6 +1347,13 @@ extern "system" fn clear_dsv(
         unsafe {
             crate::native_metal::census::pass(2);
             with_state(this, |_, s| s.pass_plan.clear(record.resource as usize));
+            native_clear(list, record.resource, record.whole_2d(3, 3) && rects.is_none(), |texture| {
+                victory_metal_proto::native::ListOp::ClearDepth {
+                    texture,
+                    depth: (flags & 1 != 0).then_some(depth),
+                    stencil: (flags & 2 != 0).then_some(u32::from(stencil)),
+                }
+            });
             list.list.ClearDepthStencilView(
                 dsv,
                 D3D12_CLEAR_FLAGS(flags as i32 & 3),

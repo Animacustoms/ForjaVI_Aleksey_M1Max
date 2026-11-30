@@ -712,6 +712,7 @@ pub(crate) fn render_pipeline(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, &*answer as *const u64 as usize);
+    IDS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, d.id);
     RENDERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -735,7 +736,7 @@ fn render_counts() -> (usize, [usize; 7]) {
 /// (`Cmd::MakeDepthStencil`, M3; counted only): one per distinct
 /// description, shared by the pipelines that have it.
 pub(crate) struct DepthStencil {
-    #[allow(dead_code)] // read by the native recorder's render passes (M3)
+    /// Its id on the Mac side, for a native draw's render state.
     pub(crate) id: u32,
     /// 1 once made, 2 if it could not be.
     answer: Box<u64>,
@@ -1826,7 +1827,12 @@ pub(crate) mod recorder {
     /// A pass of VIctory's own that the native side has no copy of (the
     /// ambient estimate, `crate::ambient`).
     pub(crate) const OWN: u32 = 1 << 8;
-    const REASONS: usize = 9;
+    /// Render state or a clear the native pass encoder can't take: a draw
+    /// without a viewport, scissor, depth state or rasterizer settings of
+    /// its own, an adjacency or patch topology, rectangles, a partial clear
+    /// (`VICTORY_METAL_NATIVE_DRAWS`).
+    pub(crate) const PASSES: u32 = 1 << 9;
+    const REASONS: usize = 10;
     const NAMES: [&str; REASONS] = [
         "pipeline",
         "render targets",
@@ -1837,11 +1843,12 @@ pub(crate) mod recorder {
         "UAV clears",
         "root arguments",
         "VIctory's own passes",
+        "render state",
     ];
 
     /// One command of a list's native copy, in the list's order (#35, step
     /// 1: recorded beside the host list, nothing pushed).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub(crate) enum NativeOp {
         /// A dispatch: native pipeline id (none if no copy was sent), group
         /// counts, its argument buffer's GPU address (none if not whole).
@@ -1851,6 +1858,9 @@ pub(crate) mod recorder {
         DispatchIndirect { pipeline: Option<u32>, record: u64, args: Option<u64> },
         /// A title barrier (ends a run of indirect clamps).
         Barrier,
+        /// Render targets, clears and draws (`VICTORY_METAL_NATIVE_DRAWS`),
+        /// as the encoder takes them.
+        Render(victory_metal_proto::native::ListOp),
     }
 
     /// Lists whose recorder said whole, and of them: those whose native
@@ -1900,13 +1910,43 @@ pub(crate) mod recorder {
     /// for an indirect record outside the registry (or no scratch), an
     /// argument buffer outside the ring, no dispatch, a dispatch with no
     /// pipeline or argument buffer; indirect dispatches in the lists tried.
-    static ENCODED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    /// Beyond those: whole lists with draws encoded, refused for a vertex or
+    /// index buffer outside the registry, for a draw with no target.
+    static ENCODED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+    /// What `VICTORY_METAL_NATIVE_DRAWS` asks of the recorder (it needs
+    /// `VICTORY_METAL_NATIVE_EXEC`): 0 off; 1 draw lists recorded and
+    /// encoded, texture and sampler descriptors still stopping a list; 2
+    /// (`census`) the same with them not stopping it, to see how far the
+    /// encoder gets on real lists. Nothing is pushed either way.
+    pub(crate) fn draws_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            if !exec_on() {
+                return 0;
+            }
+            match std::env::var("VICTORY_METAL_NATIVE_DRAWS").as_deref() {
+                Ok("census") => 2,
+                Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v))) => 1,
+                _ => 0,
+            }
+        })
+    }
+
+    /// Whether draws, targets and clears are recorded as native ops.
+    pub(crate) fn draws_on() -> bool {
+        draws_mode() > 0
+    }
 
     /// Encodes a whole list's native copy (`exec_on`).
     pub(crate) fn encode(ops: &[NativeOp]) {
         use victory_metal_proto::native::{Env, ListOp, Refused, records};
         let mut list = Vec::with_capacity(ops.len());
         for op in ops {
+            if let NativeOp::Render(r) = op {
+                list.push(r.clone());
+                continue;
+            }
             list.push(match *op {
                 NativeOp::Dispatch { pipeline: Some(pipeline), groups, args: Some(args) } => {
                     ListOp::Dispatch { pipeline, groups, args }
@@ -1923,28 +1963,33 @@ pub(crate) mod recorder {
                     return;
                 }
                 NativeOp::Barrier => ListOp::Barrier,
+                NativeOp::Render(_) => unreachable!("taken above"),
             });
         }
-        let indirect = list.iter().filter(|o| matches!(o, ListOp::DispatchIndirect { .. })).count() as u64;
+        let indirect = list.iter().filter(|o| victory_metal_proto::native::scratch_needed(std::slice::from_ref(o)) > 0).count() as u64;
         let env = Env {
-            scratch: if indirect > 0 { super::args::scratch(16 * indirect) } else { None },
+            scratch: if indirect > 0 { super::args::scratch(victory_metal_proto::native::scratch_needed(&list)) } else { None },
             widest: crate::indirect::widest(),
             ..Env::default()
         };
         if indirect > 0 {
             ENCODED[7].fetch_add(indirect, Relaxed);
         }
+        let drawn = list.iter().any(|o| matches!(o, ListOp::Draw(_)));
         match records(&list, env, super::args::locate, super::locate_title) {
             Ok(r) => {
                 ENCODED[0].fetch_add(1, Relaxed);
+                ENCODED[8].fetch_add(u64::from(drawn), Relaxed);
                 ENCODED[1].fetch_add(r.len() as u64, Relaxed);
                 ENCODED[2].fetch_add(r.iter().map(|r| r.size() as u64).sum(), Relaxed);
             }
             Err(why) => {
                 let i = match why {
                     Refused::Record | Refused::Scratch => 3,
-                    Refused::Unlocated | Refused::Buffer | Refused::Targets => 4,
+                    Refused::Unlocated => 4,
                     Refused::Empty => 5,
+                    Refused::Buffer => 9,
+                    Refused::Targets => 10,
                 };
                 ENCODED[i].fetch_add(1, Relaxed);
             }
@@ -2064,8 +2109,8 @@ pub(crate) mod recorder {
         if exec_on() {
             let e = load(&ENCODED);
             tracing::info!(
-                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect record outside the registry, {} argument buffer outside the ring, {} no dispatch, {} a dispatch with no pipeline or arguments; {} indirect dispatches clamped in runs",
-                e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]
+                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect record outside the registry, {} argument buffer outside the ring, {} no dispatch, {} a dispatch with no pipeline or arguments; {} indirect dispatches clamped in runs; {} of the lists encoded have draws, refused for a vertex or index buffer outside the registry {}, a draw with no target {}",
+                e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10]
             );
         }
     }
@@ -2076,6 +2121,20 @@ pub(crate) mod recorder {
 pub(crate) fn locate_title(at: u64) -> Option<(u32, u64)> {
     let r = state()?.registry.resolve(at as usize, 12)?;
     Some((r.buffer, r.offset))
+}
+
+/// The bridge texture of title texture `resource`, for a native render pass
+/// to attach: its id and size, if it is a single-sample 2D texture with
+/// no array and `whole` (the view shows all of mip 0). The bridge texture
+/// is D3DMetal's own `MTLTexture` of the host texture (`textures`).
+pub(crate) fn target_texture(resource: crate::object::This, whole: bool) -> Option<(u32, u32, u32)> {
+    if !whole {
+        return None;
+    }
+    let host = crate::resource::host_copy(resource)?;
+    let n = host.native.as_ref()?;
+    // `D3D12_RESOURCE_DIMENSION_TEXTURE2D` is 3.
+    (n.desc.dimension == 3 && n.desc.depth_or_array == 1 && n.desc.samples <= 1).then_some((n.id, n.desc.width, n.desc.height))
 }
 
 /// Whether `[at, at + len)` lies in one registered buffer.
