@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -90,6 +90,7 @@ pub enum Op {
     WriteValues = 13,
     CopyBuffers = 14,
     MakeSamplers = 15,
+    MakeDepthStencil = 16,
 }
 
 impl Op {
@@ -111,6 +112,7 @@ impl Op {
             13 => Op::WriteValues,
             14 => Op::CopyBuffers,
             15 => Op::MakeSamplers,
+            16 => Op::MakeDepthStencil,
             _ => return None,
         })
     }
@@ -305,6 +307,14 @@ pub enum Cmd<'a> {
         table: u64,
         reply: u64,
     },
+    /// Depth and stencil state `id` (an `MTLDepthStencilState`) from `desc`,
+    /// a [`DepthStencilDesc`]. `reply` (PE memory) then gets 1, or 2 when it
+    /// could not be made.
+    MakeDepthStencil {
+        id: u32,
+        desc: DepthStencilDesc,
+        reply: u64,
+    },
     /// Bottom-of-pipe value writes (D3D12.X's `WriteValueBottomOfPipe`,
     /// BINDING_SYNC §2.3): each value stored into its buffer by the GPU,
     /// after the work recorded before this in the same command buffer, in
@@ -389,6 +399,31 @@ impl<'a> ValueWrites<'a> {
             value: u64_at(c, 16),
         })
     }
+}
+
+/// A `D3D12_DEPTH_STENCIL_DESC` in D3D12's values, as [`Cmd::MakeDepthStencil`]
+/// carries it: depth enable, depth write mask, depth function, stencil
+/// enable, stencil read mask, stencil write mask, then the front face's
+/// fail, depth fail and pass operations and function, then the back face's.
+/// The PE side clears what the depth format has no room for.
+pub type DepthStencilDesc = [u32; 14];
+
+/// A graphics pipeline's rasterizer state as a render encoder's settings,
+/// in Metal's values: what a native render pass sets before a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Raster {
+    /// `MTLTriangleFillMode`: 0 fill, 1 lines.
+    pub fill: u32,
+    /// `MTLCullMode`: 0 none, 1 front, 2 back.
+    pub cull: u32,
+    /// `MTLWinding`: 0 clockwise, 1 counterclockwise (front facing).
+    pub winding: u32,
+    /// `MTLDepthClipMode`: 0 clip, 1 clamp.
+    pub clip: u32,
+    /// `setDepthBias:slopeScale:clamp:`.
+    pub bias: f32,
+    pub slope: f32,
+    pub clamp: f32,
 }
 
 /// A render pipeline's description, in D3D12's terms (the Mac side maps
@@ -740,6 +775,13 @@ impl Record {
         }
         r
     }
+    pub fn make_depth_stencil(id: u32, desc: &DepthStencilDesc, reply: u64) -> Record {
+        let mut r = Record::new(Op::MakeDepthStencil).u32(id).u32(0).u64(reply);
+        for v in desc {
+            r = r.u32(*v);
+        }
+        r
+    }
     pub fn after_d3d() -> Record {
         Record::new(Op::AfterD3D)
     }
@@ -944,6 +986,14 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 samplers: &p[24..24 + 52 * n],
                 table: u64_at(p, 8),
                 reply: u64_at(p, 16),
+            })
+        }
+        Op::MakeDepthStencil => {
+            need(16 + 56)?;
+            Some(Cmd::MakeDepthStencil {
+                id: u32_at(p, 0),
+                desc: std::array::from_fn(|k| u32_at(p, 16 + 4 * k)),
+                reply: u64_at(p, 8),
             })
         }
         Op::AfterD3D => Some(Cmd::AfterD3D),
@@ -1236,6 +1286,8 @@ mod tests {
         s.push(&Record::make_render(&rd, 0xc000), || {});
         let smp = [[1u32; 13], [2u32; 13]];
         s.push(&Record::make_samplers(&smp, 0xd000, 0xe000), || {});
+        let ds: DepthStencilDesc = std::array::from_fn(|k| k as u32 + 1);
+        s.push(&Record::make_depth_stencil(7, &ds, 0xf000), || {});
         let mut n = 0;
         drain(&s, |c| {
             match (n, c) {
@@ -1333,11 +1385,19 @@ mod tests {
                     (samplers.len(), samplers[0], samplers[52]),
                     (104, 1, 2)
                 ),
+                (
+                    14,
+                    Cmd::MakeDepthStencil {
+                        id: 7,
+                        desc,
+                        reply: 0xf000,
+                    },
+                ) => assert_eq!(desc, ds),
                 (n, c) => panic!("record {n}: {c:?}"),
             }
             n += 1;
         });
-        assert_eq!(n, 14);
+        assert_eq!(n, 15);
     }
 
     /// Many records of varying size through a small ring: wraps land at every

@@ -433,6 +433,12 @@ pub(crate) struct HostPipeline {
     pub(crate) args: crate::native_metal::args::TopLevel,
     /// Its static sampler table for native argument buffers.
     pub(crate) native_samplers: Option<&'static crate::native_metal::args::Samplers>,
+    /// Its depth and stencil state on the native side (graphics only).
+    #[allow(dead_code)] // read by the native recorder's render passes (M3)
+    pub(crate) native_depth: Option<&'static crate::native_metal::DepthStencil>,
+    /// Its rasterizer state as native encoder settings (graphics only).
+    #[allow(dead_code)] // read by the native recorder's render passes (M3)
+    pub(crate) native_raster: Option<victory_metal_proto::Raster>,
 }
 
 /// For `victory replay --retranslate` (`crate::replay::play::retranslate`):
@@ -786,6 +792,8 @@ impl HostPipeline {
                 marks,
                 args,
                 native_samplers,
+                native_depth: None,
+                native_raster: None,
             });
         }
         let Some(g) = g else {
@@ -867,6 +875,9 @@ impl HostPipeline {
                 false,
                 None,
             );
+            let native_depth =
+                crate::native_metal::depth_stencil(&g.depth, g.depth_format, g.depth_bounds);
+            let native_raster = crate::native_metal::native_raster(&g.rasterizer, g.depth_format);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -880,6 +891,8 @@ impl HostPipeline {
                 marks,
                 args,
                 native_samplers,
+                native_depth,
+                native_raster,
             });
         }
 
@@ -1001,6 +1014,8 @@ impl HostPipeline {
             !g.inputs.is_empty(),
             (!gs.is_empty()).then(|| ids.2.unwrap_or(0)),
         );
+        let native_depth = crate::native_metal::depth_stencil(&g.depth, g.depth_format, g.depth_bounds);
+        let native_raster = crate::native_metal::native_raster(&g.rasterizer, g.depth_format);
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -1023,6 +1038,8 @@ impl HostPipeline {
             marks,
             args,
             native_samplers,
+            native_depth,
+            native_raster,
         })
     }
 }

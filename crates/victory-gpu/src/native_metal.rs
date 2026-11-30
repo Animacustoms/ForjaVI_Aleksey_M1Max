@@ -575,6 +575,184 @@ fn render_counts() -> (usize, [usize; 7]) {
     (list.len(), by)
 }
 
+/// A graphics pipeline's depth and stencil state on the Mac side
+/// (`Cmd::MakeDepthStencil`, M3; counted only): one per distinct
+/// description, shared by the pipelines that have it.
+pub(crate) struct DepthStencil {
+    #[allow(dead_code)] // read by the native recorder's render passes (M3)
+    pub(crate) id: u32,
+    /// 1 once made, 2 if it could not be.
+    answer: Box<u64>,
+}
+
+type DepthStates = HashMap<victory_metal_proto::DepthStencilDesc, &'static DepthStencil>;
+static DEPTHS: Mutex<Option<DepthStates>> = Mutex::new(None);
+/// Graphics pipelines with the depth bounds test on, which Metal has no
+/// counterpart for (counted in the census line).
+static DEPTH_BOUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `desc` in [`victory_metal_proto::DepthStencilDesc`]'s words for a target
+/// of DSV format `format`: what the format has no room for is off, and
+/// what is off is zero, so equal tests are one state.
+pub(crate) fn depth_stencil_words(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> victory_metal_proto::DepthStencilDesc {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let has_depth = format != DXGI_FORMAT_UNKNOWN;
+    let has_stencil = matches!(format, DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+    let mut w = [0u32; 14];
+    if has_depth && desc.DepthEnable.as_bool() {
+        w[0] = 1;
+        w[1] = desc.DepthWriteMask.0 as u32;
+        w[2] = desc.DepthFunc.0 as u32;
+    }
+    if has_stencil && desc.StencilEnable.as_bool() {
+        w[3] = 1;
+        w[4] = u32::from(desc.StencilReadMask);
+        w[5] = u32::from(desc.StencilWriteMask);
+        for (k, f) in [desc.FrontFace, desc.BackFace].iter().enumerate() {
+            w[6 + 4 * k..10 + 4 * k].copy_from_slice(&[
+                f.StencilFailOp.0 as u32,
+                f.StencilDepthFailOp.0 as u32,
+                f.StencilPassOp.0 as u32,
+                f.StencilFunc.0 as u32,
+            ]);
+        }
+    }
+    w
+}
+
+/// The depth and stencil state of a graphics pipeline with `desc` over DSV
+/// format `format`, sent to the Mac side once per distinct description;
+/// `None` without native pipelines or with the ring full.
+pub(crate) fn depth_stencil(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    bounds: bool,
+) -> Option<&'static DepthStencil> {
+    if !pipelines_on() {
+        return None;
+    }
+    if bounds {
+        DEPTH_BOUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let words = depth_stencil_words(desc, format);
+    let mut states = DEPTHS.lock().unwrap_or_else(|e| e.into_inner());
+    let states = states.get_or_insert_with(HashMap::new);
+    if let Some(d) = states.get(&words) {
+        return Some(d);
+    }
+    let id = states.len() as u32 + 1;
+    let answer = Box::new(0u64);
+    let record = Record::make_depth_stencil(id, &words, &*answer as *const u64 as u64);
+    if !state()?.client.try_push(&record) {
+        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let d: &'static DepthStencil = Box::leak(Box::new(DepthStencil { id, answer }));
+    states.insert(words, d);
+    Some(d)
+}
+
+/// What a graphics pipeline's rasterizer state asks that a Metal render
+/// encoder can't do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RasterRefused {
+    /// Conservative rasterization: Apple GPUs have none.
+    Conservative,
+    /// A forced sample count (target-independent rasterization).
+    ForcedSamples,
+    /// A fill or cull mode D3D12 doesn't define.
+    Mode,
+}
+
+/// A graphics pipeline's rasterizer state as a native render encoder sets
+/// it. D3D12's depth bias is in the depth format's units; on a D24 target,
+/// which Metal holds as 32-bit float, the same value is a different offset
+/// (counted in the census line as `on D24`).
+pub(crate) fn raster(
+    r: &windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC,
+) -> Result<victory_metal_proto::Raster, RasterRefused> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF {
+        return Err(RasterRefused::Conservative);
+    }
+    if r.ForcedSampleCount > 1 {
+        return Err(RasterRefused::ForcedSamples);
+    }
+    Ok(victory_metal_proto::Raster {
+        fill: match r.FillMode {
+            D3D12_FILL_MODE_SOLID => 0,
+            D3D12_FILL_MODE_WIREFRAME => 1,
+            _ => return Err(RasterRefused::Mode),
+        },
+        cull: match r.CullMode {
+            D3D12_CULL_MODE_NONE => 0,
+            D3D12_CULL_MODE_FRONT => 1,
+            D3D12_CULL_MODE_BACK => 2,
+            _ => return Err(RasterRefused::Mode),
+        },
+        winding: u32::from(r.FrontCounterClockwise.as_bool()),
+        clip: u32::from(!r.DepthClipEnable.as_bool()),
+        bias: r.DepthBias as f32,
+        slope: r.SlopeScaledDepthBias,
+        clamp: r.DepthBiasClamp,
+    })
+}
+
+/// Graphics pipelines by their rasterizer state: [refused conservative,
+/// refused forced samples, refused mode, wireframe, no culling, depth
+/// clamped, depth bias, depth bias on D24].
+static RASTERS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// [`raster`] for a graphics pipeline over DSV format `format`, counted.
+pub(crate) fn native_raster(
+    r: &windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<victory_metal_proto::Raster> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !pipelines_on() {
+        return None;
+    }
+    let count = |k: usize| RASTERS[k].fetch_add(1, Relaxed);
+    match raster(r) {
+        Err(why) => {
+            count(why as usize);
+            None
+        }
+        Ok(m) => {
+            if m.fill == 1 {
+                count(3);
+            }
+            if m.cull == 0 {
+                count(4);
+            }
+            if m.clip == 1 {
+                count(5);
+            }
+            if m.bias != 0.0 || m.slope != 0.0 {
+                count(6);
+                if format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT {
+                    count(7);
+                }
+            }
+            Some(m)
+        }
+    }
+}
+
+/// Depth and stencil states sent, made and refused.
+fn depth_counts() -> (usize, usize, usize) {
+    let states = DEPTHS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(states) = states.as_ref() else {
+        return (0, 0, 0);
+    };
+    // SAFETY: the Mac side writes each answer once.
+    let of = |v| states.values().filter(|d| unsafe { std::ptr::read_volatile(&*d.answer) } == v).count();
+    (states.len(), of(1), of(2))
+}
+
 /// Per stage (vertex, pixel, mesh, amplification): sent, made, refused.
 fn stage_counts() -> [(usize, usize, usize); 4] {
     let list = STAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1007,6 +1185,16 @@ pub(crate) mod census {
                 by[6],
                 by[0],
                 super::LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            let (n, made, refused) = super::depth_counts();
+            tracing::info!(
+                "native Metal depth and stencil states: {n} sent, {made} made, {refused} refused; {} graphics pipelines with the depth bounds test",
+                super::DEPTH_BOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            let r = super::RASTERS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            tracing::info!(
+                "native Metal rasterizer states: refused {} conservative, {} forced sample count, {} mode; {} wireframe, {} not culled, {} depth clamped, {} depth biased ({} on D24)",
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
             );
         }
     }
@@ -2127,5 +2315,83 @@ mod changes_tests {
             changed(k, 1);
         }
         assert_eq!(changes_since(start).1, None);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::depth_stencil_words;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn desc() -> D3D12_DEPTH_STENCIL_DESC {
+        let face = |op, func| D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: op,
+            StencilFunc: func,
+        };
+        D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            StencilEnable: true.into(),
+            StencilReadMask: 0xf0,
+            StencilWriteMask: 0x0f,
+            FrontFace: face(D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS),
+            BackFace: face(D3D12_STENCIL_OP_INCR, D3D12_COMPARISON_FUNC_EQUAL),
+        }
+    }
+
+    /// The words as the Mac side reads them; what the target can't hold is
+    /// off and zero, so pipelines testing the same way share a state.
+    #[test]
+    fn words_follow_the_target() {
+        assert_eq!(
+            depth_stencil_words(&desc(), DXGI_FORMAT_D24_UNORM_S8_UINT),
+            [1, 1, 7, 1, 0xf0, 0x0f, 1, 1, 3, 8, 1, 1, 7, 3]
+        );
+        assert_eq!(
+            depth_stencil_words(&desc(), DXGI_FORMAT_D32_FLOAT),
+            [1, 1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(depth_stencil_words(&desc(), DXGI_FORMAT_UNKNOWN), [0; 14]);
+        let mut off = desc();
+        off.DepthEnable = false.into();
+        off.StencilEnable = false.into();
+        assert_eq!(depth_stencil_words(&off, DXGI_FORMAT_D32_FLOAT_S8X24_UINT), [0; 14]);
+    }
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::{RasterRefused, raster};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn rasterizer_as_encoder_settings() {
+        let mut r = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            FrontCounterClockwise: true.into(),
+            DepthBias: -2,
+            SlopeScaledDepthBias: 1.5,
+            DepthBiasClamp: 0.25,
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let m = raster(&r).unwrap();
+        assert_eq!((m.fill, m.cull, m.winding, m.clip), (0, 2, 1, 1));
+        assert_eq!((m.bias, m.slope, m.clamp), (-2.0, 1.5, 0.25));
+        r.FillMode = D3D12_FILL_MODE_WIREFRAME;
+        r.CullMode = D3D12_CULL_MODE_NONE;
+        r.DepthClipEnable = true.into();
+        let m = raster(&r).unwrap();
+        assert_eq!((m.fill, m.cull, m.clip), (1, 0, 0));
+        r.ForcedSampleCount = 4;
+        assert_eq!(raster(&r), Err(RasterRefused::ForcedSamples));
+        r.ForcedSampleCount = 0;
+        r.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        assert_eq!(raster(&r), Err(RasterRefused::Conservative));
     }
 }

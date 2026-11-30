@@ -182,6 +182,7 @@ fn serve(shared: Shared) {
         pending: HashSet::new(),
         byte_copy: None,
         samplers: crate::sampler::Samplers::default(),
+        depth: crate::depth::DepthStates::default(),
     };
     shared.header().alive.store(1, Ordering::Release);
     // The byte-copy kernel now (about 0.2 s to compile), not at the first
@@ -255,6 +256,8 @@ struct Server {
     byte_copy: Option<Option<Pipeline>>,
     /// Static sampler states, for the tables of [`Cmd::MakeSamplers`].
     samplers: crate::sampler::Samplers,
+    /// Depth and stencil states of [`Cmd::MakeDepthStencil`], by id.
+    depth: crate::depth::DepthStates,
 }
 
 /// A compute pipeline to convert from DXIL and make.
@@ -1022,6 +1025,19 @@ impl Server {
                     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
                         eprintln!("victory-metal: a static sampler table not made: {e}");
+                    }
+                }
+                if reply != 0 {
+                    // SAFETY: the PE side names 8 bytes of its memory for the answer.
+                    unsafe { (reply as *mut u64).write_volatile(if made.is_ok() { 1 } else { 2 }) };
+                }
+            }
+            Cmd::MakeDepthStencil { id, desc, reply } => {
+                let made = self.depth.make(&self.device, id, &desc);
+                if let Err(e) = &made {
+                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                        eprintln!("victory-metal: depth and stencil state {id} not made: {e}");
                     }
                 }
                 if reply != 0 {
