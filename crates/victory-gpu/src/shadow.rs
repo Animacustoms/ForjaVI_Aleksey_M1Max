@@ -3820,7 +3820,10 @@ pub(crate) mod tests {
             "pages and read marks kept"
         );
         assert!(words[first..end].iter().all(|&w| w == 0), "every lock free");
-        assert_eq!(words[end..], [0xA5A5_A5A5], "the give-up count kept");
+        assert!(
+            words[end..].iter().all(|&w| w == 0xA5A5_A5A5),
+            "the give-up count and the verify read marks after the locks kept"
+        );
         words[first + 7] = 1;
         assert_eq!(free_locks(&mut words), 1, "one lock left taken");
         assert_eq!(free_locks(&mut words), 0, "none the second time");
