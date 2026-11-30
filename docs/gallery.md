@@ -2,6 +2,17 @@
 
 Screenshots and videos that testers posted in the issues, newest first within each Mac. They are kept here rather than in the README so the README loads quickly. Each one is the game window only, from the tester's own copy of the game.
 
+## From the README
+
+These two pictures were embedded at the top and bottom of the README until the README was rebuilt on 30 November 2026. They are links here, not embedded images. Both show the game window only, on the maintainers' M4 Pro, from their own copy of the game.
+
+- [GTA VI on an M4 Pro: player control in the prison cell at sunset, VIctory's fps line in the window title](https://github.com/user-attachments/assets/3ef3c9ee-b506-40e6-a2e9-7ec69acc906a)
+- [Four scenes on an M4 Pro: beach at sunset, boat in daylight, night street, apartment](https://github.com/user-attachments/assets/c89e61c0-9552-4217-b547-7fa180598d32)
+
+More pictures, questions and results from other Macs: [issue #1](https://github.com/halfwave50/VIctory-macOS-halfwave50/issues/1).
+
+## From the issues
+
 - The title screen on jjlange's M3 Max, 25 November 2026 (#50).
 
   <img src="https://github.com/user-attachments/assets/a05ca6bd-2427-4035-8d35-942e797f3307" width="480" alt="The game's title screen on an M3 Max under VIctory" loading="lazy">
