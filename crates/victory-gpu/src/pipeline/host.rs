@@ -735,6 +735,11 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // The native Metal backend's copy, made on the Mac side from the
+            // same DXIL and root signature (`VICTORY_METAL=1`, M2).
+            if let Some(t) = stages.first().and_then(|(s, _)| s.translated()) {
+                crate::native_metal::compute_pipeline(&params, &samplers, &t.host.dxil);
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,

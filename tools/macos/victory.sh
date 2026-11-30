@@ -52,4 +52,14 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
-exec "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
+# VICTORY_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
+# dylib and injects it into Wine's process; victory.exe connects to it through
+# the file VICTORY_METAL_BOX names.
+set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
+if [ "${VICTORY_METAL:-0}" = 1 ]; then
+    cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
+    export VICTORY_METAL_BOX="$target_dir/metal-box.txt"
+    rm -f "$VICTORY_METAL_BOX" "${VICTORY_METAL_BOX%.txt}.claimed"
+    set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libvictory_metal_host.dylib" "$@"
+fi
+exec "$@"

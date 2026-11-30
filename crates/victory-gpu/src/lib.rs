@@ -106,6 +106,7 @@ pub mod list;
 mod list_bench;
 #[cfg(windows)]
 mod memory;
+mod native_metal;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -264,6 +265,10 @@ pub use alias_physical::{
 pub use physical_runs::gpu_mode as physical_gpu_mode;
 // mac: `VICTORY_MEMORY_KINDS`.
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
+pub use native_metal::{
+    on as native_metal_on, private_committed as native_private_committed, private_released as native_private_released,
+    section_dropped as native_section_dropped, section_made as native_section_made,
+};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,

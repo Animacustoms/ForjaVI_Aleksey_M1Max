@@ -14,6 +14,7 @@ tracing.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
+victory-metal-proto = { path = "../victory-metal-proto" }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

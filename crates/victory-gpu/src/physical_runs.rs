@@ -42,6 +42,7 @@ pub fn mapped(at: usize, len: usize, section: usize, index: usize) {
     if counting() {
         VIEWS_NOW.fetch_add(1, Relaxed);
     }
+    crate::native_metal::view_mapped(at, len, section, index * PAGE);
     if on() {
         VIEWS
             .lock()
@@ -55,6 +56,7 @@ pub fn unmapped(at: usize) {
     if counting() {
         VIEWS_NOW.fetch_sub(1, Relaxed);
     }
+    crate::native_metal::view_unmapped(at);
     if on() {
         VIEWS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
     }

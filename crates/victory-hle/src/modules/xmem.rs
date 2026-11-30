@@ -201,6 +201,19 @@ pub extern "system" fn XMemVirtualAlloc(
             victory_gpu::alias_physical_reserved(at as usize, size);
         }
     }
+    // The native Metal bridge (`VICTORY_METAL=1`): a buffer over each
+    // read-write commit of whole pages (docs/metal/DECISIONS.md D9).
+    if !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && protect == PAGE_READWRITE
+        && (at as usize).is_multiple_of(PAGE)
+        && size >= PAGE
+        && size.is_multiple_of(PAGE)
+        && victory_gpu::native_metal_on()
+    {
+        victory_gpu::native_private_committed(at as usize, size);
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -374,6 +387,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             if victory_gpu::alias_buffers() {
                 victory_gpu::unalias_region(address as usize);
             }
+            victory_gpu::native_private_released(address as usize);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -446,6 +460,8 @@ impl Drop for Section {
         if victory_gpu::physical_counts() {
             victory_gpu::physical_section(self.size, -1);
         }
+        // Before the whole view goes: the native Metal buffer over it.
+        victory_gpu::native_section_dropped(self as *const Section as usize);
         if let Some(&at) = self.whole.get()
             && at != 0
         {
@@ -717,6 +733,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // mac: stage 2's counts.
     if victory_gpu::physical_counts() {
         victory_gpu::physical_section(size, 1);
+    }
+    // The native Metal bridge (`VICTORY_METAL=1`, docs/metal/): one buffer
+    // over our view of the whole section, which title views resolve to.
+    if victory_gpu::native_metal_on()
+        && let Some(whole) = section.whole()
+    {
+        victory_gpu::native_section_made(Arc::as_ptr(&section) as usize, whole, size);
     }
     let mut physical = physical();
     let Some(first) = physical.take(n) else {

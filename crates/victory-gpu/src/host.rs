@@ -355,6 +355,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // The native Metal bridge (`VICTORY_METAL=1`, docs/metal/): connected
+        // beside the D3D12 device; nothing is routed through it yet.
+        crate::native_metal::connect();
         // The frame recorder (`VICTORY_RECORD`, docs/replay.md), before
         // anything is made with the device: it sees what the device makes.
         crate::replay::record::from_env(&device);
@@ -1306,6 +1309,9 @@ pub(crate) struct HostList {
     /// D3D12's rules what one writes is not read as arguments before a
     /// barrier.
     orders: std::sync::atomic::AtomicU64,
+    /// The title's dispatches recorded since the last reset (of `writes`,
+    /// which counts draws too): the native Metal census of lists.
+    dispatches: std::sync::atomic::AtomicU64,
     /// Clamped arguments of the list's indirect draws that the list before
     /// it writes ([`HostList::clamp_room`]).
     hoisted: Mutex<Hoisted>,
@@ -1762,6 +1768,7 @@ impl Host {
                 arguments: Mutex::new(None),
                 writes: Default::default(),
                 orders: Default::default(),
+                dispatches: Default::default(),
                 hoisted: Mutex::default(),
                 clamp_batch: Mutex::new(None),
                 dispatch_batch: Mutex::default(),
@@ -1959,6 +1966,7 @@ impl Host {
     /// `barriers`: mac, of a piece joined across queues ([`joined`], else
     /// empty): whether a UAV barrier goes before each of `runs`.
     fn run(&self, runs: &[&HostList], title: Option<(usize, &[std::sync::Arc<HostList>])>, barriers: &[bool]) -> bool {
+        crate::native_metal::census::submission(runs.iter().map(|l| l.work_counts()));
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         // The one before, if the host GPU was not waited for, is finished
@@ -3354,6 +3362,7 @@ impl HostList {
         self.trim_scratch();
         self.writes.store(0, Ordering::Relaxed);
         self.orders.store(0, Ordering::Relaxed);
+        self.dispatches.store(0, Ordering::Relaxed);
         self.own_budget();
         {
             let mut hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
@@ -4395,6 +4404,13 @@ impl HostList {
     /// which are read as such only after a barrier ([`HostList::orders`]).
     pub(crate) fn count_dispatch(&self) {
         self.writes.fetch_add(1, Ordering::Relaxed);
+        self.dispatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The title's draws and dispatches recorded (native Metal census).
+    pub(crate) fn work_counts(&self) -> (u64, u64) {
+        let (all, dispatches) = (self.writes.load(Ordering::Relaxed), self.dispatches.load(Ordering::Relaxed));
+        (all.saturating_sub(dispatches), dispatches)
     }
 
     /// Counts a barrier or pipeline sync of the title's.

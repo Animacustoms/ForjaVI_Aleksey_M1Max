@@ -2419,6 +2419,7 @@ thread_local! {
 /// buffer view whose writes shaders mark (`victory_shader::emit`, "Write
 /// marks").
 fn make_marked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<Kept>, Option<(u32, u32)>) {
+    crate::native_metal::census::note(view);
     MARK.with(|m| m.set(None));
     let kept = make(view, at);
     (kept, MARK.with(std::cell::Cell::take))
