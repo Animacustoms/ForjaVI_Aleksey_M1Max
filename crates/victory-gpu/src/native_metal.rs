@@ -2168,10 +2168,11 @@ pub(crate) mod mirror {
         // `NumElements`, elements of the format's size for a typed view);
         // none past the buffer's end. Metal Shader Converter's entry for a
         // buffer view, `{gpuVA, textureViewID, metadata}`, serves raw and
-        // structured reads through the address: typed views get it too,
-        // since shaders read heap buffers raw unless they use a format
-        // (`victory_shader::emit`, "Buffer views in the heap"); a texture
-        // buffer view for format reads is not made yet.
+        // structured reads through the address and format reads through
+        // `textureViewID`. Typed views get the address and the typed bit
+        // for now; their texture buffer view, for shaders that read them
+        // with a format (typed views stay typed on the host:
+        // `descriptor::host`), is not made yet.
         let part = |at: u64, len: u64, typed: bool| {
             let (start, bytes) = crate::descriptor::host::buffer_range(view)?;
             if start < at || start.checked_add(bytes)? > at + len {
@@ -2181,8 +2182,13 @@ pub(crate) mod mirror {
             if start != at || bytes != len {
                 VIEWS_PART.fetch_add(1, Relaxed);
             }
-            let entry = buffer(start, bytes)?;
+            let mut entry = buffer(start, bytes)?;
             if typed {
+                // The converter's typed-buffer bit, with no texture buffer
+                // view yet (`textureViewID` 0): raw reads have the address,
+                // format reads nothing, and `Mirror::written` says the slot
+                // is not done.
+                entry[2] |= TYPED_BUFFER;
                 VIEWS_TYPED.fetch_add(1, Relaxed);
             }
             Some(entry)
@@ -2196,7 +2202,11 @@ pub(crate) mod mirror {
                     return None;
                 }
                 let (data, len) = crate::resource::buffer_bytes(this)?;
-                part(data as u64, len, !super::census::raw_or_structured(d, unordered))
+                part(
+                    data as u64,
+                    len,
+                    !super::census::raw_or_structured(d, unordered),
+                )
             }
             View::Placed(unordered, resource, desc) if resource[0] == 1 => {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
@@ -2213,8 +2223,12 @@ pub(crate) mod mirror {
     /// and those that show only part of it (a start or length of their own).
     static VIEWS_PAST_END: AtomicU64 = AtomicU64::new(0);
     static VIEWS_PART: AtomicU64 = AtomicU64::new(0);
-    /// Typed buffer views given a buffer entry (read raw by shaders).
+    /// Typed buffer views given a buffer entry (its address, for raw reads).
     static VIEWS_TYPED: AtomicU64 = AtomicU64::new(0);
+
+    /// The typed-buffer bit of a buffer entry's metadata (the converter's
+    /// `kIRTypedBufferOffset`).
+    pub(crate) const TYPED_BUFFER: u64 = 1 << 63;
 
     /// Entries written with an address and as zero, views showing part of
     /// their buffer, and views past their buffer's end (among the zero
