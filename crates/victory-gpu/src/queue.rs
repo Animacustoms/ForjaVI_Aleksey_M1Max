@@ -1207,10 +1207,8 @@ mod tests {
     #[test]
     fn queue_signals_complete_at_once() {
         // Signals complete at once only without `VICTORY_ASYNC_SUBMIT` and
-        // `VICTORY_FLIGHT1`: the mode lock keeps a test that switches them on
-        // from running meanwhile.
-        #[cfg(windows)]
-        let _mode = crate::host::ModeGuard::new(false, false);
+        // `VICTORY_FLIGHT1`, which are off unless the environment sets them
+        // (this fork has no mode lock for tests, `ModeGuard`).
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,
