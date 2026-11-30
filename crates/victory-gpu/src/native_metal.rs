@@ -268,6 +268,15 @@ pub(crate) fn pipeline_made(key: usize) -> bool {
     pipeline_answer(key) == Some(1)
 }
 
+/// The canonical buffer and offset of title range `[at, at + len)`, if one
+/// buffer holds all of it (`Registry::resolve`).
+pub(crate) fn resolve_buffer(at: usize, len: usize) -> Option<(u32, u64)> {
+    state()?
+        .registry
+        .resolve(at, len)
+        .map(|r| (r.buffer, r.offset))
+}
+
 /// Bottom-of-pipe value writes `(address, what, bytes)` (`HostList`'s
 /// deferred writes) as the native backend stores them (`Cmd::WriteValues`),
 /// in order, and how many it cannot (no registry buffer over the address).
@@ -859,6 +868,33 @@ pub(crate) mod census {
         WRITES[3].fetch_add(left as u64, Relaxed);
     }
 
+    /// Submissions with title copies, those whose copies the native side
+    /// can all do (`Cmd::CopyBuffers`), and the copies: native, without a
+    /// registry buffer over a range, not 4-byte aligned.
+    static COPIES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// Counts a submission's lists' native title copies
+    /// (`HostList::native_copies`: copies, unresolved, unaligned).
+    pub(crate) fn copies(
+        lists: impl Iterator<Item = (Vec<victory_metal_proto::BufferCopy>, usize, usize)>,
+    ) {
+        if !on() {
+            return;
+        }
+        let (native, unresolved, unaligned) =
+            lists.fold((0, 0, 0), |a, (c, u, n)| (a.0 + c.len(), a.1 + u, a.2 + n));
+        if native + unresolved + unaligned == 0 {
+            return;
+        }
+        COPIES[0].fetch_add(1, Relaxed);
+        if unresolved + unaligned == 0 {
+            COPIES[1].fetch_add(1, Relaxed);
+        }
+        COPIES[2].fetch_add(native as u64, Relaxed);
+        COPIES[3].fetch_add(unresolved as u64, Relaxed);
+        COPIES[4].fetch_add(unaligned as u64, Relaxed);
+    }
+
     /// Counts slot `view` (when the bridge is on).
     pub(crate) fn note(view: &View) {
         if !on() {
@@ -895,6 +931,14 @@ pub(crate) mod census {
                 WRITES[1].load(Relaxed),
                 WRITES[2].load(Relaxed),
                 WRITES[3].load(Relaxed)
+            );
+            tracing::info!(
+                "native Metal census of title copies: {} submissions with copies, {} of them all native-able; copies {} native-able, {} without a registry buffer, {} not 4-byte aligned",
+                COPIES[0].load(Relaxed),
+                COPIES[1].load(Relaxed),
+                COPIES[2].load(Relaxed),
+                COPIES[3].load(Relaxed),
+                COPIES[4].load(Relaxed)
             );
             tracing::info!(
                 "native Metal census of passes: {} render target changes, {} color clears, {} depth clears",

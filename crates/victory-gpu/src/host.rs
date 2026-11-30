@@ -1968,6 +1968,7 @@ impl Host {
     fn run(&self, runs: &[&HostList], title: Option<(usize, &[std::sync::Arc<HostList>])>, barriers: &[bool]) -> bool {
         crate::native_metal::census::submission(runs.iter().map(|l| l.work_counts()));
         crate::native_metal::census::writes(runs.iter().map(|l| l.native_writes()));
+        crate::native_metal::census::copies(runs.iter().map(|l| l.native_copies()));
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         // The one before, if the host GPU was not waited for, is finished
@@ -4173,6 +4174,42 @@ impl HostList {
     /// CPU writes those once the fence passes, as now.
     pub(crate) fn native_writes(&self) -> (Vec<victory_metal_proto::ValueWrite>, usize) {
         crate::native_metal::value_writes(&self.deferred().writes)
+    }
+
+    /// The list's title copies as the native backend does them
+    /// (`Cmd::CopyBuffers`, each range through the registry), in order, and
+    /// how many it cannot: a range with no registry buffer, and a copy whose
+    /// offsets or length are not 4-byte multiples (macOS blits). The host's
+    /// own steps (fills, refreshes, slots) have no native counterpart: the
+    /// GPU reads title memory itself.
+    pub(crate) fn native_copies(&self) -> (Vec<victory_metal_proto::BufferCopy>, usize, usize) {
+        let (mut out, mut unresolved, mut unaligned) = (Vec::new(), 0, 0);
+        for step in &self.deferred().copies {
+            let (dst, src, len, overlapping) = match *step {
+                Step::Copy(dst, src, len) => (dst, src, len, false),
+                Step::Move(dst, src, len) => (dst, src, len, true),
+                _ => continue,
+            };
+            if !(dst | src | len).is_multiple_of(4) {
+                unaligned += 1;
+                continue;
+            }
+            match (
+                crate::native_metal::resolve_buffer(src, len),
+                crate::native_metal::resolve_buffer(dst, len),
+            ) {
+                (Some((s, so)), Some((d, doff))) => out.push(victory_metal_proto::BufferCopy {
+                    src: s,
+                    dst: d,
+                    src_offset: so,
+                    dst_offset: doff,
+                    len: len as u64,
+                    overlapping,
+                }),
+                _ => unresolved += 1,
+            }
+        }
+        (out, unresolved, unaligned)
     }
 
     /// A memory value the list waits for before it starts.
