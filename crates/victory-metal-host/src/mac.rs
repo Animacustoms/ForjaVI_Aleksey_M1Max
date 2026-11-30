@@ -54,8 +54,11 @@ pub extern "C" fn start() {
                         );
                     }
                     // The texture probe (hybrid native draws, M3): samples of
-                    // the classes D3DMetal makes its textures with.
-                    if std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1") {
+                    // the classes D3DMetal makes its textures with. Also for
+                    // texture identity (`VICTORY_METAL_TEXTURES=1`).
+                    if std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1")
+                        || crate::identity::enabled()
+                    {
                         let heap_desc = objc2_metal::MTLHeapDescriptor::new();
                         heap_desc.setSize(1 << 20);
                         heap_desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
@@ -154,6 +157,7 @@ fn serve(shared: Shared) {
         return;
     };
     shared.set_device(&device.name().to_string());
+    crate::identity::serve(&shared);
     let mut s = Server {
         device,
         queue,

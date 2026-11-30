@@ -32,7 +32,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -66,6 +66,60 @@ pub struct Header {
     pub error: [u8; 256],
     /// The Metal device's name, NUL-terminated.
     pub device: [u8; 64],
+    /// Texture identity (`VICTORY_METAL_TEXTURES=1`): the key of the host
+    /// texture the PE side is making right now, 0 when none. The PE side
+    /// sets it (after [`Header::texture_desc`]) and clears it around each
+    /// creation, one at a time; the Mac side's texture hooks read it on the
+    /// thread D3DMetal makes the `MTLTexture` on ([`Shared::texture_window`]).
+    pub texture_key: AtomicU64,
+    /// That texture's description: [`TextureDesc`]'s words.
+    pub texture_desc: [AtomicU32; TextureDesc::WORDS],
+}
+
+/// A host texture's description, as D3D12 has it: what the Mac side checks
+/// an `MTLTexture` made in a key window against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureDesc {
+    /// `D3D12_RESOURCE_DIMENSION` (2 1D, 3 2D, 4 3D).
+    pub dimension: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Depth for 3D textures, the array size for the others.
+    pub depth_or_array: u32,
+    pub mips: u32,
+    /// The host's `DXGI_FORMAT`.
+    pub format: u32,
+    pub samples: u32,
+    /// `D3D12_RESOURCE_FLAGS`.
+    pub flags: u32,
+}
+
+impl TextureDesc {
+    pub const WORDS: usize = 8;
+    fn words(&self) -> [u32; Self::WORDS] {
+        [
+            self.dimension,
+            self.width,
+            self.height,
+            self.depth_or_array,
+            self.mips,
+            self.format,
+            self.samples,
+            self.flags,
+        ]
+    }
+    fn from_words(w: [u32; Self::WORDS]) -> TextureDesc {
+        TextureDesc {
+            dimension: w[0],
+            width: w[1],
+            height: w[2],
+            depth_or_array: w[3],
+            mips: w[4],
+            format: w[5],
+            samples: w[6],
+            flags: w[7],
+        }
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
@@ -1396,6 +1450,32 @@ impl Shared {
     pub fn device(&self) -> String {
         c_text(&self.header().device)
     }
+    /// PE side: host texture `key` (not 0) of description `d` is being made
+    /// now, until [`Shared::close_texture_window`]. One window at a time.
+    pub fn open_texture_window(&self, key: u64, d: &TextureDesc) {
+        let h = self.header();
+        for (slot, w) in h.texture_desc.iter().zip(d.words()) {
+            slot.store(w, Ordering::Relaxed);
+        }
+        h.texture_key.store(key, Ordering::Release);
+    }
+    /// PE side: the creation is over.
+    pub fn close_texture_window(&self) {
+        self.header().texture_key.store(0, Ordering::Release);
+    }
+    /// Mac side: the key and description of the window open now, if one
+    /// is (read twice around the description, so the two belong together).
+    pub fn texture_window(&self) -> Option<(u64, TextureDesc)> {
+        let h = self.header();
+        let key = h.texture_key.load(Ordering::Acquire);
+        if key == 0 {
+            return None;
+        }
+        let words = std::array::from_fn(|k| h.texture_desc[k].load(Ordering::Relaxed));
+        std::sync::atomic::fence(Ordering::Acquire);
+        (h.texture_key.load(Ordering::Relaxed) == key)
+            .then(|| (key, TextureDesc::from_words(words)))
+    }
 }
 
 /// # Safety
@@ -1439,6 +1519,29 @@ mod tests {
             }
             s.consumed(size);
         }
+    }
+
+    /// A texture window reads back with its description while open, and
+    /// not at all once closed.
+    #[test]
+    fn texture_windows_read_back_while_open() {
+        let (_mem, base) = shared(1 << 16);
+        let (pe, mac) = (view(base), view(base));
+        assert_eq!(mac.texture_window(), None);
+        let d = TextureDesc {
+            dimension: 3,
+            width: 1920,
+            height: 1080,
+            depth_or_array: 1,
+            mips: 11,
+            format: 10,
+            samples: 1,
+            flags: 0x4,
+        };
+        pe.open_texture_window(7, &d);
+        assert_eq!(mac.texture_window(), Some((7, d)));
+        pe.close_texture_window();
+        assert_eq!(mac.texture_window(), None);
     }
 
     #[test]

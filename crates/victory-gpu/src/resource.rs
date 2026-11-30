@@ -1460,6 +1460,23 @@ fn current(this: This) -> bool {
 /// creation; it starts in the common state) where the host takes that.
 #[cfg(windows)]
 fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
+    // Native Metal (`VICTORY_METAL_TEXTURES=1`): made inside a key window,
+    // so the Mac side can tell D3DMetal's `MTLTexture` for it.
+    let desc = victory_metal_proto::TextureDesc {
+        dimension: d.dimension,
+        width: d.width as u32,
+        height: d.height,
+        depth_or_array: u32::from(d.depth_or_array_size),
+        mips: u32::from(d.mip_levels),
+        format: d.format,
+        samples: d.sample_count,
+        flags: d.flags,
+    };
+    crate::native_metal::textures::window(desc, || make_host_texture(d, state, clear))
+}
+
+#[cfg(windows)]
+fn make_host_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;

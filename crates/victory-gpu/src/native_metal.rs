@@ -983,6 +983,57 @@ pub(crate) fn with_client<T>(f: impl FnOnce(&mut Client) -> T) -> Option<T> {
     state().map(|mut s| f(&mut s.client))
 }
 
+/// Texture identity, step 1 (`VICTORY_METAL_TEXTURES=1`, ottco-dev#29 item
+/// 1): each host texture is made inside a key window in the ring header
+/// (`Shared::open_texture_window`), so the Mac side can tell which
+/// `MTLTexture` D3DMetal makes for it (`victory-metal-host`'s `identity`).
+/// Count only: the PE side counts the windows it opened, the Mac side what
+/// was made in them.
+pub(crate) mod textures {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use victory_metal_proto::{Shared, TextureDesc};
+
+    /// The shared memory's base when the probe is on (bridge connected and
+    /// `VICTORY_METAL_TEXTURES=1`).
+    fn base() -> Option<usize> {
+        static BASE: OnceLock<Option<usize>> = OnceLock::new();
+        *BASE.get_or_init(|| {
+            if !crate::switch::on("VICTORY_METAL_TEXTURES") || !super::on() {
+                return None;
+            }
+            super::with_client(|c| c.shared().base() as usize)
+        })
+    }
+
+    /// One window at a time: the key in the header names one creation.
+    static WINDOW: Mutex<()> = Mutex::new(());
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    /// Runs `make`, the creation of a host texture of description `d`,
+    /// inside a key window (or just runs it when the probe is off).
+    /// shortcut: creations wait for each other while the probe is on.
+    pub(crate) fn window<R>(d: TextureDesc, make: impl FnOnce() -> R) -> R {
+        let Some(base) = base() else {
+            return make();
+        };
+        // SAFETY: the bridge's shared memory, mapped for the process's life.
+        let shared = unsafe { Shared::new(base as *mut u8) };
+        let _one = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let key = NEXT.fetch_add(1, Relaxed);
+        shared.open_texture_window(key, &d);
+        let made = make();
+        shared.close_texture_window();
+        if key.is_power_of_two() {
+            tracing::info!(
+                windows = key,
+                "native Metal: texture identity windows opened"
+            );
+        }
+        made
+    }
+}
+
 /// What the title's descriptor slots hold, as the native backend would see
 /// them (MIGRATION_PLAN M2): raw and structured buffers it can serve from the
 /// registry now, typed buffers and textures it needs Metal textures for (M3),

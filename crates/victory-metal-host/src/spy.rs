@@ -296,6 +296,10 @@ unsafe extern "C" {
 
 /// Counts texture creation `k`, logging the first 40 with their descriptors.
 fn texture_made(k: usize, descriptor: Id) {
+    crate::identity::made(k, descriptor);
+    if !std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1") {
+        return;
+    }
     TEXTURES[k].fetch_add(1, Relaxed);
     // SAFETY: the calling thread's own id.
     let tid = unsafe { pthread_mach_thread_np(pthread_self()) };
@@ -405,6 +409,9 @@ pub fn install_textures(device: Id, heap: Id, buffer: Id) {
                 12,
             )],
         );
+    }
+    if !std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1") {
+        return;
     }
     let _ = std::thread::Builder::new().name("victory-metal-spy-tex".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
