@@ -281,9 +281,6 @@ pub(crate) fn compute_pipeline(
 static ANSWERS: Mutex<std::collections::BTreeMap<usize, usize>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-/// What became of host pipeline `key`'s native copy: 1 made, 2 or more
-/// refused (`Cmd::MakeRender`'s reasons), 0 not answered yet; `None` if no
-/// copy was sent (copies off, or left out with the ring full).
 /// Whether the native copy of host pipeline `key` was made.
 pub(crate) fn pipeline_made(key: usize) -> bool {
     pipeline_answer(key) == Some(1)
@@ -328,6 +325,9 @@ pub(crate) fn value_writes(
     (out, unresolved)
 }
 
+/// What became of host pipeline `key`'s native copy: 1 made, 2 or more
+/// refused (`Cmd::MakeRender`'s reasons), 0 not answered yet; `None` if no
+/// copy was sent (copies off, or left out with the ring full).
 fn pipeline_answer(key: usize) -> Option<u64> {
     let at = *ANSWERS
         .lock()
