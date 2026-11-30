@@ -26,13 +26,14 @@ pub mod registry;
 
 #[cfg(windows)]
 mod client;
+pub mod texel;
 #[cfg(windows)]
 pub use client::Client;
 
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -184,6 +185,7 @@ pub enum Op {
     DrawMesh = 32,
     DrawMeshIndirect = 33,
     MakeTextureView = 34,
+    MakeBufferView = 35,
 }
 
 impl Op {
@@ -224,6 +226,7 @@ impl Op {
             32 => Op::DrawMesh,
             33 => Op::DrawMeshIndirect,
             34 => Op::MakeTextureView,
+            35 => Op::MakeBufferView,
             _ => return None,
         })
     }
@@ -345,6 +348,21 @@ pub enum Cmd<'a> {
         mips: u32,
         first_slice: u32,
         slices: u32,
+        reply: u64,
+    },
+    /// Bridge texture `view`: a texture buffer view of `buffer` for typed
+    /// buffer views (`texel::fold`): `format` is an `MTLPixelFormat`, the
+    /// view's `elements` start at byte `offset` of the buffer (the Mac side
+    /// rounds the start down to Metal's alignment and widens the view by the
+    /// gap, in elements). Two words of PE memory at `reply` get the view's
+    /// `gpuResourceID` (0 if Metal refused it) and the gap in elements. Let
+    /// go of with [`Cmd::ForgetTexture`], or when `buffer` is freed.
+    MakeBufferView {
+        view: u32,
+        buffer: u32,
+        format: u32,
+        elements: u32,
+        offset: u64,
         reply: u64,
     },
     /// A metallib, carried in the ring.
@@ -1099,6 +1117,23 @@ impl Record {
             .u32(0)
             .u64(reply)
     }
+    /// [`Cmd::MakeBufferView`].
+    pub fn make_buffer_view(
+        view: u32,
+        buffer: u32,
+        format: u32,
+        elements: u32,
+        offset: u64,
+        reply: u64,
+    ) -> Record {
+        Record::new(Op::MakeBufferView)
+            .u32(view)
+            .u32(buffer)
+            .u32(format)
+            .u32(elements)
+            .u64(offset)
+            .u64(reply)
+    }
     pub fn make_library(id: u32, metallib: &[u8]) -> Record {
         Record::new(Op::MakeLibrary)
             .u32(id)
@@ -1529,6 +1564,17 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 first_slice: u32_at(p, 20),
                 slices: u32_at(p, 24),
                 reply: u64_at(p, 32),
+            })
+        }
+        Op::MakeBufferView => {
+            need(32)?;
+            Some(Cmd::MakeBufferView {
+                view: u32_at(p, 0),
+                buffer: u32_at(p, 4),
+                format: u32_at(p, 8),
+                elements: u32_at(p, 12),
+                offset: u64_at(p, 16),
+                reply: u64_at(p, 24),
             })
         }
         Op::MakeLibrary => {
@@ -2199,6 +2245,22 @@ mod tests {
             })
         });
         assert_eq!(got, [true, true]);
+        pe.push(&Record::make_buffer_view(11, 5, 55, 100, 0x1_0000_0014, 0xbeef_0000), || {});
+        let mut got = Vec::new();
+        drain(&mac, |c| {
+            got.push(matches!(
+                c,
+                Cmd::MakeBufferView {
+                    view: 11,
+                    buffer: 5,
+                    format: 55,
+                    elements: 100,
+                    offset: 0x1_0000_0014,
+                    reply: 0xbeef_0000,
+                }
+            ))
+        });
+        assert_eq!(got, [true]);
     }
 
     #[test]
