@@ -494,8 +494,8 @@ pub(crate) fn graphics_stage(
     let stage = match visibility {
         D3D12_SHADER_VISIBILITY_VERTEX => 1,
         D3D12_SHADER_VISIBILITY_PIXEL => 2,
-        D3D12_SHADER_VISIBILITY_MESH => 5,
-        D3D12_SHADER_VISIBILITY_AMPLIFICATION => 6,
+        D3D12_SHADER_VISIBILITY_MESH => victory_metal_proto::STAGE_MESH,
+        D3D12_SHADER_VISIBILITY_AMPLIFICATION => victory_metal_proto::STAGE_AMPLIFICATION,
         _ => return None,
     };
     send_stage(stage, params, samplers, inputs, dxil, emulation)

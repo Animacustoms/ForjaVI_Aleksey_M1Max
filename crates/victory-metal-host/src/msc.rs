@@ -82,6 +82,10 @@ struct Api {
     release_compute_info: unsafe extern "C" fn(*mut VersionedCs) -> bool,
     release_vertex_info: unsafe extern "C" fn(*mut VersionedVs) -> bool,
     copy_geometry_info: unsafe extern "C" fn(P, u32, *mut VersionedGs) -> bool,
+    copy_mesh_info: unsafe extern "C" fn(P, u32, *mut VersionedMs) -> bool,
+    release_mesh_info: unsafe extern "C" fn(*mut VersionedMs) -> bool,
+    copy_amplification_info: unsafe extern "C" fn(P, u32, *mut VersionedAs) -> bool,
+    release_amplification_info: unsafe extern "C" fn(*mut VersionedAs) -> bool,
     release_geometry_info: unsafe extern "C" fn(*mut VersionedGs) -> bool,
     synthesize_stage_in: unsafe extern "C" fn(P, P, *const VersionedLayout, P) -> bool,
 }
@@ -125,6 +129,25 @@ struct VersionedLayout {
 struct VersionedCs {
     version: u32,
     tg_size: [u32; 3],
+}
+
+/// `IRVersionedMSInfo` (version 1: `IRMSInfo_1_0`).
+#[repr(C)]
+struct VersionedMs {
+    version: u32,
+    max_vertex_output_count: u32,
+    max_primitive_output_count: u32,
+    primitive_topology: u32,
+    max_payload_size_in_bytes: u32,
+    num_threads: [u32; 3],
+}
+
+/// `IRVersionedASInfo` (version 1: `IRASInfo_1_0`).
+#[repr(C)]
+struct VersionedAs {
+    version: u32,
+    num_threads: [u32; 3],
+    max_payload_size_in_bytes: u32,
 }
 
 /// `IRVersionedVSInfo` (version 1.0): the parts of a vertex stage's
@@ -249,6 +272,10 @@ fn api() -> Result<&'static Api, String> {
             release_compute_info: sym!(c"IRShaderReflectionReleaseComputeInfo"),
             release_vertex_info: sym!(c"IRShaderReflectionReleaseVertexInfo"),
             copy_geometry_info: sym!(c"IRShaderReflectionCopyGeometryInfo"),
+            copy_mesh_info: sym!(c"IRShaderReflectionCopyMeshInfo"),
+            release_mesh_info: sym!(c"IRShaderReflectionReleaseMeshInfo"),
+            copy_amplification_info: sym!(c"IRShaderReflectionCopyAmplificationInfo"),
+            release_amplification_info: sym!(c"IRShaderReflectionReleaseAmplificationInfo"),
             release_geometry_info: sym!(c"IRShaderReflectionReleaseGeometryInfo"),
             synthesize_stage_in: sym!(c"IRMetalLibSynthesizeStageInFunction"),
         })
@@ -279,8 +306,9 @@ pub struct Converted {
     pub stage_in: Option<Vec<u8>>,
     /// With emulation on: the reflection values the emulation pipeline needs.
     pub emulation: Emulation,
-    /// A compute stage's threadgroup size (its `numthreads`), from the
-    /// converter's reflection: what a dispatch runs per group.
+    /// A compute, mesh or amplification stage's threadgroup size (its
+    /// `numthreads`), from the converter's reflection: what a dispatch runs
+    /// per group (a mesh draw's mesh or object threads).
     pub threads: Option<[u32; 3]>,
 }
 
@@ -511,6 +539,27 @@ pub fn convert(
                     }
                     (api.reflection_destroy)(reflection);
                 }
+                if stage == victory_metal_proto::STAGE_AMPLIFICATION || stage == victory_metal_proto::STAGE_MESH {
+                    let reflection = (api.reflection_create)();
+                    if (api.get_reflection)(out, stage, reflection) {
+                        if stage == victory_metal_proto::STAGE_MESH {
+                            let mut m: VersionedMs = std::mem::zeroed();
+                            if (api.copy_mesh_info)(reflection, 1, &mut m) {
+                                made.threads = Some(m.num_threads);
+                                made.emulation.payload_bytes = m.max_payload_size_in_bytes;
+                                (api.release_mesh_info)(&mut m);
+                            }
+                        } else {
+                            let mut a: VersionedAs = std::mem::zeroed();
+                            if (api.copy_amplification_info)(reflection, 1, &mut a) {
+                                made.threads = Some(a.num_threads);
+                                made.emulation.payload_bytes = a.max_payload_size_in_bytes;
+                                (api.release_amplification_info)(&mut a);
+                            }
+                        }
+                    }
+                    (api.reflection_destroy)(reflection);
+                }
                 if emulation {
                     let reflection = (api.reflection_create)();
                     if (api.get_reflection)(out, stage, reflection) {
@@ -613,6 +662,38 @@ mod layout_check {
         let uav = RootParam { kind: 4, register: 0, space: 0, value: 0, visibility: 0 };
         let made = convert(&dxil, victory_metal_proto::STAGE_COMPUTE, 0xc00, std::iter::once(uav), &[], &[], false).unwrap();
         assert_eq!(made.threads, Some([8, 4, 2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mesh stage's threadgroup size comes from the converter's reflection
+    /// too (same requirements as the compute one).
+    #[test]
+    fn the_mesh_threadgroup_size_comes_from_the_reflection() {
+        let (Ok(_), Some(dxc)) = (api(), std::env::var_os("VICTORY_HELPER_DXC")) else {
+            eprintln!("Metal Shader Converter or VICTORY_HELPER_DXC missing: not checked");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("victory-msc-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("ms.hlsl"), dir.join("ms.dxil"));
+        std::fs::write(
+            &src,
+            "struct V { float4 p : SV_Position; };\n[numthreads(32, 1, 1)] [outputtopology(\"triangle\")]\nvoid main(uint t : SV_GroupIndex, out vertices V v[3], out indices uint3 i[1]) { SetMeshOutputCounts(3, 1); if (t < 3) v[t].p = float4(t, 0, 0, 1); if (t == 0) i[0] = uint3(0, 1, 2); }\n",
+        )
+        .unwrap();
+        let ok = std::process::Command::new(dxc)
+            .args(["-T", "ms_6_5", "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("DXC failed (DXC_LIB not set?): not checked");
+            return;
+        }
+        let dxil = std::fs::read(&out).unwrap();
+        let made = convert(&dxil, victory_metal_proto::STAGE_MESH, 0xc00, std::iter::empty(), &[], &[], false).unwrap();
+        assert_eq!(made.threads, Some([32, 1, 1]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -28,8 +28,8 @@ const MAGIC: &[u8; 4] = b"VMSC";
 const FORMAT: u32 = 2;
 /// Changes with any change to how `msc::convert` converts (target OS, GPU
 /// family, entry point, stage-in mode, emulation): old entries then stop
-/// matching.
-const SETTINGS: u32 = 1;
+/// matching (2: mesh and amplification stages' threadgroup sizes).
+const SETTINGS: u32 = 2;
 
 /// What a conversion reads, besides the converter itself.
 pub struct Request<'a> {

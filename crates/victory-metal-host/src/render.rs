@@ -24,6 +24,9 @@ pub struct Stage {
     /// its reflection says.
     pub library: Option<Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>>,
     pub emulation: crate::msc::Emulation,
+    /// A mesh stage's threads a threadgroup (`numthreads`), from the
+    /// converter's reflection.
+    pub threads: Option<[u32; 3]>,
 }
 
 /// The object function (from the vertex stage) and the mesh function (from
