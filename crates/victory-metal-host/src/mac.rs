@@ -184,6 +184,7 @@ fn serve(shared: Shared) {
         samplers: crate::sampler::Samplers::default(),
         depth: crate::depth::DepthStates::default(),
         clamp: None,
+        clamp_run: None,
         budget: None,
     };
     shared.header().alive.store(1, Ordering::Release);
@@ -263,6 +264,8 @@ struct Server {
     /// The indirect clamp kernel (`crate::indirect::CLAMP`), compiled the
     /// first time a record comes (`None` inside: Metal refused it).
     clamp: Option<Option<Pipeline>>,
+    /// The same for runs of calls (`victory_clamp_indirect_run`).
+    clamp_run: Option<Option<Pipeline>>,
     /// The open command buffer's indirect budget word, by that buffer's
     /// address (`Cmd::ClampIndirect`).
     budget: Option<(usize, Buffer)>,
@@ -645,18 +648,10 @@ impl Server {
         if !self.open_encoder(shared) {
             return;
         }
-        let Some((cb, Some(enc))) = &self.open else {
+        let Some(budget) = self.budget_word(shared) else {
             return;
         };
-        let key = Retained::as_ptr(cb) as *const () as usize;
-        if self.budget.as_ref().is_none_or(|(k, _)| *k != key) {
-            let Some(b) = self.device.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared) else {
-                shared.fail("no indirect budget word");
-                return;
-            };
-            self.budget = Some((key, b));
-        }
-        let Some((_, budget)) = &self.budget else {
+        let Some((_, Some(enc))) = &self.open else {
             return;
         };
         let p = crate::indirect::Params {
@@ -671,10 +666,10 @@ impl Server {
         unsafe {
             enc.setBuffer_offset_atIndex(Some(&a), args.offset as usize, 0);
             enc.setBuffer_offset_atIndex(Some(&d), dest.offset as usize, 1);
-            enc.setBuffer_offset_atIndex(Some(budget), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&budget), 0, 2);
             match &c {
                 Some((b, at)) => enc.setBuffer_offset_atIndex(Some(b), *at as usize, 3),
-                None => enc.setBuffer_offset_atIndex(Some(budget), 0, 3),
+                None => enc.setBuffer_offset_atIndex(Some(&budget), 0, 3),
             }
             enc.setBytes_length_atIndex(
                 NonNull::from(&p).cast(),
@@ -684,6 +679,94 @@ impl Server {
         }
         let one = |n| MTLSize { width: n, height: 1, depth: 1 };
         enc.dispatchThreadgroups_threadsPerThreadgroup(one(1), one(64));
+        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
+    /// The budget word of the open command buffer (made on its first use).
+    fn budget_word(&mut self, shared: &Shared) -> Option<Buffer> {
+        let key = Retained::as_ptr(&self.open.as_ref()?.0) as *const () as usize;
+        if self.budget.as_ref().is_none_or(|(k, _)| *k != key) {
+            let Some(b) = self.device.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared) else {
+                shared.fail("no indirect budget word");
+                return None;
+            };
+            self.budget = Some((key, b));
+        }
+        self.budget.as_ref().map(|(_, b)| b.clone())
+    }
+
+    /// A run of one-record indirect calls clamped by one kernel
+    /// (`Cmd::ClampIndirectRun`): a table of the records' and their clamped
+    /// copies' GPU addresses, the buffers they lie in made resident, then a
+    /// buffer barrier as for [`Self::clamp_indirect`].
+    fn clamp_indirect_run(&mut self, shared: &Shared, widest: u32, calls: victory_metal_proto::IndirectCalls<'_>) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut table = Vec::with_capacity(calls.len());
+        let mut used: Vec<Buffer> = Vec::new();
+        for c in calls.iter() {
+            if c.kind > 3 || c.args.offset % 4 != 0 || c.dest.offset % 4 != 0 {
+                shared.fail(&format!("indirect call of kind {}: not clamped", c.kind));
+                return;
+            }
+            let size = [16u64, 20, 12, 12][c.kind as usize];
+            let mut at = |b: victory_metal_proto::Binding| {
+                let buf = self.buffers.get(&b.buffer).filter(|x| b.offset + size <= x.length() as u64)?;
+                if !used.iter().any(|u| Retained::as_ptr(u) == Retained::as_ptr(buf)) {
+                    used.push(buf.clone());
+                }
+                Some(buf.gpuAddress() + b.offset)
+            };
+            let (Some(args), Some(dest)) = (at(c.args), at(c.dest)) else {
+                shared.fail("indirect call outside its buffers");
+                return;
+            };
+            table.push(crate::indirect::Entry { args, dest, kind: c.kind, pad: 0 });
+        }
+        if self.clamp_run.is_none() {
+            let made = crate::indirect::compile(&self.device, crate::indirect::CLAMP, "victory_clamp_indirect_run");
+            if let Err(e) = &made {
+                shared.fail(&format!("indirect run clamp kernel: {e}"));
+            }
+            self.clamp_run = Some(made.ok());
+        }
+        let Some(Some(pipeline)) = self.clamp_run.clone() else {
+            return;
+        };
+        // SAFETY: the table's bytes, copied by Metal.
+        let Some(entries) = (unsafe {
+            self.device.newBufferWithBytes_length_options(
+                NonNull::new(table.as_ptr() as *mut std::ffi::c_void).unwrap(),
+                std::mem::size_of_val(table.as_slice()),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }) else {
+            shared.fail("no indirect run table");
+            return;
+        };
+        if !self.open_encoder(shared) {
+            return;
+        }
+        let Some(budget) = self.budget_word(shared) else {
+            return;
+        };
+        let Some((_, Some(enc))) = &self.open else {
+            return;
+        };
+        let run = crate::indirect::Run { n: table.len() as u32, widest };
+        enc.setComputePipelineState(&pipeline);
+        // SAFETY: live buffers; the table names ranges checked above.
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&entries), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&budget), 0, 2);
+            enc.setBytes_length_atIndex(NonNull::from(&run).cast(), std::mem::size_of::<crate::indirect::Run>(), 4);
+        }
+        for b in &used {
+            enc.useResource_usage(ProtocolObject::from_ref(&**b), MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        let one = |n| MTLSize { width: n, height: 1, depth: 1 };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(one(1), one(256));
         enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
     }
 
@@ -1141,6 +1224,7 @@ impl Server {
                 count,
                 dest,
             } => self.clamp_indirect(shared, [kind, stride, records, widest], args, count, dest),
+            Cmd::ClampIndirectRun { widest, calls } => self.clamp_indirect_run(shared, widest, calls),
             Cmd::MakeLibrarySource { id, source } => match self
                 .device
                 .newLibraryWithSource_options_error(&NSString::from_str(source), None)

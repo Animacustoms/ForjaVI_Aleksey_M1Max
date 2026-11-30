@@ -43,23 +43,23 @@ struct Params { uint kind; uint stride; uint records; uint counted; uint widest;
 constant uint BUDGET = 1u << 27;
 constant uint GROUPS = 1u << 20;
 constant uint PAST = 0xffffffffu;
-static uint clamped(device const uint *a, device uint *d, constant Params &p) {
-    if (p.kind <= 1) {
+static uint clamped(device const uint *a, device uint *d, uint kind, uint widest) {
+    if (kind <= 1) {
         uint count = min(a[0], 1u << 24);
         uint instances = min(a[1], (1u << 26) / max(count, 1u));
         d[0] = count;
         d[1] = instances;
         d[2] = a[2];
         d[3] = a[3];
-        if (p.kind == 1) {
+        if (kind == 1) {
             d[4] = a[4];
         }
         return count * instances;
     }
     uint3 g = uint3(a[0], a[1], a[2]);
     uint per;
-    if (p.kind == 2) {
-        g = uint3(g.x <= p.widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
+    if (kind == 2) {
+        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0);
         }
@@ -91,7 +91,7 @@ kernel void victory_clamp_indirect(device const uchar *args [[buffer(0)]],
         device uint *d = (device uint *)(dest + ulong(record) * p.stride);
         uint cost = 0;
         if (record < walked) {
-            cost = clamped((device const uint *)(args + ulong(record) * p.stride), d, p);
+            cost = clamped((device const uint *)(args + ulong(record) * p.stride), d, p.kind, p.widest);
         } else if (record < p.records) {
             // Past the count: D3D12 would not run it.
             d[0] = 0;
@@ -126,7 +126,69 @@ kernel void victory_clamp_indirect(device const uchar *args [[buffer(0)]],
         atomic_store_explicit(budget, BUDGET - left, memory_order_relaxed);
     }
 }
+// A run of indirect calls of one record each, as the title makes them: one
+// group of 256 walks `n` entries (each a record's and its clamped copy's GPU
+// addresses), every lane clamping its own, the first lane charging them in
+// order against the same budget.
+struct Entry { ulong args; ulong dest; uint kind; uint pad; };
+struct Run { uint n; uint widest; };
+kernel void victory_clamp_indirect_run(device const Entry *e [[buffer(0)]],
+                                       device atomic_uint *budget [[buffer(2)]],
+                                       constant Run &p [[buffer(4)]],
+                                       uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint costs[256];
+    threadgroup uint left;
+    if (lane == 0) {
+        left = BUDGET - min(atomic_load_explicit(budget, memory_order_relaxed), BUDGET);
+    }
+    for (uint tile = 0; tile < (p.n + 255) / 256; tile++) {
+        uint k = tile * 256 + lane;
+        device uint *d = k < p.n ? (device uint *)e[k].dest : nullptr;
+        costs[lane] = k < p.n ? clamped((device const uint *)e[k].args, d, e[k].kind, p.widest) : 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            for (uint i = 0; i < 256; i++) {
+                if (costs[i] > left) {
+                    costs[i] = PAST;
+                    left = 0;
+                } else {
+                    left -= costs[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        if (k < p.n && costs[lane] == PAST) {
+            d[0] = 0;
+            if (e[k].kind >= 2) {
+                d[1] = 0;
+                d[2] = 0;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0) {
+        atomic_store_explicit(budget, BUDGET - left, memory_order_relaxed);
+    }
+}
 "#;
+
+/// An entry of a run (`victory_clamp_indirect_run`'s `Entry`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Entry {
+    pub args: u64,
+    pub dest: u64,
+    pub kind: u32,
+    pub pad: u32,
+}
+
+/// A run's parameters (`Run`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Run {
+    pub n: u32,
+    pub widest: u32,
+}
 
 /// Kernel `name` of Metal source `source`, compiled by Metal at run time.
 pub fn compile(device: &ProtocolObject<dyn MTLDevice>, source: &str, name: &str) -> Result<Pipeline, String> {
@@ -224,5 +286,78 @@ mod tests {
         assert_eq!(d.chunks(3).filter(|g| g == &[1, 1, 1]).count(), 130);
         assert!(d[390..].iter().all(|&w| w == 0));
         assert_eq!(budget, 130 * 64);
+    }
+
+    /// A run of 300 one-record calls of every kind in one kernel, through
+    /// GPU addresses: each clamped as alone, the budget charged in order.
+    #[test]
+    fn a_run_of_calls() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let pipeline = compile(&device, CLAMP, "victory_clamp_indirect_run").unwrap();
+        let shared = MTLResourceOptions::StorageModeShared;
+        let n = 300usize;
+        // Records of 5 words, kinds in turn.
+        let words: Vec<u32> = (0..n)
+            .flat_map(|k| if k % 2 == 0 { [2, 3, 1, 0, 0] } else { [100, 1, 1, 0, 0] })
+            .collect();
+        let buf = |w: &[u32]| unsafe {
+            device
+                .newBufferWithBytes_length_options(NonNull::new(w.as_ptr() as *mut _).unwrap(), 4 * w.len(), shared)
+                .unwrap()
+        };
+        let (args, dest, budget) = (buf(&words), buf(&vec![7; words.len()]), buf(&[0]));
+        let entries: Vec<Entry> = (0..n)
+            .map(|k| Entry {
+                args: args.gpuAddress() + 20 * k as u64,
+                dest: dest.gpuAddress() + 20 * k as u64,
+                kind: [0, 1, 2, 3][k % 4],
+                pad: 0,
+            })
+            .collect();
+        let table = unsafe {
+            device
+                .newBufferWithBytes_length_options(
+                    NonNull::new(entries.as_ptr() as *mut _).unwrap(),
+                    std::mem::size_of_val(entries.as_slice()),
+                    shared,
+                )
+                .unwrap()
+        };
+        let queue = device.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pipeline);
+        let run = Run { n: n as u32, widest: 1 << 20 };
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&table), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&budget), 0, 2);
+            enc.setBytes_length_atIndex(NonNull::from(&run).cast(), std::mem::size_of::<Run>(), 4);
+        }
+        use objc2_metal::MTLResourceUsage;
+        for b in [&args, &dest] {
+            enc.useResource_usage(ProtocolObject::from_ref(&**b), MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        let one = |n| MTLSize { width: n, height: 1, depth: 1 };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(one(1), one(256));
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        // SAFETY: shared memory the GPU is done with.
+        let d = unsafe { std::slice::from_raw_parts(dest.contents().as_ptr() as *const u32, words.len()) };
+        for k in 0..n {
+            let r = &d[5 * k..5 * k + 5];
+            let want: &[u32] = match k % 4 {
+                0 => &[2, 3, 1, 0, 7],
+                1 => &[100, 1, 1, 0, 0],
+                2 => &[2, 3, 1, 7, 7],
+                _ => &[100, 1, 1, 7, 7],
+            };
+            assert_eq!(r, want, "entry {k}");
+        }
+        let spent = unsafe { *(budget.contents().as_ptr() as *const u32) } as u64;
+        // Per four entries: 6 vertex instances, 100 indices, 6 groups of 64, 100 of 128.
+        assert_eq!(spent, 75 * (6 + 100 + 6 * 64 + 100 * 128));
     }
 }

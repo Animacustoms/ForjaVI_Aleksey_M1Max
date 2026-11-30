@@ -19,7 +19,7 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::time::{Duration, Instant};
-    use victory_metal_proto::{Binding, Client, Record};
+    use victory_metal_proto::{Binding, Client, IndirectCall, Record};
     use windows_sys::Win32::System::Memory::*;
 
     const T: Duration = Duration::from_secs(20);
@@ -199,6 +199,25 @@ kernel void victory_test_write(device uint *record [[buffer(0)]], uint i [[threa
         let us = t.elapsed().as_secs_f64() * 1e6;
         let got = r.words(HITS, 1)[0];
         r.check(&format!("1024 calls of one record ({:.2} µs a call)", us / 1024.0), got, 1024 * 64, us);
+
+        // 8. The same calls clamped as one run (`Cmd::ClampIndirectRun`),
+        //    with a garbage record among them.
+        r.words(ARGS + 12 * 7, 3).copy_from_slice(&[u32::MAX, u32::MAX, 1]);
+        r.words(DEST, 3 * 1024).fill(0xdead);
+        r.words(HITS, 1)[0] = 0;
+        let t = Instant::now();
+        let calls: Vec<IndirectCall> = (0..1024usize)
+            .map(|k| IndirectCall { kind: 2, args: r.at(ARGS + 12 * k, 0), dest: r.at(DEST + 12 * k, 0) })
+            .collect();
+        r.c.push(&Record::clamp_indirect_run(1 << 20, &calls));
+        for c in &calls {
+            r.c.push(&Record::dispatch_indirect(1, [64, 1, 1], c.dest, &[r.at(HITS, 0)], 0, &[]));
+        }
+        let f = r.c.commit();
+        r.c.wait(f, T)?;
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        let got = r.words(HITS, 1)[0];
+        r.check(&format!("1024 calls as one run, one garbage ({:.2} µs a call)", us / 1024.0), got, 1023 * 64, us);
         Ok(r.failures)
     }
 }

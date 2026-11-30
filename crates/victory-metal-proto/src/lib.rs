@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -94,6 +94,7 @@ pub enum Op {
     ClampIndirect = 17,
     DispatchIndirect = 18,
     MakeLibrarySource = 19,
+    ClampIndirectRun = 20,
 }
 
 impl Op {
@@ -119,6 +120,7 @@ impl Op {
             17 => Op::ClampIndirect,
             18 => Op::DispatchIndirect,
             19 => Op::MakeLibrarySource,
+            20 => Op::ClampIndirectRun,
             _ => return None,
         })
     }
@@ -363,12 +365,50 @@ pub enum Cmd<'a> {
         bytes_index: u32,
         bytes: &'a [u8],
     },
+    /// A run of indirect calls of one record each (the title's), clamped by
+    /// one kernel as [`Cmd::ClampIndirect`] would clamp each, in order,
+    /// against the same budget: for each call its record's kind (0 draw, 1
+    /// indexed draw, 2 dispatch, 3 mesh dispatch) and where it and its
+    /// clamped copy are.
+    ClampIndirectRun {
+        widest: u32,
+        calls: IndirectCalls<'a>,
+    },
     /// Library `id` from Metal source, compiled by Metal at run time (no
     /// toolchain), for [`Cmd::MakeCompute`].
     MakeLibrarySource {
         id: u32,
         source: &'a str,
     },
+}
+
+/// One call of a [`Cmd::ClampIndirectRun`]; the bindings' `index` is not
+/// used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectCall {
+    pub kind: u32,
+    pub args: Binding,
+    pub dest: Binding,
+}
+
+/// The calls of a [`Cmd::ClampIndirectRun`], as stored: 32 bytes each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectCalls<'a>(&'a [u8]);
+
+impl<'a> IndirectCalls<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len() / 32
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = IndirectCall> + 'a {
+        self.0.as_chunks::<32>().0.iter().map(|c| IndirectCall {
+            kind: u32_at(c, 0),
+            args: Binding { buffer: u32_at(c, 4), index: 0, offset: u64_at(c, 16) },
+            dest: Binding { buffer: u32_at(c, 8), index: 0, offset: u64_at(c, 24) },
+        })
+    }
 }
 
 /// One copy of a [`Cmd::CopyBuffers`].
@@ -863,6 +903,21 @@ impl Record {
         }
         r.raw(bytes)
     }
+    pub fn clamp_indirect_run(widest: u32, calls: &[IndirectCall]) -> Record {
+        let mut r = Record::new(Op::ClampIndirectRun)
+            .u32(calls.len() as u32)
+            .u32(widest);
+        for c in calls {
+            r = r
+                .u32(c.kind)
+                .u32(c.args.buffer)
+                .u32(c.dest.buffer)
+                .u32(0)
+                .u64(c.args.offset)
+                .u64(c.dest.offset);
+        }
+        r
+    }
     pub fn make_library_source(id: u32, source: &str) -> Record {
         Record::new(Op::MakeLibrarySource)
             .u32(id)
@@ -1115,6 +1170,15 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 buffers: Bindings(&p[48..b]),
                 bytes_index,
                 bytes: &p[b..b + nbytes],
+            })
+        }
+        Op::ClampIndirectRun => {
+            need(8)?;
+            let n = u32_at(p, 0) as usize;
+            need(8 + 32 * n)?;
+            Some(Cmd::ClampIndirectRun {
+                widest: u32_at(p, 4),
+                calls: IndirectCalls(&p[8..8 + 32 * n]),
             })
         }
         Op::MakeLibrarySource => {
@@ -1432,6 +1496,11 @@ mod tests {
         let bb = [Binding { buffer: 6, index: 1, offset: 0x10 }];
         s.push(&Record::dispatch_indirect(9, [64, 1, 1], bind(5, 0x18), &bb, 3, &[1, 2, 3, 4]), || {});
         s.push(&Record::make_library_source(11, "kernel void k() {}"), || {});
+        let calls = [
+            IndirectCall { kind: 3, args: bind(3, 0x40), dest: bind(5, 0x80) },
+            IndirectCall { kind: 0, args: bind(4, 0x10), dest: bind(6, 0x20) },
+        ];
+        s.push(&Record::clamp_indirect_run(65535, &calls), || {});
         let mut n = 0;
         drain(&s, |c| {
             match (n, c) {
@@ -1566,11 +1635,14 @@ mod tests {
                     assert_eq!(bytes, [1, 2, 3, 4]);
                 }
                 (18, Cmd::MakeLibrarySource { id: 11, source }) => assert_eq!(source, "kernel void k() {}"),
+                (19, Cmd::ClampIndirectRun { widest: 65535, calls: got }) => {
+                    assert_eq!(got.iter().collect::<Vec<_>>(), calls)
+                }
                 (n, c) => panic!("record {n}: {c:?}"),
             }
             n += 1;
         });
-        assert_eq!(n, 19);
+        assert_eq!(n, 20);
     }
 
     /// Many records of varying size through a small ring: wraps land at every
