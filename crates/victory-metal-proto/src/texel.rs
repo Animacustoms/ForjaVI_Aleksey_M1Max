@@ -158,6 +158,19 @@ pub fn metadata(bytes: u64, misalign: u32) -> u64 {
     (bytes & 0xffff_ffff) | u64::from(misalign & 0xff) << 32 | 1 << 63
 }
 
+/// The descriptor table entry of a typed buffer view: `gpu` is the address
+/// of its first element (raw reads), `resource` the texture buffer view's
+/// `gpuResourceID` and `misalign` its gap. With a gap, the converter reads
+/// the folded view from its start, so the entry is only the unfinished one
+/// (the typed bit, no `textureViewID`: not a written slot) unless
+/// `allow_fold` says shaders add the gap themselves.
+pub fn entry(gpu: u64, resource: u64, misalign: u32, bytes: u64, allow_fold: bool) -> [u64; 3] {
+    if resource == 0 || (misalign != 0 && !allow_fold) {
+        return [gpu, 0, metadata(bytes, 0)];
+    }
+    [gpu, resource, metadata(bytes, misalign)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +223,15 @@ mod tests {
     fn metadata_carries_the_typed_bit() {
         let m = metadata(0x1_0000_0040, 3);
         assert_eq!(m, 1 << 63 | 3 << 32 | 0x40);
+    }
+
+    #[test]
+    fn a_folded_view_is_not_a_written_entry_unless_allowed() {
+        let t = 1 << 63;
+        assert_eq!(entry(0x1000, 7, 0, 64, false), [0x1000, 7, t | 64]);
+        assert_eq!(entry(0x1000, 7, 2, 64, false), [0x1000, 0, t | 64]);
+        assert_eq!(entry(0x1000, 7, 2, 64, true), [0x1000, 7, t | 2 << 32 | 64]);
+        // Metal refused the view.
+        assert_eq!(entry(0x1000, 0, 0, 64, true), [0x1000, 0, t | 64]);
     }
 }
