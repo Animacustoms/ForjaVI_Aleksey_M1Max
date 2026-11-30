@@ -506,7 +506,13 @@ impl HostHeap {
                 _ => total,
             },
             strides,
-            mirror: (!sampler).then(|| crate::native_metal::mirror::Mirror::new(count.max(victory_shader::emit::HEAP_VIEWS))).flatten(),
+            // Sampler heaps are mirrored too (the converter's sampler table),
+            // up to the slots translated shaders may index.
+            mirror: crate::native_metal::mirror::Mirror::new(if sampler {
+                count.max(victory_shader::emit::HEAP_SAMPLERS)
+            } else {
+                count.max(victory_shader::emit::HEAP_VIEWS)
+            }),
             native_strides: (!sampler)
                 .then(|| crate::native_metal::args::Table::new(count.max(victory_shader::emit::HEAP_VIEWS) as usize * 4, 0))
                 .flatten(),
@@ -976,9 +982,15 @@ impl HostHeap {
     /// Whether slot `index` has a native entry in the heap's mirror (a
     /// buffer, or a texture view of a whole bridge texture): `None` without
     /// a mirror. For the recorder's per-bind rules.
-    #[allow(dead_code)] // for the recorder (#21 rules, Stefa008)
     pub(crate) fn native_slot_written(&self, index: u32) -> Option<bool> {
         self.mirror.as_ref().map(|m| m.written(index))
+    }
+
+    /// The bridge texture slot `index`'s mirror entry names, and whether
+    /// shaders write it, for a native pass to declare in use: `None` without
+    /// a mirror, `Some(None)` for an entry that names no texture.
+    pub(crate) fn native_texture(&self, index: u32) -> Option<Option<victory_metal_proto::TextureUse>> {
+        self.mirror.as_ref().map(|m| m.texture(index))
     }
 
     /// The native slot and offset of title address `at` for a root view the

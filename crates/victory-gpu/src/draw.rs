@@ -524,6 +524,7 @@ impl State {
         // No title heaps (0) differ from what the host list has, too.
         (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
         self.host_targets = None;
+        self.native_heaps = None;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -888,16 +889,22 @@ impl State {
             list.note_memory_program(&p.name);
         }
         crate::native_metal::census::draw(p.pso.as_raw() as usize, compute);
-        if crate::native_metal::recorder::on() {
-            // Texture and sampler descriptors are 8 and 4 dwords of image
-            // or sampler state; buffers 4 dwords (V#).
-            let textures = p.stages.iter().any(|s| {
+        self.native_textures.clear();
+        let recording = crate::native_metal::recorder::on();
+        // Texture and sampler descriptors are 8 and 4 dwords of image or
+        // sampler state; buffers 4 dwords (V#). With native draw lists each
+        // slot is checked once the stage's tables are made (below).
+        let reads_textures = recording
+            && p.stages.iter().any(|s| {
                 s.translated().used.iter().any(|u| {
                     u.kind == ResourceType::Sampler
                         || (matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8)
                 })
             });
-            let format = p.stages.iter().any(|s| s.translated().format);
+        let per_slot = reads_textures && crate::native_metal::recorder::draws_mode() == 1;
+        let mut texture_block = None;
+        let mut declared: Vec<victory_metal_proto::TextureUse> = Vec::new();
+        if recording {
             {
                 use crate::native_metal::recorder::*;
                 let mut kinds = 0;
@@ -911,14 +918,6 @@ impl State {
                 }
                 list.note_native_kinds(kinds);
             }
-            // Draws into targets with a bridge texture each are native when
-            // draw lists are (`VICTORY_METAL_NATIVE_DRAWS`; `census`: with
-            // textures no blocker either, for the encoder's coverage only).
-            let targets = !compute
-                && (!self.targets.is_empty() || self.depth != 0)
-                && !(crate::native_metal::recorder::draws_on() && self.native_targets.is_some());
-            let textures = textures && crate::native_metal::recorder::draws_mode() != 2;
-            crate::native_metal::recorder::bind(list, p.pso.as_raw() as usize, compute, targets, textures, format);
         }
         self.pass_plan.work(compute, !compute && p.native_raster.is_none() && crate::native_metal::pipelines_on());
         // The native backend's top-level argument buffer, filled beside the
@@ -1065,6 +1064,9 @@ impl State {
                 }
                 self.host_pipeline = p.pso.as_raw() as usize;
                 self.host_roots[1] = if compute { root } else { 0 };
+            }
+            if per_slot && texture_block.is_none() {
+                texture_block = self.native_texture_slots(compute, &t.used, &made, &mut declared).err();
             }
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
@@ -1343,7 +1345,142 @@ impl State {
         if self.native_args_at.is_none() {
             list.block_native(crate::native_metal::recorder::ROOT_ARGS);
         }
+        if recording {
+            self.record_bind(list, p, compute, reads_textures, texture_block, declared);
+            if crate::native_metal::recorder::draws_on() {
+                self.native_heap_op(list, memory_heap);
+            }
+        }
         true
+    }
+
+    /// Adds the heaps this bind reads to the list's native copy when they
+    /// are not the ones it bound last: the mirrors' buffers, which translated
+    /// shaders index directly (`victory_metal_proto::native::ListOp::Heaps`).
+    fn native_heap_op(&mut self, list: &HostList, memory_heap: bool) {
+        let want = Self::wanted(self.heaps, memory_heap);
+        // A view heap: the title's, or ours for views of title memory; a
+        // sampler heap: the title's, or ours where it binds none (`wanted`;
+        // the two stand-ins are told apart by the kind of heap).
+        let views = match want[0] {
+            0 => None,
+            MEMORY_HEAP => crate::memory::heap(),
+            h => crate::descriptor::heap(h as This).host(),
+        };
+        let samplers = match want[1] {
+            SAMPLERS_OURS => crate::descriptor::fallback_samplers(),
+            h => crate::descriptor::heap(h as This).host(),
+        };
+        let heaps = victory_metal_proto::native::Heaps {
+            resources: views.and_then(|h| h.native_heap()),
+            samplers: samplers.and_then(|h| h.native_heap()),
+        };
+        if self.native_heaps != Some(heaps) {
+            self.native_heaps = Some(heaps);
+            list.native_op(crate::native_metal::recorder::NativeOp::Render(victory_metal_proto::native::ListOp::Heaps(heaps)));
+        }
+    }
+
+    /// The recorder's view of the bind just made (`VICTORY_METAL_RECORD`),
+    /// with what the per-bind texture check found: `block` is what stopped
+    /// it (`VICTORY_METAL_NATIVE_DRAWS=1`), else `declared` are the textures
+    /// the native pass names in use before this draw or dispatch.
+    fn record_bind(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        reads_textures: bool,
+        block: Option<crate::native_metal::recorder::TextureBlock>,
+        declared: Vec<victory_metal_proto::TextureUse>,
+    ) {
+        use crate::native_metal::recorder;
+        let format = p.stages.iter().any(|s| s.translated().format);
+        // Draws into targets with a bridge texture each are native when
+        // draw lists are (`VICTORY_METAL_NATIVE_DRAWS`).
+        let targets = !compute
+            && (!self.targets.is_empty() || self.depth != 0)
+            && !(recorder::draws_on() && self.native_targets.is_some());
+        // Textures: with native draw lists a slot the mirror has a native
+        // texture for is no blocker (each is checked in `native_texture_slots`);
+        // `census` has no texture blocker at all, for the encoder's coverage
+        // only; the recorder alone stops at any stage reading textures.
+        let textures = reads_textures
+            && match recorder::draws_mode() {
+                0 => true,
+                1 => block.is_some(),
+                _ => false,
+            };
+        if reads_textures && recorder::draws_mode() == 1 {
+            recorder::texture_bind(match block {
+                Some(why) => Err(why),
+                None => Ok(declared.len()),
+            });
+        }
+        if recorder::draws_mode() == 1 && p.stages.iter().any(|s| s.translated().host.heap) {
+            recorder::bindless_bind();
+        }
+        recorder::bind(list, p.pso.as_raw() as usize, compute, targets, textures, format);
+        if block.is_none() {
+            self.native_textures = declared;
+        }
+    }
+
+    /// The textures and samplers `used` reads through tables, against the
+    /// mirrors of the heaps the tables lie in (`VICTORY_METAL_NATIVE_DRAWS=1`):
+    /// the bridge texture of each texture slot is added to `found`; the
+    /// first slot the native side has nothing for stops the bind. `made`:
+    /// the stage's tables made afresh, whose descriptors are in dynamic slots.
+    fn native_texture_slots(
+        &self,
+        compute: bool,
+        used: &[UsedResource],
+        made: &[(u8, u32)],
+        found: &mut Vec<victory_metal_proto::TextureUse>,
+    ) -> Result<(), crate::native_metal::recorder::TextureBlock> {
+        use crate::native_metal::recorder::TextureBlock::{NoMirror, NoSampler, NoTexture, Unmapped};
+        for u in used {
+            let sampler = u.kind == ResourceType::Sampler;
+            if !sampler && !(matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8) {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)).filter(|_| u.root == RootType::Table)
+            else {
+                return Err(Unmapped);
+            };
+            let (heap, index) = match made.iter().find(|m| m.0 == u.slot) {
+                // Dynamic slots are the view heaps' (32-byte descriptors).
+                Some(_) if sampler => return Err(Unmapped),
+                Some(&(_, at)) => (self.heap_of(table), Some(at / 32 + u.table_offset_dwords / 8)),
+                None => {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let heap = self.heap_of(handle);
+                    (heap, heap.and_then(|h| h.index(handle)))
+                }
+            };
+            let (Some(heap), Some(index)) = (heap, index) else {
+                return Err(Unmapped);
+            };
+            let Some(host) = heap.host() else {
+                return Err(Unmapped);
+            };
+            match host.native_slot_written(index) {
+                None => return Err(NoMirror),
+                Some(false) => return Err(if sampler { NoSampler } else { NoTexture }),
+                Some(true) => {}
+            }
+            if sampler {
+                continue;
+            }
+            let Some(Some(t)) = host.native_texture(index) else {
+                return Err(NoTexture);
+            };
+            match found.iter_mut().find(|f| f.texture == t.texture) {
+                Some(f) => f.write |= t.write,
+                None => found.push(t),
+            }
+        }
+        Ok(())
     }
 
     /// The heap index of a raw view (`uav`: unordered access) of the host

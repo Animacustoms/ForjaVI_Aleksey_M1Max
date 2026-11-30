@@ -1094,13 +1094,14 @@ pub(crate) mod textures {
     }
 
     impl Native {
-        /// The `gpuResourceID` of a texture view of it showing `s`, made on
-        /// the Mac side the first time (waiting for it there: few distinct
-        /// views, each made once); `None` if Metal refused it.
-        pub(crate) fn view(&self, s: &super::mirror::Shape) -> Option<u64> {
+        /// A texture view of it showing `s`, made on the Mac side the first
+        /// time (waiting for it there: few distinct views, each made once):
+        /// its bridge texture id and `gpuResourceID`; `None` if Metal
+        /// refused it.
+        pub(crate) fn view(&self, s: &super::mirror::Shape) -> Option<(u32, u64)> {
             let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(_, resource)) = views.get(&s.key()) {
-                return (resource != 0).then_some(resource);
+            if let Some(&(id, resource)) = views.get(&s.key()) {
+                return (resource != 0).then_some((id, resource));
             }
             let id = new_id();
             let reply = Box::new(0u64);
@@ -1119,7 +1120,7 @@ pub(crate) mod textures {
             // (or never: 0).
             let resource = unsafe { std::ptr::read_volatile(&*reply) };
             views.insert(s.key(), (id, resource));
-            (resource != 0).then_some(resource)
+            (resource != 0).then_some((id, resource))
         }
     }
 
@@ -1969,6 +1970,10 @@ pub(crate) mod census {
                     c[4].load(Relaxed)
                 );
             }
+            let (made, left) = super::mirror::sampler_counts();
+            tracing::info!(
+                "native Metal mirror sampler heaps: {made} sampler entries written, {left} samplers left without one"
+            );
             let t = super::mirror::texture_counts();
             tracing::info!(
                 "native Metal mirror texture views: {} written with the bridge texture, {} with a texture view; not yet: no bridge texture {}, mips past the texture's {}, slices past it {}, another format {}, a swizzle {}, another dimension or plane {}, no host texture {}, view refused {}",
@@ -2272,6 +2277,65 @@ pub(crate) mod recorder {
     static BINDS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
     static BIND_REASONS: [[AtomicU64; REASONS]; 2] = [const { [const { AtomicU64::new(0) }; REASONS] }; 2];
 
+    /// Why a bind's texture or sampler descriptors are not all served
+    /// natively (`VICTORY_METAL_NATIVE_DRAWS=1`'s per-bind check; the first
+    /// that the bind's stages hit). Each is a counted reason in the census
+    /// line.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TextureBlock {
+        /// A texture or sampler read through something that is not a table
+        /// of a bound heap (a root value, or a table outside the bound heaps).
+        Unmapped = 0,
+        /// The heap it is read from has no mirror (`VICTORY_METAL_MIRROR`
+        /// off).
+        NoMirror = 1,
+        /// A texture slot with no native entry: unwritten, a texture without
+        /// a bridge texture (the mirror's own counts say why), or a buffer's
+        /// entry where a texture is read.
+        NoTexture = 2,
+        /// A sampler slot with no native entry: unwritten, or a sampler
+        /// Metal has none like (`mirror::sampler_counts`).
+        NoSampler = 3,
+    }
+
+    const TEXTURE_BLOCKS: usize = 4;
+    const TEXTURE_BLOCK_NAMES: [&str; TEXTURE_BLOCKS] = [
+        "a slot outside the bound heaps",
+        "a heap with no mirror",
+        "a texture slot with no native texture",
+        "a sampler slot with no native sampler",
+    ];
+
+    /// Binds that read textures or samplers: all, served natively; per
+    /// [`TextureBlock`], those stopped by it; textures declared in use in
+    /// the served binds; binds of shaders that index the heap itself
+    /// (their textures are not declared).
+    static TEXTURE_BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static TEXTURE_BLOCKED: [AtomicU64; TEXTURE_BLOCKS] = [const { AtomicU64::new(0) }; TEXTURE_BLOCKS];
+    static TEXTURES_DECLARED: AtomicU64 = AtomicU64::new(0);
+    static BINDLESS_BINDS: AtomicU64 = AtomicU64::new(0);
+
+    /// What the per-bind check made of a bind that reads textures or
+    /// samplers: the textures it declares, or what stopped it.
+    pub(crate) fn texture_bind(found: Result<usize, TextureBlock>) {
+        TEXTURE_BINDS[0].fetch_add(1, Relaxed);
+        match found {
+            Ok(n) => {
+                TEXTURE_BINDS[1].fetch_add(1, Relaxed);
+                TEXTURES_DECLARED.fetch_add(n as u64, Relaxed);
+            }
+            Err(why) => {
+                TEXTURE_BLOCKED[why as usize].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// A bind of shaders that index the heap itself (bindless): the
+    /// textures they reach that way are not named by any table.
+    pub(crate) fn bindless_bind() {
+        BINDLESS_BINDS.fetch_add(1, Relaxed);
+    }
+
     /// A draw or dispatch (`compute`) of host pipeline `key` in `list`.
     pub(crate) fn bind(
         list: &crate::host::HostList,
@@ -2375,6 +2439,22 @@ pub(crate) mod recorder {
             format!("{} of {} clear ({by})", b[1], b[0])
         };
         tracing::info!("native Metal recorder, per bind: draws {}; dispatches {}", line(0), line(1));
+        if draws_mode() == 1 {
+            let n = load(&TEXTURE_BINDS);
+            let by = TEXTURE_BLOCK_NAMES
+                .iter()
+                .zip(load(&TEXTURE_BLOCKED))
+                .map(|(name, n)| format!("{name} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::info!(
+                "native Metal texture binds (per-bind check): {} draws and dispatches read textures or samplers, {} served natively ({} textures declared in use); stopped by: {by}; {} binds index the heap itself (their textures are not declared)",
+                n[0],
+                n[1],
+                TEXTURES_DECLARED.load(Relaxed),
+                BINDLESS_BINDS.load(Relaxed)
+            );
+        }
         let c = load(&COPIES);
         tracing::info!(
             "native Metal list copies: {} whole lists, {} with every dispatch copied, {} with every dispatch's pipeline and arguments; {} native ops; dispatches without a pipeline id {}, without an argument buffer {}",
@@ -2424,7 +2504,12 @@ fn resolves(at: usize, len: usize) -> bool {
 /// address, texture view id, metadata; 24 bytes) per slot, in shared memory
 /// the GPU reads (`VICTORY_METAL_MIRROR=1`). Buffer slots hold
 /// `{gpuVA, 0, byte length}` from the registry (the format `tools/metal/msc-smoke`
-/// proves); textures and typed buffers stay zero until native textures exist.
+/// proves); texture slots `{0, textureViewID, LOD clamp}` of D3DMetal's own
+/// `MTLTexture` or a view of it (`VICTORY_METAL_TEXTURES=1`), typed buffers a
+/// texture buffer view (`VICTORY_METAL_TYPED=1`); sampler heaps are mirrored
+/// too, `{sampler gpuResourceID, 0, LOD bias}` per slot. Anything the native
+/// side has nothing for stays zero, and the recorder's per-bind check
+/// refuses a draw that reads it.
 pub(crate) mod mirror {
     use crate::descriptor::View;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -2489,6 +2574,27 @@ pub(crate) mod mirror {
         pub(crate) gpu: u64,
         /// Its canonical buffer and the offset of entry 0 in it.
         buffer: (u32, u64),
+        /// Per slot, the bridge texture its entry names (twice its id, plus
+        /// one if shaders write it; 0 for the entries that name none), for
+        /// the native pass to declare in use ([`Mirror::texture`]).
+        textures: Box<[std::sync::atomic::AtomicU32]>,
+    }
+
+    /// The largest bridge texture id a slot's word holds.
+    const MAX_TEXTURE_ID: u32 = u32::MAX >> 1;
+
+    /// A slot's word for the texture its entry names (twice the id, plus one
+    /// if shaders write it); 0 for none. An id past the word's range is no
+    /// texture: the slot reads as one the native side has nothing for (ids
+    /// count from 1, so 0 is never one).
+    fn texture_word(t: Option<victory_metal_proto::TextureUse>) -> u32 {
+        t.filter(|t| (1..=MAX_TEXTURE_ID).contains(&t.texture))
+            .map_or(0, |t| t.texture << 1 | u32::from(t.write))
+    }
+
+    /// The texture a slot's word names ([`texture_word`]).
+    fn texture_of(word: u32) -> Option<victory_metal_proto::TextureUse> {
+        (word != 0).then_some(victory_metal_proto::TextureUse { texture: word >> 1, write: word & 1 != 0 })
     }
 
     impl Mirror {
@@ -2529,6 +2635,7 @@ pub(crate) mod mirror {
                 buffer: (r.buffer, r.offset),
                 native: Default::default(),
                 pending: Default::default(),
+                textures: (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             })
         }
 
@@ -2592,6 +2699,13 @@ pub(crate) mod mirror {
             entry != [0; 3] && !(entry[2] >> 63 == 1 && entry[1] == 0)
         }
 
+        /// The bridge texture slot `index`'s entry names, and whether shaders
+        /// write it: `None` for an entry that names none (a buffer, zero, or
+        /// a texture the native side has no identity for).
+        pub(crate) fn texture(&self, index: u32) -> Option<victory_metal_proto::TextureUse> {
+            texture_of(self.textures.get(index as usize)?.load(Relaxed))
+        }
+
         /// Writes slot `index`'s entry for `view`; the view's gap in elements
         /// (a typed view's texture buffer view starts that many before it;
         /// 0 for the rest), for the native view-stride table.
@@ -2599,9 +2713,12 @@ pub(crate) mod mirror {
             if (index as usize + 1) * ENTRY > self.len {
                 return 0;
             }
-            let mut ask = None;
-            let entry = view.and_then(|v| entry(v, &mut ask)).unwrap_or([0; 3]);
+            let (mut ask, mut texture) = (None, None);
+            let entry = view.and_then(|v| entry(v, &mut ask, &mut texture)).unwrap_or([0; 3]);
             WRITTEN[usize::from(entry == [0; 3])].fetch_add(1, Relaxed);
+            if let Some(word) = self.textures.get(index as usize) {
+                word.store(texture_word(texture), Relaxed);
+            }
             if let Some(ask) = ask {
                 self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((index, ask, entry));
             }
@@ -2728,7 +2845,11 @@ pub(crate) mod mirror {
 
     /// The `{gpuVA, 0, byte length}` entry of a raw or structured buffer
     /// view the registry resolves; `None` for anything else.
-    fn entry(view: &View, asked: &mut Option<super::textures::Ask>) -> Option<[u64; 3]> {
+    fn entry(
+        view: &View,
+        asked: &mut Option<super::textures::Ask>,
+        texture: &mut Option<victory_metal_proto::TextureUse>,
+    ) -> Option<[u64; 3]> {
         let unordered_view = matches!(view, View::Unordered(..) | View::Placed(true, ..));
         let buffer = |at: u64, len: u64| match super::resolve(at as usize, len.max(1) as usize) {
             Some((_, gpu)) => {
@@ -2795,7 +2916,7 @@ pub(crate) mod mirror {
                 let unordered = matches!(view, View::Unordered(..));
                 let this = *r as crate::object::This;
                 if let Some(t) = crate::resource::host_copy(this) {
-                    return texture_entry(t.native.as_ref(), d, unordered);
+                    return texture_entry(t.native.as_ref(), d, unordered, texture);
                 }
                 if crate::resource::texture_desc(this).is_some() {
                     TEXTURE_VIEWS[TextureWhy::NoHost as usize].fetch_add(1, Relaxed);
@@ -2823,6 +2944,30 @@ pub(crate) mod mirror {
                     (!super::census::raw_or_structured(desc, *unordered)).then_some(desc[0]),
                 )
             }
+            // A sampler of a sampler heap: the converter's entry for its
+            // sampler state, made on the Mac side the first time.
+            View::Sampler(words) => sampler(words),
+            View::ConsoleSampler(words) => {
+                let host = crate::host::host()?;
+                let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(&host.device));
+                // SAFETY: a `D3D12_SAMPLER_DESC` is 13 four-byte fields.
+                sampler(&unsafe { std::ptr::from_ref(&desc).cast::<[u32; 13]>().read_unaligned() })
+            }
+            // A texture the title placed in memory itself: the entry of its
+            // host texture's view, once that is made (a draw's table read
+            // makes it and writes the slot again, `HostHeap::mirror`); a heap
+            // sync leaves the slot as it is until then, and this makes
+            // nothing.
+            View::Placed(unordered, resource, desc)
+                if resource[0] != 1 && crate::resource::placed_made(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource) =>
+            {
+                let Some(host) = crate::descriptor::host::placed_texture(view) else {
+                    TEXTURE_VIEWS[TextureWhy::NoHost as usize].fetch_add(1, Relaxed);
+                    zero(*unordered, Zero::None, None);
+                    return None;
+                };
+                entry(&host, asked, texture)
+            }
             View::Unordered(..) => {
                 zero(true, Zero::None, None);
                 None
@@ -2832,6 +2977,51 @@ pub(crate) mod mirror {
                 None
             }
         }
+    }
+
+    /// The entry of a sampler given as a `D3D12_SAMPLER_DESC`'s 13 words
+    /// (the host's layout, in its sampler heaps); `None` if Metal has no
+    /// such sampler (a border color it lacks, an address mode or filter it
+    /// refuses).
+    fn sampler(desc: &[u32; 13]) -> Option<[u64; 3]> {
+        let entry = static_sampler(desc).and_then(super::args::sampler_entry);
+        SAMPLERS[usize::from(entry.is_none())].fetch_add(1, Relaxed);
+        if entry.is_none() {
+            zero(false, Zero::None, None);
+        }
+        entry
+    }
+
+    /// Sampler entries written, and samplers left without one.
+    static SAMPLERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// The sampler entries written, and the samplers left without one.
+    pub(crate) fn sampler_counts() -> (u64, u64) {
+        (SAMPLERS[0].load(Relaxed), SAMPLERS[1].load(Relaxed))
+    }
+
+    /// A `D3D12_SAMPLER_DESC`'s words (the host's sampler heaps) as a
+    /// `D3D12_STATIC_SAMPLER_DESC`'s, which the Mac side makes sampler states
+    /// from: the border color is one of three in the static description
+    /// (transparent black, opaque black, opaque white), a color of four
+    /// floats in the heap's. `None` for a border color of any other value
+    /// where an address mode uses it.
+    fn static_sampler(d: &[u32; 13]) -> Option<[u32; 13]> {
+        const BORDER_MODE: u32 = 4;
+        let color = [d[7], d[8], d[9], d[10]].map(f32::from_bits);
+        let border = if !d[1..4].contains(&BORDER_MODE) || color == [0.0; 4] {
+            // Never read, or transparent black.
+            0
+        } else if color == [0.0, 0.0, 0.0, 1.0] {
+            1
+        } else if color == [1.0; 4] {
+            2
+        } else {
+            return None;
+        };
+        // Filter, addresses, bias, anisotropy, comparison, border, LOD range;
+        // then the register, space and visibility, which only place it.
+        Some([d[0], d[1], d[2], d[3], d[4], d[5], d[6], border, d[11], d[12], 0, 0, 0])
     }
 
     /// Why a view's entry is written as zero (shadow compare, #35).
@@ -3126,26 +3316,33 @@ pub(crate) mod mirror {
     /// when `d` views all of the bridge texture `native` as it is, else a
     /// texture view of it (made on the Mac side the first time); none when
     /// it can't be shown natively yet, counted by why.
+    ///
+    /// `texture` gets the bridge texture the entry names (the texture itself
+    /// or its view) and whether the view writes it, for the native pass to
+    /// declare it in use (`Cmd::UseTextures`).
     fn texture_entry(
         native: Option<&super::textures::Native>,
         d: &[u32; 10],
         unordered: bool,
+        texture: &mut Option<victory_metal_proto::TextureUse>,
     ) -> Option<[u64; 3]> {
-        let entry = (|| -> Result<([u64; 3], usize), TextureWhy> {
+        let entry = (|| -> Result<([u64; 3], usize, u32), TextureWhy> {
             let n = native.ok_or(TextureWhy::NoBridge)?;
             let s = view_shape(d, unordered, &n.desc)?;
             if n.mtl_type.is_some_and(|ty| whole(&s, &n.desc, ty)) {
-                return Ok(([0, n.resource, u64::from(s.min_lod)], TextureWhy::KINDS));
+                return Ok(([0, n.resource, u64::from(s.min_lod)], TextureWhy::KINDS, n.id));
             }
-            let id = n.view(&s).ok_or(TextureWhy::Refused)?;
-            Ok(([0, id, u64::from(s.min_lod)], TextureWhy::KINDS + 1))
+            let (view, resource) = n.view(&s).ok_or(TextureWhy::Refused)?;
+            Ok(([0, resource, u64::from(s.min_lod)], TextureWhy::KINDS + 1, view))
         })();
         let k = match entry {
-            Ok((_, k)) => k,
+            Ok((_, k, _)) => k,
             Err(why) => why as usize,
         };
         TEXTURE_VIEWS[k].fetch_add(1, Relaxed);
-        entry.ok().map(|(e, _)| e)
+        let (entry, id) = entry.ok().map(|(e, _, id)| (e, id))?;
+        *texture = Some(victory_metal_proto::TextureUse { texture: id, write: unordered });
+        Some(entry)
     }
 
     /// Texture view entries not written, by [`TextureWhy`], then written
@@ -3157,7 +3354,8 @@ pub(crate) mod mirror {
     #[cfg(test)]
     mod tests {
         use super::NativeSlots;
-        use super::{Shape, TextureWhy, view_shape, whole};
+        use super::{Shape, TextureWhy, static_sampler, texture_of, texture_word, view_shape, whole};
+        use victory_metal_proto::TextureUse;
         use victory_metal_proto::TextureDesc;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -3174,6 +3372,52 @@ pub(crate) mod mirror {
                 )
             };
             w
+        }
+
+        /// What a slot's word keeps of the texture its entry names, for the
+        /// per-bind check's residency list.
+        #[test]
+        fn a_slots_word_names_its_texture_and_whether_it_is_written() {
+            let t = |texture, write| Some(TextureUse { texture, write });
+            assert_eq!(texture_of(0), None);
+            assert_eq!(texture_of(texture_word(t(1, false))), t(1, false));
+            assert_eq!(texture_of(texture_word(t(1, true))), t(1, true));
+            assert_eq!(texture_of(texture_word(t(u32::MAX >> 1, true))), t(u32::MAX >> 1, true));
+            // No texture, id 0 (never given out) and an id the word cannot
+            // hold are slots with none.
+            assert_eq!(texture_word(None), 0);
+            assert_eq!(texture_word(t(0, false)), 0);
+            assert_eq!(texture_word(t((u32::MAX >> 1) + 1, false)), 0);
+            // Read and write words differ, so a slot rewritten from an SRV to
+            // a UAV of the same texture says so.
+            assert_ne!(texture_word(t(7, false)), texture_word(t(7, true)));
+        }
+
+        /// A sampler heap's `D3D12_SAMPLER_DESC` as the static description
+        /// the Mac side makes sampler states from: the border color is one of
+        /// Metal's three where an address mode uses it.
+        #[test]
+        fn heap_samplers_become_static_ones() {
+            // Filter, U, V, W, bias, anisotropy, comparison, border x4, LOD range.
+            let desc = |address: u32, border: [f32; 4]| {
+                let b = border.map(f32::to_bits);
+                [0x15, address, address, address, 1.5f32.to_bits(), 16, 1, b[0], b[1], b[2], b[3], 0, 1000f32.to_bits()]
+            };
+            let want = |border: u32, address: u32| {
+                [0x15, address, address, address, 1.5f32.to_bits(), 16, 1, border, 0, 1000f32.to_bits(), 0, 0, 0]
+            };
+            // Wrap: the border color is never read, whatever it holds.
+            assert_eq!(static_sampler(&desc(1, [0.25; 4])), Some(want(0, 1)));
+            // Border addressing: transparent black, opaque black, opaque white.
+            assert_eq!(static_sampler(&desc(4, [0.0; 4])), Some(want(0, 4)));
+            assert_eq!(static_sampler(&desc(4, [0.0, 0.0, 0.0, 1.0])), Some(want(1, 4)));
+            assert_eq!(static_sampler(&desc(4, [1.0; 4])), Some(want(2, 4)));
+            // Any other border color has no Metal counterpart.
+            assert_eq!(static_sampler(&desc(4, [0.5, 0.5, 0.5, 1.0])), None);
+            // One of the three addresses is enough to need it.
+            let mut d = desc(1, [0.5; 4]);
+            d[3] = 4;
+            assert_eq!(static_sampler(&d), None);
         }
 
         fn texture(dimension: u32, layers: u32, mips: u32) -> TextureDesc {
@@ -4010,6 +4254,51 @@ pub(crate) mod args {
         made.insert(descs, t);
         Some(t)
     }
+
+    /// The entry `{sampler gpuResourceID, 0, LOD bias bits}` Metal Shader
+    /// Converter reads for a sampler of the sampler heaps (the same entry a
+    /// static sampler's table holds), for sampler `desc` as a
+    /// `D3D12_STATIC_SAMPLER_DESC`'s 13 words. The Mac side makes the
+    /// sampler state and writes the entry the first time a description comes
+    /// (one round trip, waited for: a title has few distinct samplers); after
+    /// that it is a lookup. `None` without argument buffers, when Metal
+    /// refuses the sampler, or when the pool is used up.
+    pub(crate) fn sampler_entry(desc: [u32; 13]) -> Option<[u64; 3]> {
+        type Made = std::collections::HashMap<[u32; 13], Option<[u64; 3]>>;
+        static ENTRIES: Mutex<Option<(Table, usize, Made)>> = Mutex::new(None);
+        let mut entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.is_none() {
+            *entries = Some((Table::new(SAMPLER_ENTRY_POOL, 0)?, 0, Made::new()));
+        }
+        let (pool, used, made) = entries.as_mut()?;
+        if let Some(&entry) = made.get(&desc) {
+            return entry;
+        }
+        if *used + 24 > pool.len {
+            return None;
+        }
+        // Kept for good: the Mac side may still write the answer if the
+        // wait times out.
+        let answer: &'static mut u64 = Box::leak(Box::new(0));
+        let at = pool.base + *used;
+        let record = victory_metal_proto::Record::make_samplers(&[desc], at as u64, std::ptr::from_mut(answer) as u64);
+        let entry = if super::push_and_wait(&record)
+            // SAFETY: the Mac side wrote the answer before the wait ended.
+            && unsafe { std::ptr::read_volatile(answer) } == 1
+        {
+            // SAFETY: the Mac side wrote the 24 bytes of the entry at `at`, in
+            // our committed memory, before it answered.
+            Some(unsafe { (at as *const [u64; 3]).read_volatile() })
+        } else {
+            None
+        };
+        *used += 24;
+        made.insert(desc, entry);
+        entry
+    }
+
+    /// Room for the sampler entries (24 bytes each).
+    const SAMPLER_ENTRY_POOL: usize = 1 << 16;
 
     /// Shared memory the argument buffers are written into, in turn, with
     /// its GPU address: a canonical buffer of the bridge over private
