@@ -153,6 +153,35 @@ pub fn make(
     first: &Function,
     fragment: Option<&Function>,
 ) -> Result<RenderPipeline, Refused> {
+    match make_once(device, d, first, fragment) {
+        // Dual-source factors with a pixel shader that writes no second
+        // output: D3D12 blends with an undefined second source, Metal
+        // refuses. The plain source factors are what such a shader can give.
+        Err(Refused::Metal(why)) if why.contains("index(1)") => {
+            let mut plain = *d;
+            for t in &mut plain.blend {
+                for f in [1, 2, 4, 5] {
+                    t[f] = match t[f] {
+                        16 => 3,
+                        17 => 4,
+                        18 => 5,
+                        19 => 6,
+                        v => v,
+                    };
+                }
+            }
+            make_once(device, &plain, first, fragment)
+        }
+        other => other,
+    }
+}
+
+fn make_once(
+    device: &ProtocolObject<dyn MTLDevice>,
+    d: &RenderDesc,
+    first: &Function,
+    fragment: Option<&Function>,
+) -> Result<RenderPipeline, Refused> {
     if d.geometry {
         return Err(Refused::Geometry);
     }

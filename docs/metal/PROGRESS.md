@@ -115,6 +115,9 @@
     - 93 refused by Metal: dual-source blend states whose pixel shader does not write the second output (D3D12 tolerates it);
     - 69 have an input layout (they need a stage-in function).
   - A target that does not blend keeps Metal's default factors.
+  - Dual-source blend with a pixel shader that writes no second output: retried with the plain source factors.
+    - N16: **1,363 of 1,759 made, 0 refused by Metal.**
+    - Left: 327 need a geometry shader, 69 an input layout.
 - **Loading time regression, found by the owner and fixed.**
   - The native pipeline copies made loading slow: 7:09 to the cell in N11 against 2:06 without the bridge.
   - Causes:
