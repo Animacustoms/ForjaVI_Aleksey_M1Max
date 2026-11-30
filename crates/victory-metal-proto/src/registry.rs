@@ -221,6 +221,17 @@ impl Registry {
         (at < base + rlen).then_some((base, rlen))
     }
 
+    /// The lowest address at or past `at` where a title view or a private
+    /// region starts: past memory no run holds, where the next one may.
+    pub fn next_start(&self, at: usize) -> Option<usize> {
+        let view = self.views.range(at..).next().map(|(&b, _)| b);
+        let region = self.regions.range(at..).next().map(|(&b, _)| b);
+        match (view, region) {
+            (Some(v), Some(r)) => Some(v.min(r)),
+            (v, r) => v.or(r),
+        }
+    }
+
     fn resolve_physical(&self, at: usize, len: usize) -> Option<Resolved> {
         let (&base, v) = self
             .views
@@ -440,5 +451,18 @@ mod tests {
         assert!(!r.add_view(0x1000_0000, 2 * P, 2, 15 * P)); // past its end
         assert!(!r.add_view(0x1000_0000, 0, 2, 0)); // empty
         assert_eq!(r.counts().1, 0);
+    }
+
+    /// `next_start` finds the next view or region at or past an address.
+    #[test]
+    fn next_start_finds_the_next_view_or_region() {
+        let mut r = Registry::default();
+        r.add_section(1, 0x40000, 10);
+        assert!(r.add_view(0x10_0000, 0x10000, 1, 0));
+        r.add_region(0x20_0000, 0x10000, 11);
+        assert_eq!(r.next_start(0), Some(0x10_0000));
+        assert_eq!(r.next_start(0x10_0000), Some(0x10_0000));
+        assert_eq!(r.next_start(0x10_0001), Some(0x20_0000));
+        assert_eq!(r.next_start(0x20_0001), None);
     }
 }

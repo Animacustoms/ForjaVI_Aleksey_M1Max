@@ -675,7 +675,7 @@ impl State {
     /// The host addresses of the bound view heap's title-memory page table
     /// and the list's page bitmap for it, set up on first use (the table
     /// names every host copy at each submission).
-    fn memory_map(&mut self, list: &HostList) -> Option<(u64, u64)> {
+    fn memory_map(&mut self, list: &HostList) -> Option<(u64, u64, Option<crate::memory::NativeMap>)> {
         let heap = match self.heaps[0] {
             0 => MEMORY_HEAP,
             h => h,
@@ -683,10 +683,10 @@ impl State {
         if let Some((h, map)) = &self.memory
             && *h == heap
         {
-            return Some((map.table, map.dirty));
+            return Some((map.table, map.dirty, map.native));
         }
         let map = crate::memory::bind(list, heap)?;
-        let out = (map.table, map.dirty);
+        let out = (map.table, map.dirty, map.native);
         self.memory = Some((heap, map));
         Some(out)
     }
@@ -1224,14 +1224,20 @@ impl State {
                 }
             }
             if let Some(param) = stage.memory {
-                if let Some(a) = &mut native_args {
-                    a.missing(crate::native_metal::args::Missing::Memory);
-                }
-                let Some((table, dirty)) = self.memory_map(list) else {
+                let Some((table, dirty, native)) = self.memory_map(list) else {
                     once!("a shader reading title memory dropped: no view heap or page table");
                     not_run("title memory without a view heap or page table");
                     return false;
                 };
+                if let Some(a) = &mut native_args {
+                    // The native page table names registry runs where the
+                    // host's names host copies; its bitmap only takes marks.
+                    use crate::native_metal::args::Missing;
+                    a.table(param, native.map(|n| n.0), Missing::Memory);
+                    if let Some(dirty) = stage.memory_dirty {
+                        a.table(dirty, native.map(|n| n.1), Missing::Memory);
+                    }
+                }
                 crate::memory::note_use(&p.name);
                 // What shaders write through a root UAV goes back by its
                 // bytes, as through root views ([`root_view`]).

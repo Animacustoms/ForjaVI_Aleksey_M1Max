@@ -55,12 +55,18 @@ const BITMAP_POOL_CAP: usize = 64;
 /// The key of our own view heap ([`heap`]) among the title's.
 pub(crate) const OURS: usize = usize::MAX;
 
+/// The GPU addresses of a native page table and its bitmap ([`Native`]).
+pub(crate) type NativeMap = (u64, u64);
+
 /// A list's use of title memory with a view heap bound.
 pub(crate) struct Map {
     /// The heap's page table's host GPU address (the root SRV).
     pub(crate) table: u64,
     /// The list's page bitmap's host GPU address (the root UAV).
     pub(crate) dirty: u64,
+    /// The native page table's and bitmap's GPU addresses ([`Native`]),
+    /// for native argument buffers (`VICTORY_METAL_ARGS=1`).
+    pub(crate) native: Option<NativeMap>,
     /// Ranges that go back byte for byte instead (root UAVs, see
     /// [`Map::precise`]).
     precise: Arc<Mutex<Vec<(u64, u64)>>>,
@@ -212,6 +218,151 @@ struct Shared {
     /// needed, never shrunk): the copies' order, the level-1 index, each
     /// entry's owner and the dwords ([`pagetable::Scratch`]).
     scratch: pagetable::Scratch,
+    /// Its native copy, when the heap is mirrored and argument buffers are on.
+    native: Option<Native>,
+}
+
+/// The native copy of a heap's page table (`VICTORY_METAL_ARGS=1` with a
+/// mirrored heap): the same layout, but natively there are no host copies,
+/// since the GPU reads title memory itself; so each entry names a pair of
+/// native-only slots viewing the registry run that holds the page
+/// (`Mirror::run_pair`) and that run's start. It names the runs under the
+/// copies the host's table names, so the same pages are reachable on both
+/// sides; rewritten with it.
+/// shortcut: natively nothing reads the page bitmap (shaders write title
+/// memory itself, nothing goes back), so one bitmap per heap takes every
+/// list's marks.
+/// shortcut: a run's pair keeps the run's address and length from its
+/// first use; a run that grows or goes is named as it was (as root views'
+/// native slots).
+struct Native {
+    table: crate::native_metal::args::Table,
+    bitmap: crate::native_metal::args::Table,
+    null: u32,
+    scratch: pagetable::Scratch,
+    out: pagetable::Outputs,
+    /// The registry's changes it was written at
+    /// (`native_metal::registry_changes`).
+    seen: u64,
+    /// Rewrites left for runs whose buffer had no address yet (the Mac
+    /// side answers within a submission or two): the next submissions
+    /// write it again, a few times, even with no change.
+    retries: u32,
+    /// What each host copy's walk found (by its range), kept until a
+    /// registry change touches it: most rewrites are for a few pages
+    /// mapped or unmapped, under a few of ~5,000 copies.
+    walked: HashMap<(u64, u64), Walked>,
+}
+
+/// One host copy's registry runs (start, length, GPU address), and its
+/// bytes in no run and in runs without an address yet.
+struct Walked {
+    runs: Vec<(usize, usize, u64)>,
+    unmapped: usize,
+    refused: usize,
+}
+
+impl Native {
+    fn new(heap: &HostHeap, bytes: u64) -> Option<Native> {
+        let null = heap.native_null_pair()?;
+        Some(Native {
+            table: crate::native_metal::args::Table::new(bytes as usize, 0)?,
+            bitmap: crate::native_metal::args::Table::new(BITMAP_BYTES as usize, 0)?,
+            null,
+            scratch: pagetable::Scratch::default(),
+            out: pagetable::Outputs::default(),
+            seen: u64::MAX,
+            retries: 0,
+            walked: HashMap::new(),
+        })
+    }
+
+    /// Names the registry runs under host copies `copies` (start, bytes).
+    /// Only while no submission runs, as the host's.
+    fn rewrite(&mut self, heap: &HostHeap, copies: &[(u64, u64)]) {
+        use crate::native_metal::args::MEMORY;
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = std::time::Instant::now();
+        let (now, changes) = crate::native_metal::changes_since(self.seen);
+        if now != self.seen {
+            self.retries = 3;
+        }
+        self.retries = self.retries.saturating_sub(1);
+        match changes {
+            // Too many changes to tell which copies they touch.
+            None => self.walked.clear(),
+            Some(changes) if self.seen != u64::MAX => self.walked.retain(|&(start, len), w| {
+                let end = start.saturating_add(len) as usize;
+                w.refused == 0
+                    && !changes
+                        .iter()
+                        .any(|&(at, n)| at < end && at.saturating_add(n) > start as usize)
+            }),
+            Some(_) => self.walked.clear(),
+        }
+        self.seen = now;
+        let live: HashSet<(u64, u64)> = copies.iter().copied().collect();
+        self.walked.retain(|k, _| live.contains(k));
+        let mut spans = Vec::new();
+        for &(start, len) in copies {
+            self.walked.entry((start, len)).or_insert_with(|| {
+                MEMORY[8].fetch_add(1, Relaxed);
+                let mut runs = Vec::new();
+                spans.clear();
+                crate::native_metal::runs_over(start as usize, len as usize, &mut runs, &mut spans);
+                let (mut unmapped, mut refused) = (0, 0);
+                for &(_, len, no_address) in &spans {
+                    if no_address {
+                        refused += len;
+                    } else {
+                        unmapped += len;
+                    }
+                }
+                Walked {
+                    runs,
+                    unmapped,
+                    refused,
+                }
+            });
+        }
+        let (mut runs, mut unmapped, mut refused_bytes) = (Vec::new(), 0, 0);
+        for w in self.walked.values() {
+            runs.extend_from_slice(&w.runs);
+            unmapped += w.unmapped;
+            refused_bytes += w.refused;
+        }
+        let walked = std::time::Instant::now();
+        MEMORY[6].fetch_add((walked - t).as_micros() as u64, Relaxed);
+        runs.sort_unstable();
+        runs.dedup();
+        let (mut ranges, mut pairs) = (
+            Vec::with_capacity(runs.len()),
+            Vec::with_capacity(runs.len()),
+        );
+        let mut refused = 0;
+        for (start, len, gpu) in runs {
+            match heap.native_run_pair(start, len, gpu).flatten() {
+                Some(pair) => {
+                    ranges.push((start as u64, len as u64));
+                    pairs.push(pair);
+                }
+                None => refused += 1,
+            }
+        }
+        let built = self
+            .scratch
+            .build(&ranges, &pairs, self.null, &mut self.out);
+        self.table.write_all(built.dwords);
+        MEMORY[0].fetch_add(1, Relaxed);
+        MEMORY[1].fetch_add(ranges.len() as u64, Relaxed);
+        MEMORY[2].fetch_add(refused, Relaxed);
+        if refused_bytes == 0 {
+            self.retries = 0;
+        }
+        MEMORY[3].fetch_add(unmapped as u64, Relaxed);
+        MEMORY[4].fetch_add(refused_bytes as u64, Relaxed);
+        MEMORY[7].fetch_add(walked.elapsed().as_micros() as u64, Relaxed);
+    }
 }
 
 // SAFETY: `data` is the persistent mapping of `table`, written only under
@@ -455,6 +606,7 @@ impl Shared {
     /// submission that uses it).
     fn new(heap: &HostHeap) -> Option<Shared> {
         let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
+        let native = Native::new(heap, bytes);
         let (table, data) = crate::host::host()?.upload_buffer(bytes)?;
         crate::host::name(&table, || "title memory page table".into());
         let null = heap.pair()?;
@@ -471,6 +623,7 @@ impl Shared {
             generation: u64::MAX,
             layout: Arc::default(),
             scratch: pagetable::Scratch::default(),
+            native,
         })
     }
 
@@ -532,7 +685,11 @@ impl Shared {
         // builder keeps to; no submission runs.
         unsafe { std::ptr::copy_nonoverlapping(built.dwords.as_ptr(), self.data as *mut u32, built.dwords.len()) };
         tracing::debug!(copies = ranges.len(), blocks = built.blocks.len() - 1, "title memory page table");
-        if built.full {
+        let full = built.full;
+        if let Some(n) = &mut self.native {
+            n.rewrite(heap, &ranges);
+        }
+        if full {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(CAPACITY, "title memory copies in more 256 MiB regions than a page table has room for: the rest read as missing"));
         }
@@ -570,6 +727,15 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
         let now = crate::shadow::generation();
         if s.generation != now {
             s.rewrite(heap, now);
+        } else if let Some(n) = &mut s.native
+            && (n.seen != crate::native_metal::registry_changes() || n.retries > 0)
+        {
+            // The same copies over runs that changed (pages mapped or
+            // unmapped), or with runs whose address had not come yet: the
+            // native table alone is written again.
+            let ranges: Vec<(u64, u64)> = s.layout.copies.iter().map(|c| c.range()).collect();
+            n.rewrite(heap, &ranges);
+            crate::native_metal::args::MEMORY[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Some(s.layout.clone())
     })
@@ -690,19 +856,21 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let table = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
+        let native = |s: &Shared| s.native.as_ref().map(|n| (n.table.gpu(), n.bitmap.gpu()));
         if let Some((_, s)) = shared.iter().find(|(k, s)| *k == key && s.host == host) {
             list.keep(&s.table);
-            return Some(s.gpu);
+            return Some((s.gpu, native(s)));
         }
         // A released heap's table goes with it (lists that name it hold it).
         shared.retain(|(k, _)| *k != key);
         let s = Shared::new(heap)?;
         list.keep(&s.table);
-        let gpu = s.gpu;
+        let out = (s.gpu, native(&s));
         shared.push((key, s));
-        Some(gpu)
+        Some(out)
     })
-    .flatten()?;
+    .flatten();
+    let (table, native) = table?;
     let pooled = Arc::new(PooledBitmap::new(Bitmap::acquire()?));
     let dirty = pooled.gpu();
     list.defer_memory(key);
@@ -821,6 +989,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     Some(Map {
         table,
         dirty,
+        native,
         precise,
     })
 }

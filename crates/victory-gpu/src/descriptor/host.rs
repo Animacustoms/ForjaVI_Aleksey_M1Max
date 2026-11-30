@@ -921,6 +921,19 @@ impl HostHeap {
         self.mirror.as_ref().map(|m| m.title_slot(at))
     }
 
+    /// The native view pair (raw SRV, raw UAV) of registry run
+    /// `[start, start + len)` at `gpu`, for the native title-memory page
+    /// table (`native_metal::mirror::Mirror::run_pair`): `None` without a
+    /// mirror, `Some(None)` when the native slots ran out.
+    pub(crate) fn native_run_pair(&self, start: usize, len: usize, gpu: u64) -> Option<Option<u32>> {
+        self.mirror.as_ref().map(|m| m.run_pair(start, len, gpu))
+    }
+
+    /// The native page table's null pair; `None` without a mirror or slots.
+    pub(crate) fn native_null_pair(&self) -> Option<u32> {
+        self.mirror.as_ref()?.null_pair()
+    }
+
     /// The GPU addresses of the native copies of the view-stride and
     /// view-mark tables (`VICTORY_METAL_ARGS=1`).
     pub(crate) fn native_tables(&self) -> (Option<u64>, Option<u64>) {

@@ -103,6 +103,8 @@ pub fn section_made(key: usize, whole: usize, size: usize) {
 /// and the GPU is done with it before `xmem` unmaps the memory.
 pub fn section_dropped(key: usize) {
     let Some(mut s) = state() else { return };
+    // Its views go with it, wherever they were.
+    changed(0, usize::MAX);
     let Some(id) = s.registry.remove_section(key) else {
         return;
     };
@@ -125,7 +127,13 @@ pub fn private_committed(at: usize, len: usize) {
     s.next += 1;
     let reply = Box::new(0u64);
     let reply_at = &*reply as *const u64 as u64;
+    // The runs there before (regions it replaces may reach past it).
+    let before = [at, at + len - 1].map(|a| s.registry.run(a));
     let gone = s.registry.add_region(at, len, id);
+    changed(at, len);
+    for (start, len) in before.into_iter().flatten() {
+        changed(start, len);
+    }
     if !gone.is_empty() {
         // The old and the new buffer over the same pages must not meet in one
         // command buffer (DECISIONS D6).
@@ -154,6 +162,9 @@ pub fn private_committed(at: usize, len: usize) {
 /// The title released the reservation at `at`.
 pub fn private_released(at: usize) {
     let Some(mut s) = state() else { return };
+    if let Some((start, len)) = s.registry.run(at) {
+        changed(start, len);
+    }
     if let Some(id) = s.registry.remove_region(at) {
         s.client.push(&Record::resident(id, false));
         s.client.push(&Record::free_buffer(id));
@@ -164,7 +175,13 @@ pub fn private_released(at: usize) {
 /// The title mapped `[at, at + len)` to `section`'s bytes from `offset`.
 pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: usize) {
     if let Some(mut s) = state()
-        && !s.registry.add_view(at, len, section, offset)
+        && {
+            let known = s.registry.add_view(at, len, section, offset);
+            // The run it is now part of (runs either side may join it).
+            let (start, len) = s.registry.run(at).unwrap_or((at, len));
+            changed(start, len);
+            !known
+        }
     {
         tracing::debug!(
             at = format_args!("{at:#x}"),
@@ -177,6 +194,10 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: usize) 
 /// The title unmapped the view at `at`.
 pub(crate) fn view_unmapped(at: usize) {
     if let Some(mut s) = state() {
+        // The run it was part of (which it splits).
+        if let Some((start, len)) = s.registry.run(at) {
+            changed(start, len);
+        }
         s.registry.remove_view(at);
     }
 }
@@ -1019,8 +1040,9 @@ pub(crate) mod mirror {
     /// typed buffer, or a buffer outside the registry).
     static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-    /// Native-only slots of registry runs ([`Mirror::title_slot`]): made,
-    /// (unused), refused because the slots ran out.
+    /// Native-only slots of registry runs: made for root views
+    /// ([`Mirror::title_slot`]), pairs made for the native page table
+    /// ([`Mirror::run_pair`]), refused because the slots ran out.
     pub(crate) static TITLE_SLOTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     /// The native-only slots of a mirror, taken from the top down (`low`
@@ -1032,6 +1054,24 @@ pub(crate) mod mirror {
         low: u32,
         host: u32,
         slots: std::collections::HashMap<(usize, usize, u64), u32>,
+        /// Pairs of slots (raw SRV, raw UAV) of registry runs for the
+        /// native title-memory page table ([`Mirror::run_pair`]), by run.
+        pairs: std::collections::HashMap<(usize, usize, u64), u32>,
+        /// The null pair entries without a run name ([`Mirror::null_pair`]).
+        null: Option<u32>,
+    }
+
+    impl NativeSlots {
+        /// The lowest of `count` native-only slots taken from the top, or
+        /// `None` when they would reach the host's.
+        fn take(&mut self, count: u32) -> Option<u32> {
+            if self.low < self.host + count {
+                TITLE_SLOTS[2].fetch_add(1, Relaxed);
+                return None;
+            }
+            self.low -= count;
+            Some(self.low)
+        }
     }
 
     /// One heap's mirror memory, registered with the bridge as a region.
@@ -1111,12 +1151,7 @@ pub(crate) mod mirror {
             if let Some(&slot) = n.slots.get(&(start, len, gpu)) {
                 return Some((slot, offset));
             }
-            if n.low <= n.host {
-                TITLE_SLOTS[2].fetch_add(1, Relaxed);
-                return None;
-            }
-            n.low -= 1;
-            let slot = n.low;
+            let slot = n.take(1)?;
             n.slots.insert((start, len, gpu), slot);
             TITLE_SLOTS[0].fetch_add(1, Relaxed);
             // SAFETY: the slot is below the end `native_slots` set, inside
@@ -1126,6 +1161,50 @@ pub(crate) mod mirror {
                     .write_volatile([gpu, 0, len as u64])
             };
             Some((slot, offset))
+        }
+
+        /// A pair of native-only slots, a raw SRV and a raw UAV, both
+        /// viewing registry run `[start, start + len)` at GPU address `gpu`:
+        /// what the native title-memory page table names for the pages in
+        /// it (`crate::memory`), where the host's names the view pair of a
+        /// host copy. Each run gets one, made the first time; `None` when
+        /// the slots ran out.
+        pub(crate) fn run_pair(&self, start: usize, len: usize, gpu: u64) -> Option<u32> {
+            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&slot) = n.pairs.get(&(start, len, gpu)) {
+                return Some(slot);
+            }
+            let slot = n.take(2)?;
+            n.pairs.insert((start, len, gpu), slot);
+            TITLE_SLOTS[1].fetch_add(1, Relaxed);
+            for k in 0..2 {
+                // SAFETY: the slots are below the end `native_slots` set,
+                // inside our committed memory.
+                unsafe {
+                    ((self.base + (slot + k) as usize * ENTRY) as *mut [u64; 3])
+                        .write_volatile([gpu, 0, len as u64])
+                };
+            }
+            Some(slot)
+        }
+
+        /// The native page table's null pair: two zero entries (reads give
+        /// 0, writes are dropped), made once.
+        pub(crate) fn null_pair(&self) -> Option<u32> {
+            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = n.null {
+                return Some(slot);
+            }
+            let slot = n.take(2)?;
+            n.null = Some(slot);
+            for k in 0..2 {
+                // SAFETY: as in `run_pair`.
+                unsafe {
+                    ((self.base + (slot + k) as usize * ENTRY) as *mut [u64; 3])
+                        .write_volatile([0; 3])
+                };
+            }
+            Some(slot)
         }
 
         /// The host heap's title and dynamic slots end at `first`; native-only
@@ -1194,6 +1273,29 @@ pub(crate) mod mirror {
     pub(crate) fn counts() -> (u64, u64) {
         (WRITTEN[0].load(Relaxed), WRITTEN[1].load(Relaxed))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::NativeSlots;
+
+        /// Native-only slots come from the top, single or in pairs, and
+        /// stop before the host's; with no `native_slots` there are none.
+        #[test]
+        fn native_slots_come_from_the_top_and_stop_at_the_host() {
+            let mut n = NativeSlots {
+                low: 10,
+                host: 5,
+                ..Default::default()
+            };
+            assert_eq!(n.take(1), Some(9));
+            assert_eq!(n.take(2), Some(7));
+            assert_eq!(n.take(2), Some(5));
+            assert_eq!(n.take(1), None);
+            let mut none = NativeSlots::default();
+            assert_eq!(none.take(1), None);
+            assert_eq!(none.take(2), None);
+        }
+    }
 }
 
 /// The registry run around `at` (start, length) and its start's GPU
@@ -1207,6 +1309,111 @@ fn run_of(at: usize) -> Option<(usize, usize, u64)> {
         unsafe { std::ptr::read_volatile(&**g) }
     });
     (gpu != 0).then_some((start, len, gpu + r.offset))
+}
+
+/// Changes to the registry's runs (views, private regions) since the
+/// bridge started, the last [`CHANGES_KEPT`] of them by range: a native
+/// page table names the runs as they were at its last rewrite
+/// (`crate::memory`), and walks again only the host copies a change since
+/// then touches.
+struct Changes {
+    count: u64,
+    /// (change number, start, length).
+    kept: std::collections::VecDeque<(u64, usize, usize)>,
+}
+
+const CHANGES_KEPT: usize = 4096;
+
+static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+    count: 0,
+    kept: std::collections::VecDeque::new(),
+});
+
+fn changes() -> MutexGuard<'static, Changes> {
+    CHANGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The runs in `[at, at + len)` changed.
+fn changed(at: usize, len: usize) {
+    let mut c = changes();
+    c.count += 1;
+    let n = c.count;
+    if c.kept.len() == CHANGES_KEPT {
+        c.kept.pop_front();
+    }
+    c.kept.push_back((n, at, len));
+}
+
+/// How many times the registry's runs have changed so far.
+pub(crate) fn registry_changes() -> u64 {
+    changes().count
+}
+
+/// The ranges changed after change `seen` (start, length), and the count
+/// now; `None` when the oldest of them is no longer kept.
+pub(crate) fn changes_since(seen: u64) -> (u64, Option<Vec<(usize, usize)>>) {
+    let c = changes();
+    if seen >= c.count {
+        return (c.count, Some(Vec::new()));
+    }
+    let kept = c.kept.front().is_some_and(|f| f.0 <= seen + 1);
+    let ranges = kept.then(|| {
+        c.kept
+            .iter()
+            .filter(|k| k.0 > seen)
+            .map(|k| (k.1, k.2))
+            .collect()
+    });
+    (c.count, ranges)
+}
+
+/// The registry runs that hold title range `[at, at + len)` (start, length,
+/// the start's GPU address), added to `runs`; the spans of it that lie in
+/// no run go into `outside` (start, length, and whether a run is there but
+/// its buffer has no address yet). Never waits for the Mac side; one lock
+/// of the registry for the whole range, skipping straight to the next view
+/// or region past memory no run holds (unmapped 64 KiB pages, GBs of them).
+pub(crate) fn runs_over(
+    at: usize,
+    len: usize,
+    runs: &mut Vec<(usize, usize, u64)>,
+    outside: &mut Vec<(usize, usize, bool)>,
+) {
+    let Some(s) = state() else { return };
+    let end = at.saturating_add(len);
+    let mut next = at;
+    let mut out = |from: usize, to: usize, refused: bool| match outside.last_mut() {
+        Some(o) if o.0 + o.1 == from && o.2 == refused => o.1 += to - from,
+        _ => outside.push((from, to - from, refused)),
+    };
+    while next < end {
+        match s.registry.run(next) {
+            Some((start, len)) => {
+                let to = (start + len).max(next + 1);
+                let gpu = s.registry.resolve(start, len).map_or(0, |r| {
+                    s.gpu.get(&r.buffer).map_or(0, |g| {
+                        // SAFETY: the Mac side writes the answer once.
+                        let gpu = unsafe { std::ptr::read_volatile(&**g) };
+                        if gpu == 0 { 0 } else { gpu + r.offset }
+                    })
+                });
+                if gpu == 0 {
+                    out(next, to.min(end), true);
+                } else if runs.last().is_none_or(|r| r.0 != start) {
+                    runs.push((start, len, gpu));
+                }
+                next = to;
+            }
+            None => {
+                let to = s
+                    .registry
+                    .next_start(next)
+                    .map_or(end, |n| n.clamp(next + 1, end));
+                out(next, to, false);
+                next = to;
+            }
+        }
+    }
 }
 
 /// The GPU address of title range `[at, at + len)` if its canonical buffer's
@@ -1303,6 +1510,14 @@ pub(crate) mod args {
         /// The kinds of host values in constants (bit per [`HostValue`]).
         host_kinds: u32,
     }
+
+    /// Native title-memory page tables (`crate::memory`): tables written,
+    /// registry runs they named, runs left out (no pair: the slots ran
+    /// out), bytes of host copies in no registry run (unmapped pages) and
+    /// in runs whose buffer has no address yet, rewrites for registry
+    /// changes (or such runs) alone, microseconds spent walking copies and
+    /// building tables, and copies walked.
+    pub(crate) static MEMORY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
     /// Root views read through views at the draw: native slot found, the
     /// heap has no mirror, no native slot (no registry buffer address, or
@@ -1534,7 +1749,7 @@ pub(crate) mod args {
             )
         };
         tracing::info!(
-            "native Metal arguments, host values in constants by kind (in all, with nothing else missing): fresh tables {:?}, root view slots {:?}, root view offsets {:?}; native slots of registry runs: {:?} made, {:?} refused (slots ran out); root views at the draw: {:?} native, {:?} without a mirror, {:?} without a native slot, {:?} null",
+            "native Metal arguments, host values in constants by kind (in all, with nothing else missing): fresh tables {:?}, root view slots {:?}, root view offsets {:?}; native slots of registry runs: {:?} made, {:?} refused (slots ran out); root views at the draw: {:?} native, {:?} without a mirror, {:?} without a native slot, {:?} null; native page tables: {} written ({} for registry changes alone; {:.1} ms walking {} copies, {:.1} ms building), {} registry runs named, {} without a pair, page-table pairs made {}; bytes of host copies in no run {}, in runs without an address {}",
             host(HostValue::FreshTable),
             host(HostValue::RootViewSlot),
             host(HostValue::RootViewOffset),
@@ -1543,7 +1758,17 @@ pub(crate) mod args {
             ROOT_SLOTS[0].load(Relaxed),
             ROOT_SLOTS[1].load(Relaxed),
             ROOT_SLOTS[2].load(Relaxed),
-            ROOT_SLOTS[3].load(Relaxed)
+            ROOT_SLOTS[3].load(Relaxed),
+            MEMORY[0].load(Relaxed),
+            MEMORY[5].load(Relaxed),
+            MEMORY[6].load(Relaxed) as f64 / 1e3,
+            MEMORY[8].load(Relaxed),
+            MEMORY[7].load(Relaxed) as f64 / 1e3,
+            MEMORY[1].load(Relaxed),
+            MEMORY[2].load(Relaxed),
+            super::mirror::TITLE_SLOTS[1].load(Relaxed),
+            MEMORY[3].load(Relaxed),
+            MEMORY[4].load(Relaxed)
         );
     }
 
@@ -1605,6 +1830,14 @@ pub(crate) mod args {
                 // reads between submissions.
                 unsafe { ((self.base + 4 * index) as *mut u32).write_volatile(value) };
             }
+        }
+
+        /// Writes `values` from dword 0 (as many as fit).
+        pub(crate) fn write_all(&self, values: &[u32]) {
+            let n = values.len().min(self.len / 4);
+            // SAFETY: `n` dwords inside our committed memory, which nothing
+            // else borrows.
+            unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), self.base as *mut u32, n) };
         }
 
         /// The GPU address of dword 0.
@@ -1783,5 +2016,28 @@ pub(crate) mod args {
             a.dword(1, 9, 1);
             a.dword(7, 0, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod changes_tests {
+    use super::{CHANGES_KEPT, changed, changes_since};
+
+    /// A page table that saw change `n` gets the ranges changed after it;
+    /// one older than what is kept gets none (it walks every copy again).
+    #[test]
+    fn changes_since_gives_the_ranges_after_one_and_none_when_too_old() {
+        let (start, _) = changes_since(u64::MAX);
+        changed(0x1000, 0x10);
+        changed(0x2000, 0x20);
+        let (now, ranges) = changes_since(start);
+        assert_eq!(now, start + 2);
+        assert_eq!(ranges, Some(vec![(0x1000, 0x10), (0x2000, 0x20)]));
+        assert_eq!(changes_since(start + 1).1, Some(vec![(0x2000, 0x20)]));
+        assert_eq!(changes_since(now).1, Some(vec![]));
+        for k in 0..CHANGES_KEPT {
+            changed(k, 1);
+        }
+        assert_eq!(changes_since(start).1, None);
     }
 }
