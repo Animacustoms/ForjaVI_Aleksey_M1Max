@@ -28,7 +28,9 @@ pub(crate) enum Cause {
     /// The title set no root argument for the table's root parameter in
     /// this list, though the shader declares a table there.
     RootUnset = 0,
-    /// The root parameter holds constants or a root view, not a table.
+    /// The entry's root is not a table (the root parameter holds constants
+    /// or a root view, or a heap's base). Immediate samplers are no such
+    /// case: the check leaves them out.
     RootOther,
     /// A sampler table made afresh in dynamic slots (the host's sampler
     /// heap has no dynamic range).
@@ -90,6 +92,9 @@ static SLOTS: [[AtomicU64; 2]; CAUSES] = [const { [const { AtomicU64::new(0) }; 
 static PAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Stages with tables made afresh (in dynamic slots): all, and served.
 static FRESH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Immediate samplers the check leaves to the pipeline's static sampler
+/// table (counted per stage that has them, entry by entry).
+static IMMEDIATE: AtomicU64 = AtomicU64::new(0);
 /// Stages that read tables of textures or samplers, checked, by whether they were served (1) or stopped (0) and
 /// whether the shader also indexes the heap itself.
 static STAGES: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
@@ -116,6 +121,15 @@ impl State {
         let mut any = false;
         for u in used {
             let sampler = u.kind == ResourceType::Sampler;
+            // A sampler the root signature fixes holds its words in the
+            // shader (`RootType::ImmediateSampler`): it is no slot of any
+            // heap. The pipeline's static sampler table, bound with the
+            // top-level arguments, serves it (`args::sampler_table`; its
+            // absence is the arguments census's `static samplers`).
+            if u.root == RootType::ImmediateSampler {
+                IMMEDIATE.fetch_add(1, Relaxed);
+                continue;
+            }
             if !sampler
                 && !(matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8)
             {
@@ -270,7 +284,8 @@ pub(crate) fn report() {
         )
     });
     tracing::info!(
-        "native Metal texture binds by cause: stages checked: {} served ({} of them bindless), {} stopped ({} bindless); stopped binds, by their first failing slot: {binds}; failing slots in stopped binds: {slots}; slots past their heap's end by 1-8 / 9-64 / 65-1024 / more: {} / {} / {} / {}; stages with tables made afresh: {}, of them served {}",
+        "native Metal texture binds by cause: {} immediate samplers left to the static sampler table; stages checked: {} served ({} of them bindless), {} stopped ({} bindless); stopped binds, by their first failing slot: {binds}; failing slots in stopped binds: {slots}; slots past their heap's end by 1-8 / 9-64 / 65-1024 / more: {} / {} / {} / {}; stages with tables made afresh: {}, of them served {}",
+        load(&IMMEDIATE),
         load(&STAGES[1][0]) + load(&STAGES[1][1]),
         load(&STAGES[1][1]),
         load(&STAGES[0][0]) + load(&STAGES[0][1]),
@@ -311,6 +326,37 @@ mod tests {
 
     fn slots(cause: Cause) -> u64 {
         SLOTS[cause as usize].iter().map(|c| c.load(Relaxed)).sum()
+    }
+
+    /// The immediate samplers of a program (the root signature fixes them)
+    /// are no heap slots: the check passes them, whatever the list bound.
+    /// They were most of the census's "a slot outside the bound heaps".
+    #[test]
+    fn an_immediate_sampler_is_no_table_slot() {
+        let sampler = UsedResource {
+            kind: ResourceType::Sampler,
+            root: RootType::ImmediateSampler,
+            dwords: 4,
+            ..texture(0, 0)
+        };
+        let before = IMMEDIATE.load(Relaxed);
+        let state = State::default();
+        assert_eq!(check(&state, &[sampler, sampler], &[]), Ok(()));
+        assert!(IMMEDIATE.load(Relaxed) >= before + 2);
+        // A texture table next to it still has to be mapped.
+        assert_eq!(
+            check(&state, &[sampler, texture(0, 0)], &[]),
+            Err(TextureBlock::Unmapped)
+        );
+        // A sampler of a heap table is still checked.
+        let heap_sampler = UsedResource {
+            root: RootType::Table,
+            ..sampler
+        };
+        assert_eq!(
+            check(&state, &[heap_sampler], &[]),
+            Err(TextureBlock::Unmapped)
+        );
     }
 
     #[test]
@@ -382,8 +428,13 @@ mod tests {
             slots(Cause::RootUnset),
             slots(Cause::RootOther),
         );
-        let mut state = State::default();
-        state.graphics = vec![Root::None, Root::Constants(Vec::new())];
+        // `State` has a `Drop`: no struct update.
+        #[allow(clippy::field_reassign_with_default)]
+        let state = {
+            let mut state = State::default();
+            state.graphics = vec![Root::None, Root::Constants(Vec::new())];
+            state
+        };
         let sampler = UsedResource {
             kind: ResourceType::Sampler,
             dwords: 4,
