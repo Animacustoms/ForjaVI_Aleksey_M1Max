@@ -10,10 +10,20 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Result, s};
 
-/// Whether `VICTORY_PRESENT_COMPOSITE=1` asks for the pass.
+/// Whether the pass runs: `VICTORY_PRESENT_COMPOSITE=1` or `=0` says so;
+/// unset, on for a Series S, whose picture is plane 1 under a 1920x1080
+/// overlay with the HUD: without the pass the window showed the overlay
+/// alone, the world black (ottco-dev/VIctory-macOS-halfwave50#3).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PRESENT_COMPOSITE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| wanted_by(std::env::var("VICTORY_PRESENT_COMPOSITE").ok().as_deref(), crate::console::current()))
+}
+
+fn wanted_by(value: Option<&str>, console: crate::console::Console) -> bool {
+    match value {
+        Some(v) => v == "1",
+        None => console == crate::console::Console::SeriesS,
+    }
 }
 
 /// Fit the final presentation texture inside a requested host size, keeping
@@ -491,5 +501,19 @@ mod tests {
         for (x, y) in [(0, 2), (3, 3)] {
             assert_eq!(texel(x, y), [255, 0, 0, 255], "clear overlay at ({x}, {y})");
         }
+    }
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::wanted_by;
+    use crate::console::Console;
+
+    #[test]
+    fn on_by_default_on_series_s_only_and_the_switch_wins() {
+        assert!(wanted_by(None, Console::SeriesS));
+        assert!(!wanted_by(None, Console::SeriesX));
+        assert!(wanted_by(Some("1"), Console::SeriesX));
+        assert!(!wanted_by(Some("0"), Console::SeriesS));
     }
 }
