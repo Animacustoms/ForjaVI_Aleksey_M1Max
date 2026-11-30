@@ -870,11 +870,12 @@ pub(crate) mod census {
 
     /// Submissions with title copies, those whose copies the native side
     /// can all do (`Cmd::CopyBuffers`), and the copies: native, without a
-    /// registry buffer over a range, not 4-byte aligned.
+    /// registry buffer over a range, and of the native ones those not
+    /// 4-byte aligned (the byte-copy kernel's).
     static COPIES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     /// Counts a submission's lists' native title copies
-    /// (`HostList::native_copies`: copies, unresolved, unaligned).
+    /// (`HostList::native_copies`: copies, unresolved, unaligned of them).
     pub(crate) fn copies(
         lists: impl Iterator<Item = (Vec<victory_metal_proto::BufferCopy>, usize, usize)>,
     ) {
@@ -883,11 +884,11 @@ pub(crate) mod census {
         }
         let (native, unresolved, unaligned) =
             lists.fold((0, 0, 0), |a, (c, u, n)| (a.0 + c.len(), a.1 + u, a.2 + n));
-        if native + unresolved + unaligned == 0 {
+        if native + unresolved == 0 {
             return;
         }
         COPIES[0].fetch_add(1, Relaxed);
-        if unresolved + unaligned == 0 {
+        if unresolved == 0 {
             COPIES[1].fetch_add(1, Relaxed);
         }
         COPIES[2].fetch_add(native as u64, Relaxed);
@@ -933,7 +934,7 @@ pub(crate) mod census {
                 WRITES[3].load(Relaxed)
             );
             tracing::info!(
-                "native Metal census of title copies: {} submissions with copies, {} of them all native-able; copies {} native-able, {} without a registry buffer, {} not 4-byte aligned",
+                "native Metal census of title copies: {} submissions with copies, {} of them all native-able; copies {} native-able, {} without a registry buffer; of the native-able {} not 4-byte aligned (byte-copy kernel)",
                 COPIES[0].load(Relaxed),
                 COPIES[1].load(Relaxed),
                 COPIES[2].load(Relaxed),

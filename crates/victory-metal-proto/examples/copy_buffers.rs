@@ -196,7 +196,53 @@ mod win {
             us,
         );
 
-        // 5. Cost: many small copies in one record.
+        // 5. Unaligned copies (the byte-copy kernel): odd offsets and length.
+        fill(a, 8);
+        fill(b, 9);
+        let mut want = bytes(b).to_vec();
+        want[0x1005..0x1005 + 1001].copy_from_slice(&bytes(a)[3..3 + 1001]);
+        r.c.push(&Record::copy_buffers(&[copy(
+            ba, 3, bb, 0x1005, 1001, false,
+        )]));
+        let us = r.finish()?;
+        r.check(
+            "unaligned copy (+3 -> +0x1005, 1001 bytes)",
+            bytes(b),
+            &want,
+            us,
+        );
+        for (name, from, to) in [
+            ("unaligned overlapping move forward (+3)", 1usize, 4usize),
+            ("unaligned overlapping move backward (-3)", 4, 1),
+        ] {
+            fill(a, 10);
+            let mut want = bytes(a).to_vec();
+            let len = LEN - 61;
+            want.copy_within(from..from + len, to);
+            r.c.push(&Record::copy_buffers(&[copy(ba, from, ba, to, len, true)]));
+            let us = r.finish()?;
+            r.check(name, bytes(a), &want, us);
+        }
+
+        // 6. Blit, kernel and blit again in one record, each reading what
+        //    the one before wrote: the encoders keep the list's order.
+        fill(a, 11);
+        fill(b, 12);
+        let mut want = bytes(b).to_vec();
+        want[0x100..0x108].copy_from_slice(&bytes(a)[0..8]);
+        let mid: Vec<u8> = want[0x101..0x106].to_vec();
+        want[0x203..0x208].copy_from_slice(&mid);
+        let last: Vec<u8> = want[0x200..0x208].to_vec();
+        want[0x300..0x308].copy_from_slice(&last);
+        r.c.push(&Record::copy_buffers(&[
+            copy(ba, 0, bb, 0x100, 8, false),
+            copy(bb, 0x101, bb, 0x203, 5, false),
+            copy(bb, 0x200, bb, 0x300, 8, false),
+        ]));
+        let us = r.finish()?;
+        r.check("blit, kernel, blit in order", bytes(b), &want, us);
+
+        // 7. Cost: many small copies in one record.
         for n in [1usize, 64, 1024] {
             fill(a, 6);
             fill(b, 7);

@@ -4177,11 +4177,11 @@ impl HostList {
     }
 
     /// The list's title copies as the native backend does them
-    /// (`Cmd::CopyBuffers`, each range through the registry), in order, and
-    /// how many it cannot: a range with no registry buffer, and a copy whose
-    /// offsets or length are not 4-byte multiples (macOS blits). The host's
-    /// own steps (fills, refreshes, slots) have no native counterpart: the
-    /// GPU reads title memory itself.
+    /// (`Cmd::CopyBuffers`, each range through the registry), in order; how
+    /// many it cannot (a range with no registry buffer); and how many of
+    /// those it does are not 4-byte aligned (the Mac side's byte-copy kernel
+    /// does those, not a blit). The host's own steps (fills, refreshes,
+    /// slots) have no native counterpart: the GPU reads title memory itself.
     pub(crate) fn native_copies(&self) -> (Vec<victory_metal_proto::BufferCopy>, usize, usize) {
         let (mut out, mut unresolved, mut unaligned) = (Vec::new(), 0, 0);
         for step in &self.deferred().copies {
@@ -4190,22 +4190,21 @@ impl HostList {
                 Step::Move(dst, src, len) => (dst, src, len, true),
                 _ => continue,
             };
-            if !(dst | src | len).is_multiple_of(4) {
-                unaligned += 1;
-                continue;
-            }
             match (
                 crate::native_metal::resolve_buffer(src, len),
                 crate::native_metal::resolve_buffer(dst, len),
             ) {
-                (Some((s, so)), Some((d, doff))) => out.push(victory_metal_proto::BufferCopy {
-                    src: s,
-                    dst: d,
-                    src_offset: so,
-                    dst_offset: doff,
-                    len: len as u64,
-                    overlapping,
-                }),
+                (Some((s, so)), Some((d, doff))) => {
+                    unaligned += usize::from(!(so | doff | len as u64).is_multiple_of(4));
+                    out.push(victory_metal_proto::BufferCopy {
+                        src: s,
+                        dst: d,
+                        src_offset: so,
+                        dst_offset: doff,
+                        len: len as u64,
+                        overlapping,
+                    })
+                }
                 _ => unresolved += 1,
             }
         }

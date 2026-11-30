@@ -180,8 +180,12 @@ fn serve(shared: Shared) {
         jobs: None,
         done: None,
         pending: HashSet::new(),
+        byte_copy: None,
     };
     shared.header().alive.store(1, Ordering::Release);
+    // The byte-copy kernel now (about 0.2 s to compile), not at the first
+    // unaligned title copy in the middle of play.
+    s.byte_copy(&shared);
     let mut idle = 0u32;
     loop {
         s.collect(&shared, false);
@@ -245,6 +249,9 @@ struct Server {
     done: Option<mpsc::Receiver<SendBox<Done>>>,
     /// Pipelines being converted.
     pending: HashSet<u32>,
+    /// The byte-copy kernel for title copies blits cannot do, compiled the
+    /// first time one comes (`None` inside: Metal refused it).
+    byte_copy: Option<Option<Pipeline>>,
 }
 
 /// A compute pipeline to convert from DXIL and make.
@@ -409,15 +416,30 @@ impl Server {
         blit.endEncoding();
     }
 
-    /// Title copies (`Cmd::CopyBuffers`, BINDING_SYNC §2.3): a blit encoder
-    /// after the work so far copies each range, in order. Overlapping ranges
-    /// (the title's moves) go through a private staging buffer, as Metal
-    /// does not define overlapping copies. Hazard tracking orders the
-    /// copies after the encoders before them, as for value writes.
+    /// Title copies (`Cmd::CopyBuffers`, BINDING_SYNC §2.3), in order: a
+    /// blit for each copy whose offsets and length are 4-byte multiples (as
+    /// macOS blits want), the byte-copy kernel ([`BYTE_COPY`]) for the
+    /// others, switching encoders between them as the list goes. Overlapping
+    /// ranges (the title's moves) go through a private staging buffer, as
+    /// Metal does not define overlapping copies. Hazard tracking orders the
+    /// encoders after the ones before them, as for value writes.
     fn copy_buffers(&mut self, shared: &Shared, copies: victory_metal_proto::BufferCopies<'_>) {
         if copies.is_empty() {
             return;
         }
+        let aligned = |c: &victory_metal_proto::BufferCopy| {
+            [c.src_offset, c.dst_offset, c.len]
+                .iter()
+                .all(|v| v.is_multiple_of(4))
+        };
+        let kernel = if copies.iter().any(|c| !aligned(&c)) {
+            match self.byte_copy(shared) {
+                Some(p) => Some(p),
+                None => return,
+            }
+        } else {
+            None
+        };
         // Staging for the overlapping ones, one buffer for the whole record.
         let staging_len = copies
             .iter()
@@ -437,13 +459,14 @@ impl Server {
         } else {
             None
         };
-        let Some(cb) = self.open_buffer(shared) else {
+        let Some(cb) = self.open_buffer(shared).cloned() else {
             return;
         };
-        let Some(blit) = cb.blitCommandEncoder() else {
-            shared.fail("no blit encoder for title copies");
-            return;
-        };
+        enum Enc {
+            Blit(Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>),
+            Compute(Encoder),
+        }
+        let mut enc: Option<Enc> = None;
         for c in copies.iter() {
             let (Some(src), Some(dst)) = (self.buffers.get(&c.src), self.buffers.get(&c.dst))
             else {
@@ -453,15 +476,11 @@ impl Server {
                 ));
                 continue;
             };
-            let aligned = [c.src_offset, c.dst_offset, c.len]
-                .iter()
-                .all(|v| v.is_multiple_of(4));
-            if !aligned
-                || c.src_offset + c.len > src.length() as u64
+            if c.src_offset + c.len > src.length() as u64
                 || c.dst_offset + c.len > dst.length() as u64
             {
                 shared.fail(&format!(
-                    "title copy of {} bytes {:#x} -> {:#x} outside its buffers or misaligned",
+                    "title copy of {} bytes {:#x} -> {:#x} outside its buffers",
                     c.len, c.src_offset, c.dst_offset
                 ));
                 continue;
@@ -469,38 +488,116 @@ impl Server {
             if c.len == 0 {
                 continue;
             }
-            // SAFETY: every range lies inside its buffer (checked above, and
-            // the staging buffer holds the longest overlapping copy) and is
-            // 4-byte aligned, as macOS blits require.
-            unsafe {
-                match (&staging, c.overlapping) {
-                    (Some(st), true) => {
+            // Through the staging buffer when the ranges may overlap.
+            let hops: Vec<(&Buffer, u64, &Buffer, u64)> = match (&staging, c.overlapping) {
+                (Some(st), true) => vec![(src, c.src_offset, st, 0), (st, 0, dst, c.dst_offset)],
+                _ => vec![(src, c.src_offset, dst, c.dst_offset)],
+            };
+            if aligned(&c) {
+                if !matches!(enc, Some(Enc::Blit(_))) {
+                    if let Some(Enc::Compute(e)) = enc.take() {
+                        e.endEncoding();
+                    }
+                    let Some(b) = cb.blitCommandEncoder() else {
+                        shared.fail("no blit encoder for title copies");
+                        return;
+                    };
+                    enc = Some(Enc::Blit(b));
+                }
+                let Some(Enc::Blit(blit)) = &enc else {
+                    unreachable!()
+                };
+                for (from, at, to, to_at) in hops {
+                    // SAFETY: both ranges lie inside their buffers (checked
+                    // above; the staging buffer holds the longest overlapping
+                    // copy) and are 4-byte aligned.
+                    unsafe {
                         blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                            src,
-                            c.src_offset as usize,
-                            st,
-                            0,
+                            from,
+                            at as usize,
+                            to,
+                            to_at as usize,
                             c.len as usize,
-                        );
-                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                            st,
-                            0,
-                            dst,
-                            c.dst_offset as usize,
-                            c.len as usize,
+                        )
+                    };
+                }
+            } else {
+                if !matches!(enc, Some(Enc::Compute(_))) {
+                    if let Some(Enc::Blit(b)) = enc.take() {
+                        b.endEncoding();
+                    }
+                    let Some(e) = cb.computeCommandEncoder() else {
+                        shared.fail("no compute encoder for title copies");
+                        return;
+                    };
+                    enc = Some(Enc::Compute(e));
+                }
+                let (Some(Enc::Compute(e)), Some(kernel)) = (&enc, &kernel) else {
+                    unreachable!()
+                };
+                e.setComputePipelineState(kernel);
+                for (k, (from, at, to, to_at)) in hops.into_iter().enumerate() {
+                    if k > 0 {
+                        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    }
+                    let params: [u64; 3] = [at, to_at, c.len];
+                    // SAFETY: live buffers bound at their start; the kernel
+                    // reads and writes `len` bytes from the offsets, inside
+                    // both (checked above); Metal copies the 24 bytes.
+                    unsafe {
+                        e.setBuffer_offset_atIndex(Some(from), 0, 0);
+                        e.setBuffer_offset_atIndex(Some(to), 0, 1);
+                        e.setBytes_length_atIndex(
+                            NonNull::from(&params).cast(),
+                            std::mem::size_of_val(&params),
+                            2,
                         );
                     }
-                    _ => blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                        src,
-                        c.src_offset as usize,
-                        dst,
-                        c.dst_offset as usize,
-                        c.len as usize,
-                    ),
+                    e.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize {
+                            width: c.len.div_ceil(256) as usize,
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 256,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
                 }
             }
         }
-        blit.endEncoding();
+        match enc {
+            Some(Enc::Blit(b)) => b.endEncoding(),
+            Some(Enc::Compute(e)) => e.endEncoding(),
+            None => {}
+        }
+    }
+
+    /// The byte-copy kernel, compiled from [`BYTE_COPY`] the first time
+    /// (Metal's own compiler, so no toolchain is needed).
+    fn byte_copy(&mut self, shared: &Shared) -> Option<Pipeline> {
+        if self.byte_copy.is_none() {
+            let made = self
+                .device
+                .newLibraryWithSource_options_error(&NSString::from_str(BYTE_COPY), None)
+                .map_err(|e| e.localizedDescription().to_string())
+                .and_then(|lib| {
+                    lib.newFunctionWithName(&NSString::from_str("victory_copy_bytes"))
+                        .ok_or_else(|| "no victory_copy_bytes".to_string())
+                })
+                .and_then(|f| {
+                    self.device
+                        .newComputePipelineStateWithFunction_error(&f)
+                        .map_err(|e| e.localizedDescription().to_string())
+                });
+            if let Err(e) = &made {
+                shared.fail(&format!("byte-copy kernel: {e}"));
+            }
+            self.byte_copy = Some(made.ok());
+        }
+        self.byte_copy.clone().flatten()
     }
 
     /// Commits the work so far as `fence` (`completed` reaches it when the GPU
@@ -939,6 +1036,23 @@ impl Server {
 }
 
 const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
+
+/// The kernel for title copies a blit cannot do (offsets or length not
+/// 4-byte multiples): one byte a thread, `len` bytes from `src + s` to
+/// `dst + d` (offsets as 64-bit values; copies under 4 GiB).
+const BYTE_COPY: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Copy { ulong src; ulong dst; ulong len; };
+kernel void victory_copy_bytes(device const uchar *src [[buffer(0)]],
+                               device uchar *dst [[buffer(1)]],
+                               constant Copy &c [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    if (ulong(i) < c.len) {
+        dst[c.dst + i] = src[c.src + i];
+    }
+}
+"#;
 
 /// Converts `job`'s DXIL and makes its compute pipeline.
 fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Made, String> {
