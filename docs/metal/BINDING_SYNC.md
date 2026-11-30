@@ -290,6 +290,7 @@ These are Rosetta numbers; arm64 is the same within noise. A GPU-written bottom-
   - Sampler id in `gpuVA`: linear filtering, red 0.250, correct.
   - Sampler id in `textureViewID`, or a null pointer: red 0.000, silently wrong.
   - So the native path has to make an `MTLSamplerState` (with `supportArgumentBuffers`) for each distinct static sampler, keep a small table per root signature, and write its address into the top-level AB.
+  - **Table order** (`run.sh samplers`): three static samplers declared s3, s5, s0, with s5 unused by the shader. The table is in **declaration order**, 24-byte entries: s3 reads entry 0 and s0 reads entry 2, and entry 1 stays reserved for the unused s5. It's the same when s5 is visible only to the vertex stage. So one table per root signature works for every stage: entry *i* is the root signature's static sampler *i*, whatever its register, visibility or use.
 
 ---
 

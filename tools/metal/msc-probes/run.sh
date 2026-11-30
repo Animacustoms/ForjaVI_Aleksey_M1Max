@@ -1,6 +1,6 @@
 #!/bin/bash
 # Probes 2 and 6 through the Metal Shader Converter that D3DMetal ships.
-# Usage: tools/metal/msc-probes/run.sh [typed] [stages]
+# Usage: tools/metal/msc-probes/run.sh [typed] [stages] [samplers]
 # Needs WINE (CrossOver's wine) or MSC_LIB + DXC_LIB, and VICTORY_HELPER_DXC (dxc-d3dmetal).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)

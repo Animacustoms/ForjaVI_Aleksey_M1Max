@@ -454,6 +454,86 @@ static void probe_stages(const char *dxil_dir) {
     }
 }
 
+// Static sampler order: which table entry each register reads, when the root
+// signature declares its static samplers out of register order and one is
+// unused. Entry i gets a linear sampler and the others point samplers; the
+// channel that reads 0.25 is the register that entry belongs to.
+static void probe_sampler_order(const char *dxil_dir) {
+    printf("\n== static sampler order: three static samplers declared s3, s5 (unused), s0; red reads s3, green s0\n");
+    uint32_t smp[3][13] = {
+        {0x15, 3, 3, 3, 0, 1, 8, 0, 0, 0x7f7fffff, 3, 0, VIS_PIXEL},
+        {0x15, 3, 3, 3, 0, 1, 8, 0, 0, 0x7f7fffff, 5, 0, VIS_PIXEL},
+        {0x15, 3, 3, 3, 0, 1, 8, 0, 0, 0x7f7fffff, 0, 0, VIS_PIXEL},
+    };
+    P root = make_root(NULL, 0, smp, 3, HEAP_DIRECT);
+    if (!root) { printf("   root signature refused\n"); return; }
+    print_root_locations(root);
+    ResourceLocation *sl = NULL;
+    size_t ns = 0;
+    NSData *sp = convert(read_file(dxil_dir, "ps_two_samplers.dxil"), STAGE_FRAGMENT, root, getenv("SHOW_REFLECTION") != NULL, &sl, &ns);
+    NSData *vs = convert(read_file(dxil_dir, "vs_uv.dxil"), STAGE_VERTEX, root, NO, NULL, NULL);
+    printf("   pixel stage: %s, %zu resource locations\n", sp ? "converted" : "refused", ns);
+    for (size_t i = 0; i < ns; i++) printf("      type %u space %u slot %u top-level offset %u\n", sl[i].type, sl[i].space, sl[i].slot, sl[i].top_level_offset);
+    if (!sp || !vs) { msc.root_signature_destroy(root); return; }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = function(vs);
+    d.fragmentFunction = function(sp);
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    NSError *e = nil;
+    id<MTLRenderPipelineState> rps = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!rps) { printf("   render pipeline: %s\n", e.localizedDescription.UTF8String); msc.root_signature_destroy(root); return; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:2 height:2 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    float texels[16] = {0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1};
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:texels bytesPerRow:32];
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:4 height:4 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+    id<MTLSamplerState> states[2];
+    for (int k = 0; k < 2; k++) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = k ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.supportArgumentBuffers = YES;
+        states[k] = [dev newSamplerStateWithDescriptor:sd];
+    }
+    id<MTLBuffer> heap = [dev newBufferWithLength:4 * sizeof(Entry) options:MTLResourceStorageModeShared];
+    ((Entry *)heap.contents)[0] = (Entry){0, tex.gpuResourceID._impl, 0};
+    for (int lin = 0; lin < 3; lin++) {
+        id<MTLBuffer> table = [dev newBufferWithLength:3 * sizeof(Entry) options:MTLResourceStorageModeShared];
+        Entry *t = table.contents;
+        for (int i = 0; i < 3; i++) t[i] = (Entry){states[i == lin].gpuResourceID._impl, 0, 0};
+        uint64_t tl[2] = {table.gpuAddress, 0};
+        uint32_t draw_args[16] = {3, 1, 0, 0};
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(9, 9, 9, 9);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:rps];
+        [re setFragmentBuffer:heap offset:0 atIndex:0];
+        [re setFragmentBytes:tl length:sizeof tl atIndex:2];
+        [re setVertexBytes:tl length:sizeof tl atIndex:2];
+        [re setVertexBytes:draw_args length:sizeof draw_args atIndex:4];
+        [re setVertexBytes:draw_args length:sizeof draw_args atIndex:5];
+        [re useResource:tex usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [re useResource:table usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        float px[4];
+        [rt getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
+        printf("   linear sampler in table entry %d: s3 (red) %.3f, s0 (green) %.3f%s\n", lin, px[0], px[1],
+               cb.status == MTLCommandBufferStatusCompleted ? "" : " (command buffer failed)");
+    }
+    msc.root_signature_destroy(root);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
@@ -465,6 +545,7 @@ int main(int argc, char **argv) {
         for (int i = all ? 0 : 1; i < (all ? 1 : argc); i++) {
             if (all || !strcmp(argv[i], "typed")) probe_typed(dir);
             if (all || !strcmp(argv[i], "stages")) probe_stages(dir);
+            if (all || !strcmp(argv[i], "samplers")) probe_sampler_order(dir);
         }
     }
     return 0;
