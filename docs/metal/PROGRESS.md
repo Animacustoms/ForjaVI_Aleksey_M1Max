@@ -207,6 +207,7 @@
 
 ## 30 Nov 2026 (native-submissions)
 - **Native draw lists, encode and validate** (RENDER_PATH.md, "Native draw lists"): `native::records` takes targets, clears and draws and cuts the render passes; the game records them behind `VICTORY_METAL_NATIVE_DRAWS=1|census` (off by default, nothing pushed); Wine test `native_draws` (9 cases, pixels) passes on an M5 Pro.
+- **Native mesh draws** (RENDER_PATH.md, item 2 of what still stops a list): mesh and amplification threadgroup sizes from the converter's reflection, kept per mesh pipeline on the Mac side; `DispatchMesh` and single indirect mesh dispatches recorded as native draws. Unit tests pass; the `native_draws` mesh cases are built but not run (no Wine here).
 - **Fixed on the Mac side:** draws bound heap, sampler and top-level buffers to the vertex stage only, and render encoders never made resident buffers resident. Test: `render_pass` case 15 (a pixel stage reading a resident buffer through the top-level buffer).
 - **Fixed in the recorder:** an indirect dispatch that was not one record (`max > 1` or a count buffer) left no op in a list that still counted as whole; it now stops the list (`INDIRECT`).
 - **Blockers found for whole draw lists, in order of size:** mesh threadgroup sizes on the Mac side, texture and sampler slots per bind (#29), render targets without a bridge texture. Not run on real game lists yet (no game in this session).
