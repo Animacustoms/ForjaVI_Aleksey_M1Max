@@ -515,6 +515,7 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -526,7 +527,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request);
+        let result = execute(&job.request, &mut input);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -984,7 +985,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1021,7 +1022,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1101,12 +1102,23 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(request: &Request, input: &'a mut Vec<u8>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
+    }
+    // Bound retained scratch per worker. Larger requests keep their existing
+    // temporary allocation and release it before the worker takes another job.
+    const KEEP: usize = 512 * 1024;
+    if size <= KEEP {
+        if size > input.capacity() {
+            input.reserve_exact(size - input.len());
+        }
+        input.resize(size, 0);
+        read_into(request, input)?;
+        return Ok(Cow::Borrowed(input));
     }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
@@ -1404,6 +1416,68 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
         assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+    }
+
+    #[test]
+    fn file_input_scratch_reuses_only_small_complete_reads() {
+        let bytes = pattern(512 * 1024 + 1);
+        let (_dir, file) = file_with(&bytes);
+        let mut out = [0u8; 1];
+        let mut scratch = Vec::new();
+        for (offset, size) in [(32, 4096), (64, 512)] {
+            let req = request(ZLIB, out.as_mut_ptr().cast(), 1, file, offset, size);
+            let source = read_source(&req, &mut scratch).expect("file read");
+            assert!(matches!(&source, Cow::Borrowed(_)));
+            assert_eq!(source.as_ref(), &bytes[offset as usize..offset as usize + size]);
+        }
+        let reused = scratch.as_ptr();
+        let oversized = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, bytes.len());
+        let source = read_source(&oversized, &mut scratch).expect("large file read");
+        assert!(matches!(&source, Cow::Owned(_)));
+        assert_eq!(source.as_ref(), bytes);
+        drop(source);
+        assert_eq!(scratch.as_ptr(), reused);
+
+        let short = request(ZLIB, out.as_mut_ptr().cast(), 1, file, bytes.len() as u64 - 2, 8);
+        assert!(read_source(&short, &mut scratch).is_err());
+        let valid = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 1, 8);
+        assert_eq!(read_source(&valid, &mut scratch).unwrap().as_ref(), &bytes[1..9]);
+    }
+
+    #[test]
+    #[ignore = "measures warm file-backed DirectStorage reads"]
+    fn benchmark_zlib_file_input() {
+        const REQUESTS: usize = 96;
+        let mut state = 0x88_2231u32;
+        let plain: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+        let (_dir, file) = file_with(&compressed);
+        let mut out = vec![0u8; plain.len()];
+        let job = request(
+            ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, compressed.len(),
+        );
+        let mut input = Vec::new();
+        for sample in 0..=7 {
+            for _ in 0..8 {
+                assert_eq!(execute(&job, &mut input), Ok(()));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..REQUESTS {
+                assert_eq!(execute(&job, &mut input), Ok(()));
+            }
+            let duration = start.elapsed();
+            assert_eq!(out, plain);
+            if sample > 0 {
+                eprintln!("dstorage-input sample={sample} requests={REQUESTS} wall_ns={}", duration.as_nanos());
+            }
+        }
     }
 
     #[test]
