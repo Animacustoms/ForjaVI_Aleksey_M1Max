@@ -1963,10 +1963,13 @@ extern "system" fn execute_indirect(
             count_masked(this);
         }
         hoist(this, kind);
+        crate::native_metal::census::indirect(kind, stride, max, address, counter);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
+        #[cfg(windows)]
+        crate::native_metal::census::indirect_other();
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",

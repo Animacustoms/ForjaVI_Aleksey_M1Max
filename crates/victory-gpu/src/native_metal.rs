@@ -1137,6 +1137,57 @@ pub(crate) mod census {
         }
     }
 
+    /// Indirect executions by kind (draw, indexed draw, dispatch, mesh
+    /// dispatch): calls, records at most (the max counts), calls with a
+    /// count buffer, calls whose records all lie in one registry buffer,
+    /// calls whose count does, calls whose stride is the record's own size
+    /// (Metal's indirect layouts are D3D12's for all four kinds).
+    static INDIRECT: [[AtomicU64; 6]; 4] = [const { [const { AtomicU64::new(0) }; 6] }; 4];
+    /// Executions of signatures of more than one argument, or of a kind
+    /// none of the four (VIctory runs none of them).
+    static INDIRECT_OTHER: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts an indirect execution of one-argument signature `kind` (PC
+    /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch).
+    pub(crate) fn indirect(kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64>) {
+        if !on() {
+            return;
+        }
+        let (k, size) = match kind {
+            0 => (0, 16),
+            1 => (1, 20),
+            2 => (2, 12),
+            10 => (3, 12),
+            _ => {
+                INDIRECT_OTHER.fetch_add(1, Relaxed);
+                return;
+            }
+        };
+        let c = &INDIRECT[k];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(u64::from(max), Relaxed);
+        let len = (u64::from(stride) * u64::from(max.max(1))) as usize;
+        if super::resolves(arguments as usize, len) {
+            c[3].fetch_add(1, Relaxed);
+        }
+        if let Some(at) = count {
+            c[2].fetch_add(1, Relaxed);
+            if super::resolves(at as usize, 4) {
+                c[4].fetch_add(1, Relaxed);
+            }
+        }
+        if stride == size || max <= 1 {
+            c[5].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Counts an indirect execution VIctory doesn't run (see [`INDIRECT_OTHER`]).
+    pub(crate) fn indirect_other() {
+        if on() {
+            INDIRECT_OTHER.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Draws (0) and dispatches (1) by what became of their host pipeline's
     /// native copy: made, refused, no copy.
     static BY_PIPELINE: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
@@ -1289,6 +1340,21 @@ pub(crate) mod census {
                 PASSES[0].load(Relaxed),
                 PASSES[1].load(Relaxed),
                 PASSES[2].load(Relaxed)
+            );
+            let i: Vec<Vec<u64>> = INDIRECT.iter().map(|k| k.iter().map(|c| c.load(Relaxed)).collect()).collect();
+            let kind = |n: &str, c: &[u64]| {
+                format!(
+                    "{n} {} calls ({} records at most, {} with a count, arguments in one registry buffer {}, count {}, stride the record's size {})",
+                    c[0], c[1], c[2], c[3], c[4], c[5]
+                )
+            };
+            tracing::info!(
+                "native Metal indirect executions: {}; {}; {}; {}; {} of other signatures",
+                kind("draws", &i[0]),
+                kind("indexed draws", &i[1]),
+                kind("dispatches", &i[2]),
+                kind("mesh dispatches", &i[3]),
+                INDIRECT_OTHER.load(Relaxed)
             );
             let p: Vec<u64> = PLAN.iter().map(|c| c.load(Relaxed)).collect();
             tracing::info!(
