@@ -145,7 +145,7 @@
   - It corrects D7: the section buffers are wired after first use.
   - It shows the residency-set remedy (see DECISIONS, D7 corrected).
 
-- **Xbox Series S mode (`VICTORY_SERIES_S=1`): the title shows a loading screen, then a black screen. Dropped for now.**
+- **Xbox Series S mode (`VICTORY_SERIES_S=1`): the black screen after the loading screen is fixed by Stefa008's PR #4 (overlay composite on by default for a Series S).** On Series S the picture is plane 1 under a 1080p overlay with the HUD; without the composite the window showed the overlay alone. The runs below were made before that fix.
   - Variants tried; none showed a picture after the loading screen:
 
     | Run | Setting | Frame | Picture |
@@ -157,7 +157,7 @@
 
   - What the logs show: the draws run (1,000–2,700 a frame, normal GPU time), and Series S has two presented planes: a 1920×1080 overlay (plane 0, empty) and the 3840×2160 picture (plane 1, which is shown).
   - So the world is rendered but arrives black in plane 1. Not found yet: the title's own upscaler on Series S (type 6) is the next suspect.
-  - Series S needs its own investigation (with frame capture); not now. Series X stays the default, and `VICTORY_RAY_SKIP=1` can be set there.
+  - Series X stays the default.
 
 - **Bind census (N22, Series X, ray skip on, prison cell, 178 ms, 5.61 fps):** how many draws and dispatches use a host pipeline whose native copy was made.
 
