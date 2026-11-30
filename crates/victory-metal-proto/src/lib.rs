@@ -1,0 +1,898 @@
+//! The command ring between `victory.exe` (a PE under Wine) and
+//! `victory-metal-host` (our x86_64 Mac dylib, loaded into the same Wine
+//! process with `DYLD_INSERT_LIBRARIES`); see `docs/metal/`.
+//!
+//! Both sides share one process, so the ring is ordinary memory the PE side
+//! allocates: a [`Header`] page followed by the ring bytes. The PE side writes
+//! commands and moves `head`; the Mac side executes them with Metal and
+//! moves `tail`. Completion is a fence value the Mac side stores in
+//! `completed`, so the PE side waits without any Wine call. No call ever
+//! crosses between the Win64 and SysV ABIs.
+//!
+//! Commands are 8-byte aligned records, `[op: u32][size: u32][payload]`,
+//! `size` counting the whole record. A record never wraps: when it does not
+//! fit before the end of the ring, an [`Op::Wrap`] record fills the rest and
+//! sends the reader back to the start (the ring size and every record are
+//! multiples of 8, so a wrap record always fits).
+//!
+//! Title memory is shared, not copied: [`Cmd::MakeBuffer`] wraps a title
+//! range in a `newBufferWithBytesNoCopy` buffer (M0 showed this is coherent
+//! over Wine's private memory and section views).
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub mod registry;
+
+#[cfg(windows)]
+mod client;
+#[cfg(windows)]
+pub use client::Client;
+
+/// `"VICTMTL1"`.
+pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
+/// Changes with any change to the layout or the commands.
+pub const VERSION: u32 = 4;
+/// Where the ring starts, from the header.
+pub const RING_OFFSET: usize = 4096;
+/// The ring's default size.
+pub const RING_BYTES: usize = 8 << 20;
+/// The environment variable naming the file the PE side writes the
+/// header's address to (a Unix path; Wine passes the environment through).
+pub const BOX_ENV: &str = "VICTORY_METAL_BOX";
+
+/// The page at the start of the shared memory.
+#[repr(C)]
+pub struct Header {
+    /// [`MAGIC`], written last by the PE side.
+    pub magic: AtomicU64,
+    /// [`VERSION`].
+    pub version: u32,
+    /// The ring's size in bytes, a multiple of 8.
+    pub ring_bytes: u32,
+    /// Bytes the PE side has written, ever (wraps included).
+    pub head: AtomicU64,
+    /// Bytes the Mac side has consumed, ever.
+    pub tail: AtomicU64,
+    /// The highest fence whose GPU work completed.
+    pub completed: AtomicU64,
+    /// The highest fence committed to the GPU.
+    pub submitted: AtomicU64,
+    /// Set to 1 by the Mac side once it serves the ring.
+    pub alive: AtomicU32,
+    /// Errors the Mac side met; the first one's text is in `error`.
+    pub errors: AtomicU32,
+    /// NUL-terminated.
+    pub error: [u8; 256],
+    /// The Metal device's name, NUL-terminated.
+    pub device: [u8; 64],
+}
+
+const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
+
+/// Record kinds.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Back to the start of the ring.
+    Wrap = 0,
+    MakeBuffer = 1,
+    FreeBuffer = 2,
+    MakeLibrary = 3,
+    MakeCompute = 4,
+    Dispatch = 5,
+    Commit = 6,
+    Barrier = 7,
+    Resident = 8,
+    MakeComputeDxil = 9,
+    AfterD3D = 10,
+    BeforeD3D = 11,
+}
+
+impl Op {
+    fn from_u32(v: u32) -> Option<Op> {
+        Some(match v {
+            0 => Op::Wrap,
+            1 => Op::MakeBuffer,
+            2 => Op::FreeBuffer,
+            3 => Op::MakeLibrary,
+            4 => Op::MakeCompute,
+            5 => Op::Dispatch,
+            6 => Op::Commit,
+            7 => Op::Barrier,
+            8 => Op::Resident,
+            9 => Op::MakeComputeDxil,
+            10 => Op::AfterD3D,
+            11 => Op::BeforeD3D,
+            _ => return None,
+        })
+    }
+}
+
+/// A buffer bound to a dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    /// From [`Cmd::MakeBuffer`].
+    pub buffer: u32,
+    /// The argument table index (`[[buffer(n)]]`).
+    pub index: u32,
+    pub offset: u64,
+}
+
+/// A root parameter of a DXIL shader's root signature, as D3D12 describes
+/// it (version 1.1; VIctory's host root signatures use no tables).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootParam {
+    /// D3D12's type: 1 constants, 2 CBV, 3 SRV, 4 UAV.
+    pub kind: u32,
+    pub register: u32,
+    pub space: u32,
+    /// Constants: their count of dwords; descriptors: their flags.
+    pub value: u32,
+    pub visibility: u32,
+}
+
+impl RootParam {
+    pub const CONSTANTS: u32 = 1;
+    pub const CBV: u32 = 2;
+    pub const SRV: u32 = 3;
+    pub const UAV: u32 = 4;
+}
+
+/// A decoded record.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cmd<'a> {
+    /// Wrap `len` bytes at `addr` (title memory) as buffer `id`, without a
+    /// copy. When `reply` is not 0, the buffer's GPU address (`u64`, 0 when it
+    /// could not be made) is stored there, PE memory, before `tail` passes the
+    /// record: argument buffers and heap entries the PE side writes need it.
+    MakeBuffer {
+        id: u32,
+        addr: u64,
+        len: u64,
+        reply: u64,
+    },
+    FreeBuffer {
+        id: u32,
+    },
+    /// A metallib, carried in the ring.
+    MakeLibrary {
+        id: u32,
+        bytes: &'a [u8],
+    },
+    /// A compute pipeline from `library`'s function `name`.
+    MakeCompute {
+        id: u32,
+        library: u32,
+        name: &'a str,
+    },
+    /// `bytes` are bound with `setBytes` at `bytes_index` (when not empty).
+    Dispatch {
+        pipeline: u32,
+        groups: [u32; 3],
+        threads: [u32; 3],
+        buffers: Bindings<'a>,
+        bytes_index: u32,
+        bytes: &'a [u8],
+    },
+    /// Ends the work so far; `completed` reaches `fence` when the GPU is done.
+    Commit {
+        fence: u64,
+    },
+    /// Orders buffer memory accesses before it against those after it, within
+    /// the open command buffer (D3D12's UAV and aliasing barriers). Metal
+    /// tracks hazards per buffer object, not per page, so dispatches through
+    /// buffers that overlap without being the same need this.
+    Barrier,
+    /// Adds buffer `id` to (or, `on` false, removes it from) the buffers made
+    /// resident in every encoder (`useResource`): buffers shaders reach only
+    /// through argument buffers (the descriptor heap's entries) need it. With
+    /// one canonical buffer per title mapping, the list stays short.
+    Resident {
+        id: u32,
+        on: bool,
+    },
+    /// Compute pipeline `id` from DXIL, converted on the Mac side by Metal
+    /// Shader Converter (macOS 26, Apple9; entry point `victory_main`) with
+    /// this root signature (`params`: 20 bytes each, `samplers`: D3D12's
+    /// static sampler descriptions, 52 bytes each). `reply` (PE memory, 0:
+    /// none) gets 1 when it is made, 2 when not.
+    MakeComputeDxil {
+        id: u32,
+        flags: u32,
+        params: &'a [u8],
+        samplers: &'a [u8],
+        dxil: &'a [u8],
+        reply: u64,
+    },
+    /// The work after this waits on the GPU for everything D3DMetal has
+    /// committed so far (its latest event signal; DECISIONS D10).
+    AfterD3D,
+    /// Commits the work so far as `fence` (as [`Cmd::Commit`]) and makes
+    /// D3DMetal's queue wait for it before its next commit. `reply` (PE
+    /// memory) gets 1 once that wait is queued, 2 when no D3DMetal queue is
+    /// known: the PE side submits to D3D12 only after the answer.
+    BeforeD3D {
+        fence: u64,
+        reply: u64,
+    },
+}
+
+/// The root parameters of a [`Cmd::MakeComputeDxil`], as stored.
+pub fn root_params(b: &[u8]) -> impl Iterator<Item = RootParam> + '_ {
+    b.as_chunks::<20>().0.iter().map(|c| RootParam {
+        kind: u32_at(c, 0),
+        register: u32_at(c, 4),
+        space: u32_at(c, 8),
+        value: u32_at(c, 12),
+        visibility: u32_at(c, 16),
+    })
+}
+
+/// The bindings of a [`Cmd::Dispatch`], as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bindings<'a>(&'a [u8]);
+
+impl<'a> Bindings<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len() / 16
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = Binding> + 'a {
+        self.0.as_chunks::<16>().0.iter().map(|c| Binding {
+            buffer: u32_at(c, 0),
+            index: u32_at(c, 4),
+            offset: u64_at(c, 8),
+        })
+    }
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+const fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// One command, encoded (without the 8-byte record header).
+pub struct Record {
+    op: u32,
+    bytes: Vec<u8>,
+}
+
+impl Record {
+    fn new(op: Op) -> Record {
+        Record {
+            op: op as u32,
+            bytes: Vec::with_capacity(64),
+        }
+    }
+    fn u32(mut self, v: u32) -> Self {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u64(mut self, v: u64) -> Self {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn raw(mut self, v: &[u8]) -> Self {
+        self.bytes.extend_from_slice(v);
+        self
+    }
+    /// The record's full size, header and padding included.
+    pub fn size(&self) -> usize {
+        8 + align8(self.bytes.len())
+    }
+
+    pub fn make_buffer(id: u32, addr: u64, len: u64) -> Record {
+        Record::make_buffer_reply(id, addr, len, 0)
+    }
+    pub fn make_buffer_reply(id: u32, addr: u64, len: u64, reply: u64) -> Record {
+        Record::new(Op::MakeBuffer)
+            .u32(id)
+            .u32(0)
+            .u64(addr)
+            .u64(len)
+            .u64(reply)
+    }
+    pub fn make_compute_dxil(
+        id: u32,
+        flags: u32,
+        params: &[RootParam],
+        samplers: &[[u32; 13]],
+        dxil: &[u8],
+        reply: u64,
+    ) -> Record {
+        let mut r = Record::new(Op::MakeComputeDxil)
+            .u32(id)
+            .u32(flags)
+            .u32(params.len() as u32)
+            .u32(samplers.len() as u32)
+            .u32(dxil.len() as u32)
+            .u32(0)
+            .u64(reply);
+        for p in params {
+            r = r
+                .u32(p.kind)
+                .u32(p.register)
+                .u32(p.space)
+                .u32(p.value)
+                .u32(p.visibility);
+        }
+        for s in samplers {
+            for &w in s {
+                r = r.u32(w);
+            }
+        }
+        r.raw(dxil)
+    }
+    pub fn resident(id: u32, on: bool) -> Record {
+        Record::new(Op::Resident).u32(id).u32(on as u32)
+    }
+    pub fn free_buffer(id: u32) -> Record {
+        Record::new(Op::FreeBuffer).u32(id)
+    }
+    pub fn make_library(id: u32, metallib: &[u8]) -> Record {
+        Record::new(Op::MakeLibrary)
+            .u32(id)
+            .u32(metallib.len() as u32)
+            .raw(metallib)
+    }
+    pub fn make_compute(id: u32, library: u32, name: &str) -> Record {
+        Record::new(Op::MakeCompute)
+            .u32(id)
+            .u32(library)
+            .u32(name.len() as u32)
+            .raw(name.as_bytes())
+    }
+    pub fn dispatch(
+        pipeline: u32,
+        groups: [u32; 3],
+        threads: [u32; 3],
+        buffers: &[Binding],
+        bytes_index: u32,
+        bytes: &[u8],
+    ) -> Record {
+        let mut r = Record::new(Op::Dispatch).u32(pipeline);
+        for v in groups.into_iter().chain(threads) {
+            r = r.u32(v);
+        }
+        r = r
+            .u32(buffers.len() as u32)
+            .u32(bytes_index)
+            .u32(bytes.len() as u32)
+            .u32(0);
+        for b in buffers {
+            r = r.u32(b.buffer).u32(b.index).u64(b.offset);
+        }
+        r.raw(bytes)
+    }
+    pub fn commit(fence: u64) -> Record {
+        Record::new(Op::Commit).u64(fence)
+    }
+    pub fn after_d3d() -> Record {
+        Record::new(Op::AfterD3D)
+    }
+    pub fn before_d3d(fence: u64, reply: u64) -> Record {
+        Record::new(Op::BeforeD3D).u64(fence).u64(reply)
+    }
+    pub fn barrier() -> Record {
+        Record::new(Op::Barrier)
+    }
+}
+
+/// Why a record did not decode.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    BadSize(u32),
+    BadOp(u32),
+    Short(Op),
+}
+
+/// Decodes the record at the start of `rec`: the command (`None` for
+/// [`Op::Wrap`]) and the record's size.
+pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
+    if rec.len() < 8 {
+        return Err(DecodeError::BadSize(rec.len() as u32));
+    }
+    let (op, size) = (u32_at(rec, 0), u32_at(rec, 4));
+    if size < 8 || !size.is_multiple_of(8) || size as usize > rec.len() {
+        return Err(DecodeError::BadSize(size));
+    }
+    let op = Op::from_u32(op).ok_or(DecodeError::BadOp(op))?;
+    let p = &rec[8..size as usize];
+    let need = |n: usize| {
+        if p.len() >= n {
+            Ok(())
+        } else {
+            Err(DecodeError::Short(op))
+        }
+    };
+    let cmd = match op {
+        Op::Wrap => None,
+        Op::MakeBuffer => {
+            need(32)?;
+            Some(Cmd::MakeBuffer {
+                id: u32_at(p, 0),
+                addr: u64_at(p, 8),
+                len: u64_at(p, 16),
+                reply: u64_at(p, 24),
+            })
+        }
+        Op::FreeBuffer => {
+            need(4)?;
+            Some(Cmd::FreeBuffer { id: u32_at(p, 0) })
+        }
+        Op::MakeLibrary => {
+            need(8)?;
+            let n = u32_at(p, 4) as usize;
+            need(8 + n)?;
+            Some(Cmd::MakeLibrary {
+                id: u32_at(p, 0),
+                bytes: &p[8..8 + n],
+            })
+        }
+        Op::MakeCompute => {
+            need(12)?;
+            let n = u32_at(p, 8) as usize;
+            need(12 + n)?;
+            let name = std::str::from_utf8(&p[12..12 + n]).map_err(|_| DecodeError::Short(op))?;
+            Some(Cmd::MakeCompute {
+                id: u32_at(p, 0),
+                library: u32_at(p, 4),
+                name,
+            })
+        }
+        Op::Dispatch => {
+            need(44)?;
+            let g = |i: usize| u32_at(p, 4 + 4 * i);
+            let (nbuf, bytes_index, nbytes) = (
+                u32_at(p, 28) as usize,
+                u32_at(p, 32),
+                u32_at(p, 36) as usize,
+            );
+            need(44 + 16 * nbuf + nbytes)?;
+            let b = 44 + 16 * nbuf;
+            Some(Cmd::Dispatch {
+                pipeline: u32_at(p, 0),
+                groups: [g(0), g(1), g(2)],
+                threads: [g(3), g(4), g(5)],
+                buffers: Bindings(&p[44..b]),
+                bytes_index,
+                bytes: &p[b..b + nbytes],
+            })
+        }
+        Op::Commit => {
+            need(8)?;
+            Some(Cmd::Commit {
+                fence: u64_at(p, 0),
+            })
+        }
+        Op::Barrier => Some(Cmd::Barrier),
+        Op::MakeComputeDxil => {
+            need(32)?;
+            let (np, ns, nd) = (
+                u32_at(p, 8) as usize,
+                u32_at(p, 12) as usize,
+                u32_at(p, 16) as usize,
+            );
+            let (a, b) = (32 + 20 * np, 32 + 20 * np + 52 * ns);
+            need(b + nd)?;
+            Some(Cmd::MakeComputeDxil {
+                id: u32_at(p, 0),
+                flags: u32_at(p, 4),
+                params: &p[32..a],
+                samplers: &p[a..b],
+                dxil: &p[b..b + nd],
+                reply: u64_at(p, 24),
+            })
+        }
+        Op::AfterD3D => Some(Cmd::AfterD3D),
+        Op::BeforeD3D => {
+            need(16)?;
+            Some(Cmd::BeforeD3D {
+                fence: u64_at(p, 0),
+                reply: u64_at(p, 8),
+            })
+        }
+        Op::Resident => {
+            need(8)?;
+            Some(Cmd::Resident {
+                id: u32_at(p, 0),
+                on: u32_at(p, 4) != 0,
+            })
+        }
+    };
+    Ok((cmd, size as usize))
+}
+
+/// A view of the shared memory: a header and its ring. One producer (the
+/// PE side) and one consumer (the Mac side).
+pub struct Shared {
+    base: *mut u8,
+}
+
+// SAFETY: the header is only touched through atomics (and through `fail`'s
+// first-writer rule); ring bytes follow the single-producer, single-consumer
+// discipline of `push`, `peek` and `consumed`.
+unsafe impl Send for Shared {}
+
+impl Shared {
+    /// # Safety
+    /// `base` points at `RING_OFFSET + ring_bytes` bytes laid out as here,
+    /// 8-aligned, that stay mapped for the view's life.
+    pub unsafe fn new(base: *mut u8) -> Shared {
+        Shared { base }
+    }
+    /// Lays out a new header over zeroed memory.
+    ///
+    /// # Safety
+    /// As [`Shared::new`], and the memory is zeroed and not yet shared.
+    pub unsafe fn init(base: *mut u8, ring_bytes: usize) -> Shared {
+        assert!(ring_bytes.is_multiple_of(8) && ring_bytes <= u32::MAX as usize);
+        // SAFETY: the caller hands over unshared, zeroed memory of this size.
+        unsafe {
+            let h = base as *mut Header;
+            (*h).version = VERSION;
+            (*h).ring_bytes = ring_bytes as u32;
+        }
+        let s = Shared { base };
+        s.header().magic.store(MAGIC, Ordering::Release);
+        s
+    }
+    pub fn header(&self) -> &Header {
+        // SAFETY: `new`'s contract.
+        unsafe { &*(self.base as *const Header) }
+    }
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+    fn ring(&self) -> *mut u8 {
+        // SAFETY: the ring follows the header page.
+        unsafe { self.base.add(RING_OFFSET) }
+    }
+    fn size(&self) -> usize {
+        self.header().ring_bytes as usize
+    }
+
+    /// Producer: writes `rec`, calling `idle` while the consumer is behind.
+    /// Panics on a record larger than half the ring.
+    pub fn push(&self, rec: &Record, mut idle: impl FnMut()) {
+        let (size, ring) = (rec.size(), self.size());
+        assert!(size <= ring / 2, "metal ring record of {size} bytes");
+        let h = self.header();
+        let mut head = h.head.load(Ordering::Relaxed);
+        let at = head as usize % ring;
+        let wrap = if ring - at < size { ring - at } else { 0 };
+        while head + (wrap + size) as u64 - h.tail.load(Ordering::Acquire) > ring as u64 {
+            idle();
+        }
+        if wrap != 0 {
+            // SAFETY: `at` is 8-aligned, at least 8 bytes remain before the
+            // end, and the consumer is past them (checked above).
+            unsafe { write_header(self.ring().add(at), Op::Wrap as u32, wrap as u32) };
+            head += wrap as u64;
+        }
+        let at = head as usize % ring;
+        // SAFETY: the space from `at` is free (checked above) and does not run
+        // past the ring's end.
+        unsafe {
+            let p = self.ring().add(at);
+            write_header(p, rec.op, size as u32);
+            std::ptr::copy_nonoverlapping(rec.bytes.as_ptr(), p.add(8), rec.bytes.len());
+        }
+        h.head.store(head + size as u64, Ordering::Release);
+    }
+
+    /// Consumer: the bytes from the next record on, if any; release them
+    /// with [`Shared::consumed`].
+    pub fn peek(&self) -> Option<&[u8]> {
+        let h = self.header();
+        let (tail, head) = (
+            h.tail.load(Ordering::Relaxed),
+            h.head.load(Ordering::Acquire),
+        );
+        if tail == head {
+            return None;
+        }
+        let ring = self.size();
+        let at = tail as usize % ring;
+        let len = (ring - at).min((head - tail) as usize);
+        // SAFETY: the producer published every byte below `head` (Acquire
+        // above) and does not touch them until `tail` passes them.
+        Some(unsafe { std::slice::from_raw_parts(self.ring().add(at), len) })
+    }
+    /// Consumer: releases `size` bytes.
+    pub fn consumed(&self, size: usize) {
+        let h = self.header();
+        h.tail.store(
+            h.tail.load(Ordering::Relaxed) + size as u64,
+            Ordering::Release,
+        );
+    }
+
+    /// Records an error; the first one's text is kept.
+    pub fn fail(&self, text: &str) {
+        let h = self.header();
+        if h.errors.fetch_add(1, Ordering::AcqRel) == 0 {
+            // SAFETY: only the first failing call writes the text, and readers
+            // look at it only after seeing `errors` != 0... which can race with
+            // this write; `error` is diagnostic text, so a torn read is harmless.
+            unsafe {
+                let e = h.error.as_ptr() as *mut u8;
+                let n = text.len().min(255);
+                std::ptr::copy_nonoverlapping(text.as_ptr(), e, n);
+                *e.add(n) = 0;
+            }
+        }
+    }
+    /// The first error's text.
+    pub fn error(&self) -> Option<String> {
+        let h = self.header();
+        (h.errors.load(Ordering::Acquire) != 0).then(|| c_text(&h.error))
+    }
+    /// Mac side: the device name.
+    pub fn set_device(&self, name: &str) {
+        // SAFETY: written once, before `alive` is set (Release), and read after it.
+        unsafe {
+            let d = self.header().device.as_ptr() as *mut u8;
+            let n = name.len().min(63);
+            std::ptr::copy_nonoverlapping(name.as_ptr(), d, n);
+            *d.add(n) = 0;
+        }
+    }
+    pub fn device(&self) -> String {
+        c_text(&self.header().device)
+    }
+}
+
+/// # Safety
+/// `p` is 8-aligned with 8 writable bytes.
+unsafe fn write_header(p: *mut u8, op: u32, size: u32) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        (p as *mut u32).write(op);
+        (p.add(4) as *mut u32).write(size);
+    }
+}
+
+/// The text before the first NUL.
+pub fn c_text(b: &[u8]) -> String {
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(ring: usize) -> (Vec<u64>, usize) {
+        let mut mem = vec![0u64; (RING_OFFSET + ring) / 8];
+        let base = mem.as_mut_ptr() as usize;
+        // SAFETY: `mem` is zeroed and large enough; callers keep it alive.
+        unsafe { Shared::init(base as *mut u8, ring) };
+        (mem, base)
+    }
+
+    fn view(base: usize) -> Shared {
+        // SAFETY: `base` comes from `shared`, whose memory the test keeps alive.
+        unsafe { Shared::new(base as *mut u8) }
+    }
+
+    fn drain(s: &Shared, mut f: impl FnMut(Cmd<'_>)) {
+        while let Some(rec) = s.peek() {
+            let (cmd, size) = decode(rec).unwrap();
+            if let Some(c) = cmd {
+                f(c);
+            }
+            s.consumed(size);
+        }
+    }
+
+    #[test]
+    fn every_command_round_trips() {
+        let (_mem, base) = shared(1 << 16);
+        let s = view(base);
+        let binds = [
+            Binding {
+                buffer: 3,
+                index: 0,
+                offset: 64,
+            },
+            Binding {
+                buffer: 4,
+                index: 7,
+                offset: 1 << 40,
+            },
+        ];
+        s.push(&Record::make_buffer(1, 0x1234_5000, 1 << 20), || {});
+        s.push(&Record::free_buffer(9), || {});
+        s.push(&Record::make_library(2, &[1, 2, 3, 4, 5]), || {});
+        s.push(&Record::make_compute(5, 2, "main0"), || {});
+        s.push(
+            &Record::dispatch(5, [4, 2, 1], [64, 1, 1], &binds, 2, &[7, 7, 7]),
+            || {},
+        );
+        s.push(&Record::commit(42), || {});
+        s.push(&Record::barrier(), || {});
+        s.push(&Record::resident(3, true), || {});
+        s.push(&Record::make_buffer_reply(4, 0x8000, 64, 0x9000), || {});
+        let rp = [
+            RootParam {
+                kind: 1,
+                register: 0,
+                space: 0,
+                value: 4,
+                visibility: 0,
+            },
+            RootParam {
+                kind: 4,
+                register: 1,
+                space: 2,
+                value: 2,
+                visibility: 0,
+            },
+        ];
+        s.push(
+            &Record::make_compute_dxil(7, 3072, &rp, &[[9; 13]], &[1, 2, 3], 0xa000),
+            || {},
+        );
+        s.push(&Record::after_d3d(), || {});
+        s.push(&Record::before_d3d(77, 0xb000), || {});
+        let mut n = 0;
+        drain(&s, |c| {
+            match (n, c) {
+                (
+                    0,
+                    Cmd::MakeBuffer {
+                        id: 1,
+                        addr: 0x1234_5000,
+                        len,
+                        reply: 0,
+                    },
+                ) => assert_eq!(len, 1 << 20),
+                (1, Cmd::FreeBuffer { id: 9 }) => {}
+                (2, Cmd::MakeLibrary { id: 2, bytes }) => assert_eq!(bytes, [1, 2, 3, 4, 5]),
+                (
+                    3,
+                    Cmd::MakeCompute {
+                        id: 5,
+                        library: 2,
+                        name,
+                    },
+                ) => assert_eq!(name, "main0"),
+                (
+                    4,
+                    Cmd::Dispatch {
+                        pipeline: 5,
+                        groups,
+                        threads,
+                        buffers,
+                        bytes_index: 2,
+                        bytes,
+                    },
+                ) => {
+                    assert_eq!(
+                        (groups, threads, bytes),
+                        ([4, 2, 1], [64, 1, 1], &[7u8, 7, 7][..])
+                    );
+                    assert_eq!(buffers.iter().collect::<Vec<_>>(), binds);
+                }
+                (5, Cmd::Commit { fence: 42 }) => {}
+                (6, Cmd::Barrier) => {}
+                (7, Cmd::Resident { id: 3, on: true }) => {}
+                (
+                    8,
+                    Cmd::MakeBuffer {
+                        id: 4,
+                        addr: 0x8000,
+                        len: 64,
+                        reply: 0x9000,
+                    },
+                ) => {}
+                (
+                    9,
+                    Cmd::MakeComputeDxil {
+                        id: 7,
+                        flags: 3072,
+                        params,
+                        samplers,
+                        dxil,
+                        reply: 0xa000,
+                    },
+                ) => {
+                    assert_eq!(root_params(params).collect::<Vec<_>>(), rp);
+                    assert_eq!(
+                        (samplers.len(), samplers[0], dxil),
+                        (52, 9, &[1u8, 2, 3][..])
+                    );
+                }
+                (10, Cmd::AfterD3D) => {}
+                (
+                    11,
+                    Cmd::BeforeD3D {
+                        fence: 77,
+                        reply: 0xb000,
+                    },
+                ) => {}
+                (n, c) => panic!("record {n}: {c:?}"),
+            }
+            n += 1;
+        });
+        assert_eq!(n, 12);
+    }
+
+    /// Many records of varying size through a small ring: wraps land at every
+    /// offset, and the producer waits for the consumer.
+    #[test]
+    fn wraps_and_waits_across_threads() {
+        let (_mem, base) = shared(4096);
+        const N: u64 = 30_000;
+        let consumer = std::thread::spawn(move || {
+            let s = view(base);
+            let (mut commits, mut libraries) = (0u64, 0u64);
+            while commits + libraries < N {
+                drain(&s, |c| match c {
+                    Cmd::Commit { fence } => {
+                        assert_eq!(fence, commits);
+                        commits += 1;
+                    }
+                    Cmd::MakeLibrary { id, bytes } => {
+                        assert_eq!(bytes.len(), id as usize % 200);
+                        assert!(bytes.iter().all(|&b| b == id as u8));
+                        libraries += 1;
+                    }
+                    c => panic!("{c:?}"),
+                });
+                std::thread::yield_now();
+            }
+        });
+        let s = view(base);
+        let mut fence = 0;
+        for i in 0..N {
+            if i % 3 == 0 {
+                s.push(
+                    &Record::make_library(i as u32, &vec![i as u8; (i % 200) as usize]),
+                    std::thread::yield_now,
+                );
+            } else {
+                s.push(&Record::commit(fence), std::thread::yield_now);
+                fence += 1;
+            }
+        }
+        consumer.join().unwrap();
+        assert_eq!(
+            s.header().head.load(Ordering::Acquire),
+            s.header().tail.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_records() {
+        assert_eq!(decode(&[0; 4]), Err(DecodeError::BadSize(4)));
+        let mut rec = [0u8; 16];
+        rec[0] = 99;
+        rec[4] = 16;
+        assert_eq!(decode(&rec), Err(DecodeError::BadOp(99)));
+        rec[0] = Op::MakeBuffer as u8;
+        assert_eq!(decode(&rec), Err(DecodeError::Short(Op::MakeBuffer)));
+        rec[4] = 12;
+        assert_eq!(decode(&rec), Err(DecodeError::BadSize(12)));
+    }
+
+    #[test]
+    fn errors_keep_the_first_text() {
+        let (_mem, base) = shared(4096);
+        let s = view(base);
+        assert_eq!(s.error(), None);
+        s.fail("first");
+        s.fail("second");
+        assert_eq!(s.error().as_deref(), Some("first"));
+        assert_eq!(s.header().errors.load(Ordering::Relaxed), 2);
+    }
+}

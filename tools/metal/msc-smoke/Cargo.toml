@@ -1,0 +1,11 @@
+[package]
+name = "msc-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Emits one GFX10 compute program as DXIL with victory-shader, converts it with Metal Shader Converter under our host root signature, and describes the top-level argument buffer for the PE-side test (crates/victory-metal-proto/examples/msc_smoke.rs)."
+
+[dependencies]
+victory-shader = { path = "../../../crates/victory-shader" }
+
+[workspace]

@@ -1,0 +1,645 @@
+//! Finding the ring, and serving it with Metal.
+
+use block2::RcBlock;
+use dispatch2::DispatchData;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLLibrary, MTLResource,
+    MTLResourceOptions, MTLResourceUsage, MTLSharedEvent, MTLSize,
+};
+use std::collections::{HashMap, HashSet};
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use victory_metal_proto::{
+    BOX_ENV, Cmd, Header, MAGIC, RING_OFFSET, Shared, VERSION, decode, root_params,
+};
+
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
+
+pub extern "C" fn start() {
+    // The queue hooks (`spy`): with the bridge (it orders against D3DMetal
+    // through them) or for the counts alone.
+    let hooks = std::env::var_os(BOX_ENV).is_some()
+        || std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1");
+    if hooks
+        && !std::env::args()
+            .next()
+            .is_some_and(|a| a.contains("wineserver"))
+    {
+        // Early, before D3DMetal makes its queues: a command buffer of our
+        // own shows the class to watch.
+        let _ = std::thread::Builder::new()
+            .name("victory-metal-spy-init".into())
+            .spawn(|| {
+                objc2::rc::autoreleasepool(|_| {
+                    let Some(device) = MTLCreateSystemDefaultDevice() else {
+                        return;
+                    };
+                    let Some(queue) = device.newCommandQueue() else {
+                        return;
+                    };
+                    if let Some(cb) = queue.commandBuffer() {
+                        crate::spy::install(
+                            objc2::rc::Retained::as_ptr(&cb) as *mut std::ffi::c_void
+                        );
+                    }
+                    if let Some(q4) = device.newMTL4CommandQueue() {
+                        crate::spy::install_queues(
+                            objc2::rc::Retained::as_ptr(&q4) as *mut std::ffi::c_void,
+                            objc2::rc::Retained::as_ptr(&queue) as *mut std::ffi::c_void,
+                        );
+                    }
+                });
+            });
+    }
+    let Some(path) = std::env::var_os(BOX_ENV) else {
+        return;
+    };
+    // Wine's server and helper tools inherit the variable too; they never
+    // write a matching box, but the server need not even look.
+    if std::env::args()
+        .next()
+        .is_some_and(|a| a.contains("wineserver"))
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("victory-metal".into())
+        .spawn(move || watch(path.into()));
+}
+
+/// Waits (up to an hour) for the box file, then serves the ring it names.
+fn watch(path: std::path::PathBuf) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3600) {
+        if let Some(base) = std::fs::read_to_string(&path).ok().and_then(|t| claim(&t)) {
+            let _ = std::fs::rename(&path, path.with_extension("claimed"));
+            // SAFETY: `claim` checked that `base` is readable and starts with
+            // our header; the PE side keeps the memory for the process's life.
+            serve(unsafe { Shared::new(base) });
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
+}
+
+/// The header's address, when the box names one in this process.
+fn claim(text: &str) -> Option<*mut u8> {
+    let mut words = text.split_whitespace();
+    let addr = u64::from_str_radix(words.next()?, 16).ok()?;
+    if u64::from_str_radix(words.next()?, 16).ok()? != MAGIC || addr % 4096 != 0 {
+        return None;
+    }
+    // Every Wine process sees the same file; only the writer has this header
+    // at this address. Read it through the kernel, so another process's
+    // unmapped address fails instead of faulting.
+    let mut head = [0u64; 2];
+    let mut got = 0u64;
+    // SAFETY: reads into `head`, which is 16 bytes.
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            mach_task_self_,
+            addr,
+            16,
+            head.as_mut_ptr() as u64,
+            &mut got,
+        )
+    };
+    (kr == 0 && got == 16 && head[0] == MAGIC && head[1] as u32 == VERSION)
+        .then_some(addr as *mut u8)
+}
+
+/// Executes commands until the process ends.
+fn serve(shared: Shared) {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        shared.fail("no Metal device");
+        return;
+    };
+    let Some(queue) = device.newCommandQueue() else {
+        shared.fail("no command queue");
+        return;
+    };
+    shared.set_device(&device.name().to_string());
+    let mut s = Server {
+        device,
+        queue,
+        base: shared.base() as usize,
+        buffers: HashMap::new(),
+        libraries: HashMap::new(),
+        pipelines: HashMap::new(),
+        open: None,
+        event: match device_event(&shared) {
+            Some(e) => e,
+            None => return,
+        },
+        barrier: match std::env::var("VICTORY_METAL_BARRIER").as_deref() {
+            Ok("encoder") => BarrierKind::Encoder,
+            Ok("concurrent") => BarrierKind::Concurrent,
+            _ => BarrierKind::Scope,
+        },
+        resident: Vec::new(),
+        untracked: std::env::var("VICTORY_METAL_UNTRACKED").is_ok_and(|v| v == "1"),
+        jobs: None,
+        done: None,
+        pending: HashSet::new(),
+    };
+    shared.header().alive.store(1, Ordering::Release);
+    let mut idle = 0u32;
+    loop {
+        s.collect(&shared, false);
+        let Some(rec) = shared.peek() else {
+            // Spin briefly (a submission often follows), then nap.
+            idle += 1;
+            if idle < 20_000 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            continue;
+        };
+        idle = 0;
+        match decode(rec) {
+            Ok((cmd, size)) => {
+                if let Some(cmd) = cmd {
+                    objc2::rc::autoreleasepool(|_| s.run(&shared, cmd));
+                }
+                shared.consumed(size);
+            }
+            Err(e) => {
+                shared.fail(&format!(
+                    "bad record at {}: {e:?}",
+                    shared.header().tail.load(Ordering::Relaxed)
+                ));
+                return;
+            }
+        }
+    }
+}
+
+struct Server {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    base: usize,
+    buffers: HashMap<u32, Buffer>,
+    libraries: HashMap<u32, Library>,
+    pipelines: HashMap<u32, Pipeline>,
+    /// The command buffer being recorded, with its compute encoder.
+    open: Option<(CommandBuffer, Option<Encoder>)>,
+    /// Ours, which D3DMetal's queue waits for ([`Cmd::BeforeD3D`]).
+    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    barrier: BarrierKind,
+    /// Buffers made resident in every encoder ([`Cmd::Resident`]).
+    resident: Vec<u32>,
+    /// Buffers made untracked (`VICTORY_METAL_UNTRACKED=1`; being measured).
+    untracked: bool,
+    /// DXIL conversions, off this thread ([`Server::convert`]).
+    jobs: Option<mpsc::Sender<(Job, u64)>>,
+    done: Option<mpsc::Receiver<SendBox<Done>>>,
+    /// Pipelines being converted.
+    pending: HashSet<u32>,
+}
+
+/// A compute pipeline to convert from DXIL and make.
+struct Job {
+    id: u32,
+    flags: u32,
+    params: Vec<u8>,
+    samplers: Vec<u8>,
+    dxil: Vec<u8>,
+}
+
+/// A conversion's result.
+struct Done(u32, Result<Pipeline, String>);
+
+/// What crosses to and from the conversion threads.
+struct SendBox<T>(T);
+// SAFETY: Metal devices and pipeline states may be used from any thread.
+unsafe impl<T> Send for SendBox<T> {}
+
+/// Threads converting DXIL: Metal Shader Converter takes about 45 ms a
+/// shader (DECISIONS D8), and the title makes thousands at once, which on
+/// the ring's thread would fill the ring and stall the title.
+const CONVERTERS: usize = 4;
+
+/// How [`Cmd::Barrier`] is carried out (`VICTORY_METAL_BARRIER`; being measured).
+#[derive(Clone, Copy, Debug)]
+enum BarrierKind {
+    /// `memoryBarrierWithScope` in a serial encoder.
+    Scope,
+    /// The same in a concurrent encoder.
+    Concurrent,
+    /// End the encoder and start another.
+    Encoder,
+}
+
+/// Our shared event, recording a failure when there is none.
+fn device_event(shared: &Shared) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+    let e = MTLCreateSystemDefaultDevice().and_then(|d| d.newSharedEvent());
+    if e.is_none() {
+        shared.fail("no shared event");
+    }
+    e
+}
+
+/// An `AfterD3D` arrived before D3DMetal signalled anything (nothing to wait for).
+static AFTER_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Server {
+    /// The open command buffer, opened when there is none; its encoder ended.
+    fn open_buffer(&mut self, shared: &Shared) -> Option<&CommandBuffer> {
+        if let Some((_, enc)) = &mut self.open
+            && let Some(e) = enc.take()
+        {
+            e.endEncoding();
+        }
+        if self.open.is_none() {
+            let Some(cb) = self.queue.commandBuffer() else {
+                shared.fail("no command buffer");
+                return None;
+            };
+            self.open = Some((cb, None));
+        }
+        self.open.as_ref().map(|(cb, _)| cb)
+    }
+
+    /// An open command buffer with a compute encoder; false if Metal made none.
+    fn open_encoder(&mut self, shared: &Shared) -> bool {
+        if self.open.is_none() {
+            let Some(cb) = self.queue.commandBuffer() else {
+                shared.fail("no command buffer");
+                return false;
+            };
+            self.open = Some((cb, None));
+        }
+        if let Some((cb, None)) = &self.open {
+            let Some(enc) = self.encoder(cb) else {
+                shared.fail("no compute encoder");
+                return false;
+            };
+            if let Some((_, e)) = &mut self.open {
+                *e = Some(enc);
+            }
+        }
+        true
+    }
+
+    /// Commits the work so far as `fence` (`completed` reaches it when the GPU
+    /// is done); with `signal`, our event reaches it too.
+    fn commit(&mut self, shared: &Shared, fence: u64, signal: bool) {
+        let cb = match self.open.take() {
+            Some((cb, enc)) => {
+                if let Some(e) = enc {
+                    e.endEncoding();
+                }
+                cb
+            }
+            // A commit with no work still completes in order.
+            None => match self.queue.commandBuffer() {
+                Some(cb) => cb,
+                None => {
+                    shared.fail("no command buffer");
+                    return;
+                }
+            },
+        };
+        if signal {
+            let event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.event);
+            cb.encodeSignalEvent_value(event, fence);
+        }
+        let base = self.base;
+        let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: the shared memory lives for the process's life.
+            let shared = unsafe { Shared::new(base as *mut u8) };
+            // SAFETY: Metal passes the command buffer that completed.
+            let cb = unsafe { cb.as_ref() };
+            if cb.status() == MTLCommandBufferStatus::Error {
+                let why = cb
+                    .error()
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_default();
+                shared.fail(&format!("fence {fence}: {why}"));
+            }
+            shared.header().completed.fetch_max(fence, Ordering::AcqRel);
+        });
+        // SAFETY: the block is valid and Metal copies it.
+        unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        cb.commit();
+        shared.header().submitted.store(fence, Ordering::Release);
+    }
+
+    /// Queues a conversion, starting the converting threads the first time.
+    /// Each answers at `reply` (1 made, 2 refused) when done.
+    fn convert(&mut self, job: Job, reply: u64) {
+        if self.jobs.is_none() {
+            let (jobs, queue) = mpsc::channel::<(Job, u64)>();
+            let (done_tx, done_rx) = mpsc::channel::<SendBox<Done>>();
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(queue));
+            for k in 0..CONVERTERS {
+                let (queue, done_tx, device) =
+                    (queue.clone(), done_tx.clone(), SendBox(self.device.clone()));
+                let _ = std::thread::Builder::new()
+                    .name(format!("victory-msc-{k}"))
+                    .spawn(move || {
+                        let device = device;
+                        loop {
+                            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                            let Ok((job, reply)) = next else { return };
+                            let made =
+                                objc2::rc::autoreleasepool(|_| make_compute(&device.0, &job));
+                            if reply != 0 {
+                                // SAFETY: the PE side names 8 bytes of its memory for the answer.
+                                unsafe {
+                                    (reply as *mut u64).write_volatile(if made.is_ok() {
+                                        1
+                                    } else {
+                                        2
+                                    })
+                                };
+                            }
+                            if done_tx.send(SendBox(Done(job.id, made))).is_err() {
+                                return;
+                            }
+                        }
+                    });
+            }
+            self.jobs = Some(jobs);
+            self.done = Some(done_rx);
+        }
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send((job, reply));
+        }
+    }
+
+    /// Takes in finished conversions; with `wait`, until none is pending.
+    fn collect(&mut self, shared: &Shared, wait: bool) {
+        let Some(done) = &self.done else { return };
+        loop {
+            let next = if wait && !self.pending.is_empty() {
+                done.recv().ok()
+            } else {
+                done.try_recv().ok()
+            };
+            let Some(SendBox(Done(id, made))) = next else {
+                return;
+            };
+            self.pending.remove(&id);
+            match made {
+                Ok(p) => {
+                    self.pipelines.insert(id, p);
+                }
+                Err(e) => shared.fail(&format!("compute pipeline {id} from DXIL: {e}")),
+            }
+        }
+    }
+
+    /// A compute encoder on `cb`, with the resident buffers in use.
+    fn encoder(&self, cb: &CommandBuffer) -> Option<Encoder> {
+        let enc = match self.barrier {
+            BarrierKind::Concurrent => {
+                cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            }
+            _ => cb.computeCommandEncoder(),
+        }?;
+        for b in self.resident.iter().filter_map(|id| self.buffers.get(id)) {
+            let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**b);
+            enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        Some(enc)
+    }
+
+    fn run(&mut self, shared: &Shared, cmd: Cmd<'_>) {
+        match cmd {
+            Cmd::MakeBuffer {
+                id,
+                addr,
+                len,
+                reply,
+            } => {
+                let made = NonNull::new(addr as *mut std::ffi::c_void).and_then(|p| {
+                    // SAFETY: the PE side hands over title memory it keeps
+                    // mapped while the buffer lives (until FreeBuffer).
+                    unsafe {
+                        self.device
+                            .newBufferWithBytesNoCopy_length_options_deallocator(
+                                p,
+                                len as usize,
+                                if self.untracked {
+                                    MTLResourceOptions::StorageModeShared
+                                        | MTLResourceOptions::HazardTrackingModeUntracked
+                                } else {
+                                    MTLResourceOptions::StorageModeShared
+                                },
+                                None,
+                            )
+                    }
+                });
+                let gpu = made.as_ref().map_or(0, |b| b.gpuAddress());
+                if reply != 0 {
+                    // SAFETY: the PE side names 8 bytes of its memory for the answer.
+                    unsafe { (reply as *mut u64).write_volatile(gpu) };
+                }
+                match made {
+                    Some(b) => {
+                        self.buffers.insert(id, b);
+                    }
+                    None => shared.fail(&format!(
+                        "newBufferWithBytesNoCopy refused {len:#x} bytes at {addr:#x}"
+                    )),
+                }
+            }
+            Cmd::MakeComputeDxil {
+                id,
+                flags,
+                params,
+                samplers,
+                dxil,
+                reply,
+            } => {
+                self.pending.insert(id);
+                let job = Job {
+                    id,
+                    flags,
+                    params: params.to_vec(),
+                    samplers: samplers.to_vec(),
+                    dxil: dxil.to_vec(),
+                };
+                self.convert(job, reply);
+            }
+            Cmd::FreeBuffer { id } => {
+                self.buffers.remove(&id);
+                self.resident.retain(|&r| r != id);
+            }
+            Cmd::Resident { id, on } => {
+                self.resident.retain(|&r| r != id);
+                if on {
+                    self.resident.push(id);
+                    if let (Some((_, Some(enc))), Some(b)) = (&self.open, self.buffers.get(&id)) {
+                        enc.useResource_usage(
+                            ProtocolObject::from_ref(&**b),
+                            MTLResourceUsage::Read | MTLResourceUsage::Write,
+                        );
+                    }
+                }
+            }
+            Cmd::MakeLibrary { id, bytes } => match self
+                .device
+                .newLibraryWithData_error(&DispatchData::from_bytes(bytes))
+            {
+                Ok(l) => {
+                    self.libraries.insert(id, l);
+                }
+                Err(e) => shared.fail(&format!("metallib {id}: {}", e.localizedDescription())),
+            },
+            Cmd::MakeCompute { id, library, name } => {
+                let Some(f) = self
+                    .libraries
+                    .get(&library)
+                    .and_then(|l| l.newFunctionWithName(&NSString::from_str(name)))
+                else {
+                    shared.fail(&format!("no function {name} in library {library}"));
+                    return;
+                };
+                match self.device.newComputePipelineStateWithFunction_error(&f) {
+                    Ok(p) => {
+                        self.pipelines.insert(id, p);
+                    }
+                    Err(e) => shared.fail(&format!("pipeline {id}: {}", e.localizedDescription())),
+                }
+            }
+            Cmd::Dispatch {
+                pipeline,
+                groups,
+                threads,
+                buffers,
+                bytes_index,
+                bytes,
+            } => {
+                if self.pending.contains(&pipeline) {
+                    self.collect(shared, true);
+                }
+                if !self.pipelines.contains_key(&pipeline) {
+                    shared.fail(&format!("dispatch with unknown pipeline {pipeline}"));
+                    return;
+                }
+                if !self.open_encoder(shared) {
+                    return;
+                }
+                let p = &self.pipelines[&pipeline];
+                let Some((_, Some(enc))) = &self.open else {
+                    return;
+                };
+                enc.setComputePipelineState(p);
+                for b in buffers.iter() {
+                    let Some(buf) = self.buffers.get(&b.buffer) else {
+                        shared.fail(&format!("dispatch binds unknown buffer {}", b.buffer));
+                        return;
+                    };
+                    // SAFETY: a live buffer; the offset is the title's.
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize)
+                    };
+                }
+                if let Some(ptr) = NonNull::new(bytes.as_ptr() as *mut std::ffi::c_void)
+                    .filter(|_| !bytes.is_empty())
+                {
+                    // SAFETY: Metal copies the bytes during the call.
+                    unsafe { enc.setBytes_length_atIndex(ptr, bytes.len(), bytes_index as usize) };
+                }
+                let size = |v: [u32; 3]| MTLSize {
+                    width: v[0] as usize,
+                    height: v[1] as usize,
+                    depth: v[2] as usize,
+                };
+                enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
+            }
+            Cmd::Barrier => match self.barrier {
+                // A new encoder: Metal orders encoders in a command buffer.
+                BarrierKind::Encoder => {
+                    if let Some((cb, Some(enc))) = self.open.take() {
+                        enc.endEncoding();
+                        match self.encoder(&cb) {
+                            Some(e) => self.open = Some((cb, Some(e))),
+                            None => shared.fail("no compute encoder"),
+                        }
+                    }
+                }
+                BarrierKind::Scope | BarrierKind::Concurrent => {
+                    if let Some((_, Some(enc))) = &self.open {
+                        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    }
+                }
+            },
+            Cmd::Commit { fence } => self.commit(shared, fence, false),
+            Cmd::AfterD3D => match crate::spy::latest() {
+                Some((_, event, value)) => {
+                    let Some(cb) = self.open_buffer(shared) else {
+                        return;
+                    };
+                    // SAFETY: D3DMetal's event, live while its queue is.
+                    let event = unsafe { &*(event as *const ProtocolObject<dyn MTLEvent>) };
+                    cb.encodeWaitForEvent_value(event, value);
+                }
+                None => AFTER_UNKNOWN.store(true, Ordering::Relaxed),
+            },
+            Cmd::BeforeD3D { fence, reply } => {
+                self.commit(shared, fence, true);
+                let queued = match crate::spy::latest() {
+                    Some((queue, _, _)) => {
+                        let event: &ProtocolObject<dyn MTLEvent> =
+                            ProtocolObject::from_ref(&*self.event);
+                        // SAFETY: D3DMetal's live Metal 4 queue and our event.
+                        unsafe {
+                            crate::spy::queue_wait(
+                                queue,
+                                event as *const _ as *mut std::ffi::c_void,
+                                fence,
+                            )
+                        };
+                        true
+                    }
+                    None => false,
+                };
+                if reply != 0 {
+                    // SAFETY: the PE side names 8 bytes of its memory for the answer.
+                    unsafe { (reply as *mut u64).write_volatile(if queued { 1 } else { 2 }) };
+                }
+            }
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
+
+/// Converts `job`'s DXIL and makes its compute pipeline.
+fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Pipeline, String> {
+    let metallib = crate::msc::compute(
+        &job.dxil,
+        job.flags,
+        root_params(&job.params),
+        &job.samplers,
+    )?;
+    let lib = device
+        .newLibraryWithData_error(&DispatchData::from_bytes(&metallib))
+        .map_err(|e| format!("converted metallib: {}", e.localizedDescription()))?;
+    let f = lib
+        .newFunctionWithName(&NSString::from_str(crate::msc::ENTRY))
+        .ok_or("no victory_main in the converted metallib")?;
+    device
+        .newComputePipelineStateWithFunction_error(&f)
+        .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
+}
