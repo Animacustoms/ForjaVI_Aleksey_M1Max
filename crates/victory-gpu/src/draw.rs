@@ -856,7 +856,7 @@ impl State {
         // The native backend's top-level argument buffer, filled beside the
         // host's root arguments (`VICTORY_METAL_ARGS=1`).
         let mut native_args = crate::native_metal::args::enabled()
-            .then(|| crate::native_metal::args::Args::new(&p.args));
+            .then(|| crate::native_metal::args::Args::new(&p.args, p.native_samplers));
         let l = &list.list;
         // A depth copy of ours (`crate::twin`) since the last one ran a
         // compute pipeline.

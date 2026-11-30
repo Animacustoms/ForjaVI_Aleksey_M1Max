@@ -431,6 +431,8 @@ pub(crate) struct HostPipeline {
     /// The native backend's top-level argument buffer of its root
     /// signature (`native_metal::args::layout`).
     pub(crate) args: crate::native_metal::args::TopLevel,
+    /// Its static sampler table for native argument buffers.
+    pub(crate) native_samplers: Option<&'static crate::native_metal::args::Samplers>,
 }
 
 /// For `victory replay --retranslate` (`crate::replay::play::retranslate`):
@@ -724,6 +726,7 @@ impl HostPipeline {
                 (first, first + 1)
             });
         let args = crate::native_metal::args::layout(&params, !samplers.is_empty());
+        let native_samplers = crate::native_metal::args::sampler_table(&samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -782,6 +785,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 marks,
                 args,
+                native_samplers,
             });
         }
         let Some(g) = g else {
@@ -875,6 +879,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 marks,
                 args,
+                native_samplers,
             });
         }
 
@@ -1017,6 +1022,7 @@ impl HostPipeline {
             inputs: g.elements(),
             marks,
             args,
+            native_samplers,
         })
     }
 }

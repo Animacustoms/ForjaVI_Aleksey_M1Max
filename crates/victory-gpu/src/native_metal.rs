@@ -1492,7 +1492,8 @@ pub(crate) mod args {
         ViewAddresses = 5,
         /// VIctory's title-memory page table and its dirty bitmap.
         Memory = 6,
-        /// Static samplers: the table pointer needs native sampler states.
+        /// Static samplers whose table is not written (yet): sampler states
+        /// the Mac side has not made (`sampler_table`).
         Samplers = 7,
         /// VIctory's written-pages bitmap of views (`VIEW_WRITES`), with no
         /// native copy (`shadow::native_view_writes` could not make one).
@@ -1537,8 +1538,9 @@ pub(crate) mod args {
     }
 
     impl<'a> Args<'a> {
-        /// For a pipeline with `layout` ([`layout`]'s result).
-        pub(crate) fn new(layout: &'a TopLevel) -> Args<'a> {
+        /// For a pipeline with `layout` ([`layout`]'s result) and its
+        /// static sampler table ([`sampler_table`]).
+        pub(crate) fn new(layout: &'a TopLevel, samplers: Option<&Samplers>) -> Args<'a> {
             let mut a = Args {
                 offsets: &layout.offsets,
                 bytes: vec![0; layout.size as usize],
@@ -1546,8 +1548,12 @@ pub(crate) mod args {
                 all: 0,
                 host_kinds: 0,
             };
-            if layout.samplers.is_some() {
-                a.miss(Missing::Samplers);
+            if let Some(at) = layout.samplers {
+                let at = at as usize;
+                match samplers.and_then(Samplers::gpu) {
+                    Some(gpu) => a.bytes[at..at + 8].copy_from_slice(&gpu.to_le_bytes()),
+                    None => a.miss(Missing::Samplers),
+                }
             }
             a
         }
@@ -1855,6 +1861,69 @@ pub(crate) mod args {
         }
     }
 
+    /// A root signature's static sampler table, which the Mac side fills
+    /// with sampler states (`Cmd::MakeSamplers`): Metal Shader Converter's
+    /// entry i for static sampler i, in the root signature's order
+    /// (BINDING_SYNC.md §8). Tables with the same samplers are one.
+    pub(crate) struct Samplers {
+        gpu: u64,
+        /// 1 once the Mac side wrote the entries, 2 if it could not.
+        answer: Box<u64>,
+    }
+
+    impl Samplers {
+        /// The table's GPU address once its entries are written.
+        pub(crate) fn gpu(&self) -> Option<u64> {
+            // SAFETY: the Mac side writes the answer once.
+            (unsafe { std::ptr::read_volatile(&*self.answer) } == 1).then_some(self.gpu)
+        }
+    }
+
+    /// Room for every table, so they share one buffer of the bridge.
+    const SAMPLER_POOL: usize = 1 << 20;
+
+    /// The static sampler table of a root signature with `samplers`, made
+    /// once per distinct list; `None` without argument buffers, without
+    /// samplers, or when it cannot be made (the ring full, the pool used up).
+    pub(crate) fn sampler_table(
+        samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+    ) -> Option<&'static Samplers> {
+        type Tables = std::collections::HashMap<Vec<[u32; 13]>, &'static Samplers>;
+        static TABLES: Mutex<Option<(Table, usize, Tables)>> = Mutex::new(None);
+        if !enabled() || samplers.is_empty() {
+            return None;
+        }
+        let (_, descs) = super::root_signature(&[], samplers);
+        let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        if tables.is_none() {
+            *tables = Some((Table::new(SAMPLER_POOL, 0)?, 0, Tables::new()));
+        }
+        let (pool, used, made) = tables.as_mut()?;
+        if let Some(t) = made.get(&descs) {
+            return Some(t);
+        }
+        let len = 24 * descs.len();
+        if *used + len > pool.len {
+            return None;
+        }
+        let answer = Box::new(0u64);
+        let record = victory_metal_proto::Record::make_samplers(
+            &descs,
+            (pool.base + *used) as u64,
+            &*answer as *const u64 as u64,
+        );
+        if !super::state()?.client.try_push(&record) {
+            return None;
+        }
+        let t: &'static Samplers = Box::leak(Box::new(Samplers {
+            gpu: pool.gpu + *used as u64,
+            answer,
+        }));
+        *used += len;
+        made.insert(descs, t);
+        Some(t)
+    }
+
     /// Shared memory the argument buffers are written into, in turn, with
     /// its GPU address: a canonical buffer of the bridge over private
     /// memory, as the mirror heap's.
@@ -1989,7 +2058,7 @@ pub(crate) mod args {
         #[test]
         fn constants_land_at_their_offsets_and_the_first_miss_stays() {
             let l = layout(&[constants(2), view(D3D12_ROOT_PARAMETER_TYPE_SRV)], false);
-            let mut a = Args::new(&l);
+            let mut a = Args::new(&l, None);
             a.constants(0, &[7, 9], false);
             assert_eq!(&a.bytes[..8], &[7, 0, 0, 0, 9, 0, 0, 0]);
             assert_eq!(a.missing, None);
@@ -2008,13 +2077,32 @@ pub(crate) mod args {
         #[test]
         fn a_native_dword_replaces_the_hosts() {
             let l = layout(&[view(D3D12_ROOT_PARAMETER_TYPE_SRV), constants(3)], false);
-            let mut a = Args::new(&l);
+            let mut a = Args::new(&l, None);
             a.constants(1, &[1, 2, 3], false);
             a.dword(1, 2, 0x40);
             assert_eq!(&a.bytes[8..20], &[1, 0, 0, 0, 2, 0, 0, 0, 0x40, 0, 0, 0]);
             // Past the parameter's buffer: ignored.
             a.dword(1, 9, 1);
             a.dword(7, 0, 1);
+        }
+
+        #[test]
+        fn the_sampler_table_lands_once_written() {
+            let l = layout(&[constants(1)], true);
+            let t = |answer| Samplers {
+                gpu: 0x1234_5678_9a00,
+                answer: Box::new(answer),
+            };
+            // Not answered yet, or refused: missing.
+            for answer in [0, 2] {
+                let a = Args::new(&l, Some(&t(answer)));
+                assert_eq!(a.missing, Some(Missing::Samplers));
+            }
+            assert_eq!(Args::new(&l, None).missing, Some(Missing::Samplers));
+            let a = Args::new(&l, Some(&t(1)));
+            assert_eq!(a.missing, None);
+            let at = l.samplers.unwrap() as usize;
+            assert_eq!(&a.bytes[at..at + 8], &0x1234_5678_9a00u64.to_le_bytes());
         }
     }
 }

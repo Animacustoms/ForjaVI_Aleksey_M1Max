@@ -89,6 +89,7 @@ pub enum Op {
     MakeRender = 12,
     WriteValues = 13,
     CopyBuffers = 14,
+    MakeSamplers = 15,
 }
 
 impl Op {
@@ -109,6 +110,7 @@ impl Op {
             12 => Op::MakeRender,
             13 => Op::WriteValues,
             14 => Op::CopyBuffers,
+            15 => Op::MakeSamplers,
             _ => return None,
         })
     }
@@ -289,6 +291,18 @@ pub enum Cmd<'a> {
     /// missing or refused.
     MakeRender {
         desc: Box<RenderDesc>,
+        reply: u64,
+    },
+    /// A root signature's static sampler table: an `MTLSamplerState` (made
+    /// for argument buffers, one per distinct description) for each of
+    /// `samplers` (D3D12's static sampler descriptions, 52 bytes each), its
+    /// Metal Shader Converter entry `{gpuResourceID, 0, MipLODBias's bits}`
+    /// (24 bytes) written at `table` (PE memory) in their order, which is
+    /// the converter's (BINDING_SYNC.md §8). `reply` (PE memory) then gets 1,
+    /// or 2 when a sampler could not be made.
+    MakeSamplers {
+        samplers: &'a [u8],
+        table: u64,
         reply: u64,
     },
     /// Bottom-of-pipe value writes (D3D12.X's `WriteValueBottomOfPipe`,
@@ -715,6 +729,17 @@ impl Record {
         }
         r.u32(d.gs).u32(0).u32(0).u64(reply)
     }
+    pub fn make_samplers(samplers: &[[u32; 13]], table: u64, reply: u64) -> Record {
+        let mut r = Record::new(Op::MakeSamplers)
+            .u32(samplers.len() as u32)
+            .u32(0)
+            .u64(table)
+            .u64(reply);
+        for v in samplers.iter().flatten() {
+            r = r.u32(*v);
+        }
+        r
+    }
     pub fn after_d3d() -> Record {
         Record::new(Op::AfterD3D)
     }
@@ -909,6 +934,16 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
             Some(Cmd::MakeRender {
                 desc: Box::new(d),
                 reply: u64_at(p, 4 * RENDER_WORDS),
+            })
+        }
+        Op::MakeSamplers => {
+            need(24)?;
+            let n = u32_at(p, 0) as usize;
+            need(24 + 52 * n)?;
+            Some(Cmd::MakeSamplers {
+                samplers: &p[24..24 + 52 * n],
+                table: u64_at(p, 8),
+                reply: u64_at(p, 16),
             })
         }
         Op::AfterD3D => Some(Cmd::AfterD3D),
@@ -1199,6 +1234,8 @@ mod tests {
         rd.formats[1] = 28;
         rd.blend[1] = [1, 2, 3, 4, 5, 6, 7, 15];
         s.push(&Record::make_render(&rd, 0xc000), || {});
+        let smp = [[1u32; 13], [2u32; 13]];
+        s.push(&Record::make_samplers(&smp, 0xd000, 0xe000), || {});
         let mut n = 0;
         drain(&s, |c| {
             match (n, c) {
@@ -1285,11 +1322,22 @@ mod tests {
                         reply: 0xc000,
                     },
                 ) => assert_eq!(*desc, rd),
+                (
+                    13,
+                    Cmd::MakeSamplers {
+                        samplers,
+                        table: 0xd000,
+                        reply: 0xe000,
+                    },
+                ) => assert_eq!(
+                    (samplers.len(), samplers[0], samplers[52]),
+                    (104, 1, 2)
+                ),
                 (n, c) => panic!("record {n}: {c:?}"),
             }
             n += 1;
         });
-        assert_eq!(n, 13);
+        assert_eq!(n, 14);
     }
 
     /// Many records of varying size through a small ring: wraps land at every
