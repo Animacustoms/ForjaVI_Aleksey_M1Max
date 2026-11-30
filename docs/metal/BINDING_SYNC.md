@@ -202,3 +202,33 @@ Gotchas:
 - Offsets 0x1000 and 0x2000 into the canonical buffer worked for the argument buffers (8-byte alignment is what MSC asks for).
 
 Not covered yet: typed buffers (texture-buffer views), textures, samplers, bounds checks (not compiled in here), heap-indexing shaders, graphics stages.
+
+---
+
+## 6. Measured: NoCopy alignment, remap, early reads (28 Nov 2026, M4 16 GB, macOS 27.2)
+
+`tools/metal/nocopy-probe` (Objective-C, kernels compiled at run time). Run as x86_64 under Rosetta, the form the bridge dylib runs as, and as arm64 for comparison. **[V measured]**
+
+**Probe 1, alignment.** `newBufferWithBytesNoCopy` took every pointer offset (0, 4, 8, 12, 16, 32 KiB) and length (4, 8, 12, 16, 20, 64 KiB) tried. That held for anonymous memory and for a MAP_SHARED file mapping, under Rosetta (`vm_page_size` 4096, kernel page 16384) and natively (16384). The GPU read the CPU's pattern and the CPU saw the GPU's writes in every cell. So 4 KiB is enough: a canonical buffer can start at any Wine page, with no rounding to 16 KiB.
+
+**Probe 3, remap under a live buffer.** A NoCopy buffer keeps the physical pages it was created over:
+
+| Case | CPU at the VA after | GPU through the old buffer | GPU write through the old buffer lands in |
+|---|---|---|---|
+| Section B `MAP_FIXED` over section A | B | **A** (stale) | file A, not visible at the VA |
+| `munmap` A, then map B at the same VA | B | **A** (stale) | file A |
+| Anonymous: decommit (`MAP_FIXED` PROT_NONE) + recommit, refilled | new data | **old data** | the old pages, not visible at the VA |
+| Anonymous: `MADV_FREE_REUSABLE` + `MADV_FREE_REUSE`, refilled | new data | new data | the VA |
+
+A buffer made after the remap sees the new pages. There was no error, crash or GPU fault: the old buffer just goes silently stale. §3.3 point 2 is confirmed: drop and recreate the buffer (and rewrite the heap entries into it) on every unmap, remap or decommit that Wine turns into a new mapping. An madvise-style decommit that keeps the mapping is safe.
+
+**Probe 4, early bottom-of-pipe reads.** A one-thread GPU store into Shared or NoCopy memory is followed by ~40 ms of GPU work. A CPU polls the word. The CPU saw the value before the command buffer completed in **64 of 64** runs:
+
+| Where the store is | GPU start after commit | CPU sees it (avg, from commit) | Command buffer done |
+|---|---:|---:|---:|
+| Same dispatch as the long work | 0.15–0.2 ms | 5–10 ms | 37–39 ms |
+| Own dispatch, then the long one (same encoder) | 0.2 ms | 5–9 ms | 37–39 ms |
+| Own encoder, then the long one | 0.2 ms | 2–7 ms | 37–39 ms |
+| Own command buffer, then the long one | 0.2 ms | **0.25 ms** | 37–39 ms |
+
+These are Rosetta numbers; arm64 is the same within noise. A GPU-written bottom-of-pipe value is visible to a polling CPU without a completion handler. Inside a running command buffer it arrives a few ms late, though (a cache writeback, not ordering). When the title waits on the value, ending the command buffer right after the store makes it visible in ~0.25 ms.
