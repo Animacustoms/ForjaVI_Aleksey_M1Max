@@ -179,6 +179,10 @@ pub enum Op {
     RenderState = 27,
     Draw = 28,
     DrawIndirect = 29,
+    DrawIndexed = 30,
+    DrawIndexedIndirect = 31,
+    DrawMesh = 32,
+    DrawMeshIndirect = 33,
     MakeTextureView = 34,
 }
 
@@ -215,6 +219,10 @@ impl Op {
             27 => Op::RenderState,
             28 => Op::Draw,
             29 => Op::DrawIndirect,
+            30 => Op::DrawIndexed,
+            31 => Op::DrawIndexedIndirect,
+            32 => Op::DrawMesh,
+            33 => Op::DrawMeshIndirect,
             34 => Op::MakeTextureView,
             _ => return None,
         })
@@ -506,12 +514,14 @@ pub enum Cmd<'a> {
         offset: u64,
         bytes_per_row: u32,
     },
-    /// Render pipeline `id` from library `library`'s functions `vertex` and
-    /// `fragment` (Metal source, `MakeLibrarySource`), for color targets of
-    /// DXGI `formats` and depth `depth` (0: none). For tests.
+    /// Render pipeline `id` from library `library`'s functions `vertex` (a
+    /// mesh function if `mesh`) and `fragment` (Metal source,
+    /// `MakeLibrarySource`), for color targets of DXGI `formats` and depth
+    /// `depth` (0: none). For tests.
     MakeRenderSource {
         id: u32,
         library: u32,
+        mesh: bool,
         formats: &'a [u8],
         depth: u32,
         vertex: &'a str,
@@ -549,6 +559,43 @@ pub enum Cmd<'a> {
     DrawIndirect {
         primitive: u32,
         indirect: Binding,
+        buffers: Bindings<'a>,
+    },
+    /// An indexed draw: `MTLIndexType` `index_type` (0 16-bit, 1 32-bit)
+    /// indices from `indices`, D3D12's `DrawIndexedInstanced` counts, and
+    /// the converter's indexed draw arguments (`IRRuntimeDrawIndexedPrimitives`).
+    DrawIndexed {
+        primitive: u32,
+        index_type: u32,
+        indices: Binding,
+        counts: [u32; 3],
+        base_vertex: i32,
+        first_instance: u32,
+        buffers: Bindings<'a>,
+    },
+    /// An indexed draw whose arguments the GPU reads from `indirect`
+    /// (`MTLDrawIndexedPrimitivesIndirectArguments`, as the clamp writes
+    /// them), bound as the converter's draw arguments too.
+    DrawIndexedIndirect {
+        primitive: u32,
+        index_type: u32,
+        indices: Binding,
+        indirect: Binding,
+        buffers: Bindings<'a>,
+    },
+    /// A mesh dispatch of `groups` threadgroups, `object` and `mesh` threads
+    /// a group, the buffers bound to both the object and mesh stages.
+    DrawMesh {
+        groups: [u32; 3],
+        object: [u32; 3],
+        mesh: [u32; 3],
+        buffers: Bindings<'a>,
+    },
+    /// A mesh dispatch whose group counts the GPU reads from `indirect`.
+    DrawMeshIndirect {
+        indirect: Binding,
+        object: [u32; 3],
+        mesh: [u32; 3],
         buffers: Bindings<'a>,
     },
     /// Library `id` from Metal source, compiled by Metal at run time (no
@@ -1206,13 +1253,27 @@ impl Record {
         vertex: &str,
         fragment: &str,
     ) -> Record {
+        Record::make_render_source_as(id, library, false, formats, depth, vertex, fragment)
+    }
+    /// [`Cmd::MakeRenderSource`] of a mesh function (`mesh`) or a vertex one.
+    pub fn make_render_source_as(
+        id: u32,
+        library: u32,
+        mesh: bool,
+        formats: &[u32],
+        depth: u32,
+        vertex: &str,
+        fragment: &str,
+    ) -> Record {
         let mut r = Record::new(Op::MakeRenderSource)
             .u32(id)
             .u32(library)
             .u32(formats.len() as u32)
             .u32(depth)
             .u32(vertex.len() as u32)
-            .u32(fragment.len() as u32);
+            .u32(fragment.len() as u32)
+            .u32(mesh as u32)
+            .u32(0);
         for f in formats {
             r = r.u32(*f);
         }
@@ -1300,6 +1361,69 @@ impl Record {
             r = r.u32(b.buffer).u32(b.index).u64(b.offset);
         }
         r
+    }
+    fn bindings(mut self, buffers: &[Binding]) -> Self {
+        for b in buffers {
+            self = self.u32(b.buffer).u32(b.index).u64(b.offset);
+        }
+        self
+    }
+    pub fn draw_indexed(
+        primitive: u32,
+        index_type: u32,
+        indices: Binding,
+        counts: [u32; 3],
+        base_vertex: i32,
+        first_instance: u32,
+        buffers: &[Binding],
+    ) -> Record {
+        Record::new(Op::DrawIndexed)
+            .u32(primitive)
+            .u32(index_type)
+            .u32(indices.buffer)
+            .u32(counts[0])
+            .u32(counts[1])
+            .u32(counts[2])
+            .u32(base_vertex as u32)
+            .u32(first_instance)
+            .u32(buffers.len() as u32)
+            .u32(0)
+            .u64(indices.offset)
+            .bindings(buffers)
+    }
+    pub fn draw_indexed_indirect(
+        primitive: u32,
+        index_type: u32,
+        indices: Binding,
+        indirect: Binding,
+        buffers: &[Binding],
+    ) -> Record {
+        Record::new(Op::DrawIndexedIndirect)
+            .u32(primitive)
+            .u32(index_type)
+            .u32(indices.buffer)
+            .u32(indirect.buffer)
+            .u32(buffers.len() as u32)
+            .u32(0)
+            .u64(indices.offset)
+            .u64(indirect.offset)
+            .bindings(buffers)
+    }
+    pub fn draw_mesh(groups: [u32; 3], object: [u32; 3], mesh: [u32; 3], buffers: &[Binding]) -> Record {
+        let mut r = Record::new(Op::DrawMesh);
+        for v in groups.into_iter().chain(object).chain(mesh) {
+            r = r.u32(v);
+        }
+        r.u32(buffers.len() as u32).bindings(buffers)
+    }
+    pub fn draw_mesh_indirect(indirect: Binding, object: [u32; 3], mesh: [u32; 3], buffers: &[Binding]) -> Record {
+        let mut r = Record::new(Op::DrawMeshIndirect)
+            .u32(indirect.buffer)
+            .u32(buffers.len() as u32);
+        for v in object.into_iter().chain(mesh) {
+            r = r.u32(v);
+        }
+        r.u64(indirect.offset).bindings(buffers)
     }
     pub fn make_library_source(id: u32, source: &str) -> Record {
         Record::new(Op::MakeLibrarySource)
@@ -1600,15 +1724,16 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
             })
         }
         Op::MakeRenderSource => {
-            need(24)?;
+            need(32)?;
             let (n, vl, fl) = (u32_at(p, 8) as usize, u32_at(p, 16) as usize, u32_at(p, 20) as usize);
-            need(24 + 4 * n + vl + fl)?;
-            let names = 24 + 4 * n;
+            need(32 + 4 * n + vl + fl)?;
+            let names = 32 + 4 * n;
             let text = |a: usize, b: usize| std::str::from_utf8(&p[a..b]).map_err(|_| DecodeError::Short(op));
             Some(Cmd::MakeRenderSource {
                 id: u32_at(p, 0),
                 library: u32_at(p, 4),
-                formats: &p[24..names],
+                mesh: u32_at(p, 24) != 0,
+                formats: &p[32..names],
                 depth: u32_at(p, 12),
                 vertex: text(names, names + vl)?,
                 fragment: text(names + vl, names + vl + fl)?,
@@ -1678,6 +1803,56 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                     offset: u64_at(p, 16),
                 },
                 buffers: Bindings(&p[24..24 + 16 * n]),
+            })
+        }
+        Op::DrawIndexed => {
+            need(48)?;
+            let n = u32_at(p, 32) as usize;
+            need(48 + 16 * n)?;
+            Some(Cmd::DrawIndexed {
+                primitive: u32_at(p, 0),
+                index_type: u32_at(p, 4),
+                indices: Binding { buffer: u32_at(p, 8), index: 0, offset: u64_at(p, 40) },
+                counts: [u32_at(p, 12), u32_at(p, 16), u32_at(p, 20)],
+                base_vertex: u32_at(p, 24) as i32,
+                first_instance: u32_at(p, 28),
+                buffers: Bindings(&p[48..48 + 16 * n]),
+            })
+        }
+        Op::DrawIndexedIndirect => {
+            need(40)?;
+            let n = u32_at(p, 16) as usize;
+            need(40 + 16 * n)?;
+            Some(Cmd::DrawIndexedIndirect {
+                primitive: u32_at(p, 0),
+                index_type: u32_at(p, 4),
+                indices: Binding { buffer: u32_at(p, 8), index: 0, offset: u64_at(p, 24) },
+                indirect: Binding { buffer: u32_at(p, 12), index: 0, offset: u64_at(p, 32) },
+                buffers: Bindings(&p[40..40 + 16 * n]),
+            })
+        }
+        Op::DrawMesh => {
+            need(40)?;
+            let w = |k: usize| u32_at(p, 4 * k);
+            let n = w(9) as usize;
+            need(40 + 16 * n)?;
+            Some(Cmd::DrawMesh {
+                groups: [w(0), w(1), w(2)],
+                object: [w(3), w(4), w(5)],
+                mesh: [w(6), w(7), w(8)],
+                buffers: Bindings(&p[40..40 + 16 * n]),
+            })
+        }
+        Op::DrawMeshIndirect => {
+            need(40)?;
+            let w = |k: usize| u32_at(p, 4 * k);
+            let n = w(1) as usize;
+            need(40 + 16 * n)?;
+            Some(Cmd::DrawMeshIndirect {
+                indirect: Binding { buffer: w(0), index: 0, offset: u64_at(p, 32) },
+                object: [w(2), w(3), w(4)],
+                mesh: [w(5), w(6), w(7)],
+                buffers: Bindings(&p[40..40 + 16 * n]),
             })
         }
         Op::MakeLibrarySource => {
@@ -2424,7 +2599,7 @@ mod tests {
         let r = dec(&Record::read_texture(4, 2, 0x100, 256));
         assert!(matches!(decode(&r).unwrap().0, Some(Cmd::ReadTexture { texture: 4, buffer: 2, offset: 0x100, bytes_per_row: 256 })));
         let r = dec(&Record::make_render_source(5, 1, &[28, 10], 40, "vs", "fsx"));
-        let Some(Cmd::MakeRenderSource { id: 5, library: 1, formats, depth: 40, vertex: "vs", fragment: "fsx" }) = decode(&r).unwrap().0 else {
+        let Some(Cmd::MakeRenderSource { id: 5, library: 1, mesh: false, formats, depth: 40, vertex: "vs", fragment: "fsx" }) = decode(&r).unwrap().0 else {
             panic!()
         };
         assert_eq!(formats, [28, 0, 0, 0, 10, 0, 0, 0]);
@@ -2456,6 +2631,19 @@ mod tests {
         let r = dec(&Record::draw_indirect(4, b(2, 0, 0x80), &bb));
         let Some(Cmd::DrawIndirect { primitive: 4, indirect, buffers }) = decode(&r).unwrap().0 else { panic!() };
         assert_eq!((indirect.buffer, indirect.offset, buffers.len()), (2, 0x80, 1));
+        let r = dec(&Record::make_render_source_as(6, 1, true, &[28], 0, "ms", "fs"));
+        assert!(matches!(decode(&r).unwrap().0, Some(Cmd::MakeRenderSource { id: 6, mesh: true, vertex: "ms", .. })));
+        let r = dec(&Record::draw_indexed(3, 1, b(3, 0, 0x10), [6, 2, 3], -4, 1, &bb));
+        let Some(Cmd::DrawIndexed { primitive: 3, index_type: 1, indices, counts: [6, 2, 3], base_vertex: -4, first_instance: 1, buffers }) = decode(&r).unwrap().0 else { panic!() };
+        assert_eq!((indices.buffer, indices.offset, buffers.len()), (3, 0x10, 1));
+        let r = dec(&Record::draw_indexed_indirect(3, 0, b(3, 0, 0x20), b(4, 0, 0x30), &[]));
+        let Some(Cmd::DrawIndexedIndirect { index_type: 0, indices, indirect, buffers, .. }) = decode(&r).unwrap().0 else { panic!() };
+        assert_eq!((indices.offset, indirect.buffer, indirect.offset, buffers.len()), (0x20, 4, 0x30, 0));
+        let r = dec(&Record::draw_mesh([2, 1, 1], [1, 1, 1], [32, 1, 1], &bb));
+        assert!(matches!(decode(&r).unwrap().0, Some(Cmd::DrawMesh { groups: [2, 1, 1], object: [1, 1, 1], mesh: [32, 1, 1], .. })));
+        let r = dec(&Record::draw_mesh_indirect(b(4, 0, 0x40), [1, 1, 1], [32, 1, 1], &bb));
+        let Some(Cmd::DrawMeshIndirect { indirect, mesh: [32, 1, 1], buffers, .. }) = decode(&r).unwrap().0 else { panic!() };
+        assert_eq!((indirect.buffer, indirect.offset, buffers.len()), (4, 0x40, 1));
     }
 
 }

@@ -49,6 +49,20 @@ vertex V victory_test_vs(uint vid [[vertex_id]], device const float4 *v [[buffer
     return o;
 }
 fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
+using Tri = metal::mesh<V, void, 3, 1, metal::topology::triangle>;
+// Group 0 draws the lower left half, group 1 the upper right one.
+[[mesh]] void victory_test_mesh(Tri m, uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    if (t == 0) {
+        float s = g == 0 ? 1.0 : -1.0;
+        V a;
+        a.color = float4(0.0, 1.0, 1.0, 1.0);
+        a.pos = float4(-s, -s, 0.5, 1.0); m.set_vertex(0, a);
+        a.pos = float4(s, -s, 0.5, 1.0); m.set_vertex(1, a);
+        a.pos = float4(-s, s, 0.5, 1.0); m.set_vertex(2, a);
+        m.set_index(0, 0); m.set_index(1, 1); m.set_index(2, 2);
+        m.set_primitive_count(1);
+    }
+}
 kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) { x[0] += 1; }
 }
@@ -244,7 +258,80 @@ kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_p
         let (p, us) = r.read()?;
         r.check("stencil: replace, then not equal", p[INSIDE] == [255, 0, 0, 255] && p[OUTSIDE] == [0, 255, 0, 255], format!("inside {:?}, outside {:?}", p[INSIDE], p[OUTSIDE]), us);
 
-        // 7. Cost: 1000 draws in one pass.
+        // 8. An indexed draw: 32-bit indices from the third (first index 2),
+        //    base vertex 1, over vertices after a junk one.
+        const VERTS2: usize = 0x200;
+        const IDX: usize = 0x400;
+        r.triangle_at(VERTS2 + 32, 1.0, 0.5, [1.0, 0.5, 0.0, 1.0]);
+        // SAFETY: inside the committed memory.
+        unsafe { std::slice::from_raw_parts_mut(mem.add(IDX) as *mut u32, 5) }.copy_from_slice(&[7, 7, 0, 1, 2]);
+        r.c.push(&Record::begin_pass(&[clear(blue)], None));
+        r.state(PLAIN, 0);
+        r.c.push(&Record::draw_indexed(3, 1, r.at(IDX, 0), [3, 1, 2], 1, 0, &[r.at(VERTS2, 0)]));
+        r.c.push(&Record::end_pass());
+        let (p, us) = r.read()?;
+        r.check("an indexed draw (first index 2, base vertex 1)", p[INSIDE] == [255, 128, 0, 255] && p[OUTSIDE] == [64, 128, 191, 255], format!("inside {:?}", p[INSIDE]), us);
+
+        // 9. The same as an indexed indirect draw after the clamp (kind 1).
+        // SAFETY: inside the committed memory.
+        unsafe { std::slice::from_raw_parts_mut(mem.add(ARGS) as *mut u32, 5) }.copy_from_slice(&[3, 1, 2, 1, 0]);
+        r.c.push(&Record::clamp_indirect(1, 20, 1, 0, r.at(ARGS, 0), None, r.at(DEST, 0)));
+        r.c.push(&Record::begin_pass(&[clear(blue)], None));
+        r.state(PLAIN, 0);
+        r.c.push(&Record::draw_indexed_indirect(3, 1, r.at(IDX, 0), r.at(DEST, 0), &[r.at(VERTS2, 0)]));
+        r.c.push(&Record::end_pass());
+        let (p, us) = r.read()?;
+        r.check("an indexed indirect draw after the clamp", p[INSIDE] == [255, 128, 0, 255] && p[OUTSIDE] == [64, 128, 191, 255], format!("inside {:?}", p[INSIDE]), us);
+
+        // 10. and 11. Mesh dispatches: one group draws half, two the whole.
+        const MESH: u32 = 4;
+        r.c.push(&Record::make_render_source_as(MESH, 1, true, &[RGBA8], 0, "victory_test_mesh", "victory_test_fs"));
+        let cyan = [0, 255, 255, 255];
+        for (name, groups, outside) in [("a mesh dispatch of 1 group", 1, [64, 128, 191, 255]), ("a mesh dispatch of 2 groups", 2, cyan)] {
+            r.c.push(&Record::begin_pass(&[clear(blue)], None));
+            r.state(MESH, 0);
+            r.c.push(&Record::draw_mesh([groups, 1, 1], [1, 1, 1], [32, 1, 1], &[]));
+            r.c.push(&Record::end_pass());
+            let (p, us) = r.read()?;
+            r.check(name, p[INSIDE] == cyan && p[OUTSIDE] == outside, format!("inside {:?}, outside {:?}", p[INSIDE], p[OUTSIDE]), us);
+        }
+
+        // 12. An indirect mesh dispatch after the clamp (kind 3: x only).
+        // SAFETY: inside the committed memory.
+        unsafe { std::slice::from_raw_parts_mut(mem.add(ARGS) as *mut u32, 3) }.copy_from_slice(&[2, 5, 5]);
+        r.c.push(&Record::clamp_indirect(3, 12, 1, 0, r.at(ARGS, 0), None, r.at(DEST, 0)));
+        r.c.push(&Record::begin_pass(&[clear(blue)], None));
+        r.state(MESH, 0);
+        r.c.push(&Record::draw_mesh_indirect(r.at(DEST, 0), [1, 1, 1], [32, 1, 1], &[]));
+        r.c.push(&Record::end_pass());
+        let (p, us) = r.read()?;
+        r.check("an indirect mesh dispatch after the clamp (2x5x5 -> 2x1x1)", p[INSIDE] == cyan && p[OUTSIDE] == cyan, format!("inside {:?}, outside {:?}", p[INSIDE], p[OUTSIDE]), us);
+
+        // 13. The game's commonest case: 1000 indirect mesh dispatches of
+        //     one record each, clamped as one run (#32), in one pass.
+        const RECS: usize = 0x30000;
+        const OUT: usize = 0x40000;
+        // SAFETY: inside the committed memory.
+        let recs = unsafe { std::slice::from_raw_parts_mut(mem.add(RECS) as *mut u32, 3000) };
+        for k in 0..1000 {
+            recs[3 * k..3 * k + 3].copy_from_slice(&[1, 1, 1]);
+        }
+        let calls: Vec<victory_metal_proto::IndirectCall> = (0..1000)
+            .map(|k| victory_metal_proto::IndirectCall { kind: 3, args: r.at(RECS + 12 * k, 0), dest: r.at(OUT + 12 * k, 0) })
+            .collect();
+        let t = Instant::now();
+        r.c.push(&Record::clamp_indirect_run(1 << 20, &calls));
+        r.c.push(&Record::begin_pass(&[clear(blue)], None));
+        r.state(MESH, 0);
+        for c in &calls {
+            r.c.push(&Record::draw_mesh_indirect(c.dest, [1, 1, 1], [32, 1, 1], &[]));
+        }
+        r.c.push(&Record::end_pass());
+        let (p, _) = r.read()?;
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        r.check(&format!("1000 indirect mesh dispatches, one clamp run ({:.2} µs each)", us / 1000.0), p[INSIDE] == cyan, format!("inside {:?}", p[INSIDE]), us);
+
+        // 14. Cost: 1000 draws in one pass.
         r.triangle(0.5, [1.0, 0.0, 0.0, 1.0]);
         let t = Instant::now();
         r.c.push(&Record::begin_pass(&[clear(blue)], None));

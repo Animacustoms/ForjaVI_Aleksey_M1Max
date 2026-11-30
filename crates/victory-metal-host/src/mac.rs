@@ -9,7 +9,7 @@ use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLLibrary, MTLResource,
-    MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder, MTLResourceOptions, MTLResourceUsage,
+    MTLIndexType, MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder, MTLResourceOptions, MTLResourceUsage,
     MTLSharedEvent, MTLSize, MTLTexture,
 };
 use std::collections::{HashMap, HashSet};
@@ -352,6 +352,46 @@ static AFTER_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 impl Server {
     /// The open command buffer, opened when there is none; its encoder ended.
+    /// Binds a draw's vertex-stage buffers; false (after failing) if one
+    /// is unknown.
+    fn bind_draw_buffers(
+        &self,
+        shared: &Shared,
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        buffers: victory_metal_proto::Bindings<'_>,
+    ) -> bool {
+        for b in buffers.iter() {
+            let Some(buf) = self.buffers.get(&b.buffer) else {
+                shared.fail(&format!("draw binds unknown buffer {}", b.buffer));
+                return false;
+            };
+            // SAFETY: a live buffer.
+            unsafe { enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize) };
+        }
+        true
+    }
+
+    /// Binds a mesh dispatch's buffers to the object and mesh stages.
+    fn bind_mesh_buffers(
+        &self,
+        shared: &Shared,
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        buffers: victory_metal_proto::Bindings<'_>,
+    ) -> bool {
+        for b in buffers.iter() {
+            let Some(buf) = self.buffers.get(&b.buffer) else {
+                shared.fail(&format!("mesh dispatch binds unknown buffer {}", b.buffer));
+                return false;
+            };
+            // SAFETY: a live buffer.
+            unsafe {
+                enc.setObjectBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
+                enc.setMeshBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize);
+            }
+        }
+        true
+    }
+
     /// Ends the open render pass, if any: anything else in the command
     /// buffer runs after it (the pass plan's breaks).
     fn end_pass(&mut self) {
@@ -1347,6 +1387,7 @@ impl Server {
             Cmd::MakeRenderSource {
                 id,
                 library,
+                mesh,
                 formats,
                 depth,
                 vertex,
@@ -1356,7 +1397,7 @@ impl Server {
                     shared.fail(&format!("render pipeline {id}: no library {library}"));
                     return;
                 };
-                match crate::pass::make_pipeline(&self.device, lib, formats, depth, vertex, fragment) {
+                match crate::pass::make_pipeline(&self.device, lib, mesh, formats, depth, vertex, fragment) {
                     Ok(p) => {
                         self.render_pipelines.insert(id, p);
                     }
@@ -1433,6 +1474,124 @@ impl Server {
                         first_instance as usize,
                     );
                 }
+            }
+            Cmd::DrawIndexed {
+                primitive,
+                index_type,
+                indices,
+                counts: [count, instances, first_index],
+                base_vertex,
+                first_instance,
+                buffers,
+            } => {
+                let Some(enc) = &self.render else {
+                    shared.fail("indexed draw outside a pass");
+                    return;
+                };
+                let Some(ib) = self.buffers.get(&indices.buffer) else {
+                    shared.fail(&format!("indexed draw reads unknown index buffer {}", indices.buffer));
+                    return;
+                };
+                if !self.bind_draw_buffers(shared, enc, buffers) {
+                    return;
+                }
+                let size = if index_type == 1 { 4 } else { 2 };
+                // The converter's indexed draw arguments
+                // (`IRRuntimeDrawIndexedPrimitives`), its index type 1 + Metal's.
+                let params: [u32; 5] = [count, instances, first_index, base_vertex as u32, first_instance];
+                let ir_index: u16 = index_type as u16 + 1;
+                // SAFETY: Metal copies the bytes; a live index buffer.
+                unsafe {
+                    enc.setVertexBytes_length_atIndex(NonNull::from(&params).cast(), 20, 4);
+                    enc.setVertexBytes_length_atIndex(NonNull::from(&ir_index).cast(), 2, 5);
+                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                        MTLPrimitiveType(primitive as usize),
+                        count as usize,
+                        MTLIndexType(index_type as usize),
+                        ib,
+                        indices.offset as usize + size * first_index as usize,
+                        instances as usize,
+                        base_vertex as isize,
+                        first_instance as usize,
+                    );
+                }
+            }
+            Cmd::DrawIndexedIndirect {
+                primitive,
+                index_type,
+                indices,
+                indirect,
+                buffers,
+            } => {
+                let Some(enc) = &self.render else {
+                    shared.fail("indexed indirect draw outside a pass");
+                    return;
+                };
+                let (Some(ib), Some(args)) = (self.buffers.get(&indices.buffer), self.buffers.get(&indirect.buffer)) else {
+                    shared.fail("indexed indirect draw reads an unknown buffer");
+                    return;
+                };
+                if !self.bind_draw_buffers(shared, enc, buffers) {
+                    return;
+                }
+                let ir_index: u16 = index_type as u16 + 1;
+                // SAFETY: live buffers; the clamp wrote the arguments.
+                unsafe {
+                    enc.setVertexBuffer_offset_atIndex(Some(args), indirect.offset as usize, 4);
+                    enc.setVertexBytes_length_atIndex(NonNull::from(&ir_index).cast(), 2, 5);
+                    enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                        MTLPrimitiveType(primitive as usize),
+                        MTLIndexType(index_type as usize),
+                        ib,
+                        indices.offset as usize,
+                        args,
+                        indirect.offset as usize,
+                    );
+                }
+            }
+            Cmd::DrawMesh {
+                groups,
+                object,
+                mesh,
+                buffers,
+            } => {
+                let Some(enc) = &self.render else {
+                    shared.fail("mesh dispatch outside a pass");
+                    return;
+                };
+                if !self.bind_mesh_buffers(shared, enc, buffers) {
+                    return;
+                }
+                let size = |v: [u32; 3]| MTLSize { width: v[0] as usize, height: v[1] as usize, depth: v[2] as usize };
+                enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(size(groups), size(object), size(mesh));
+            }
+            Cmd::DrawMeshIndirect {
+                indirect,
+                object,
+                mesh,
+                buffers,
+            } => {
+                let Some(enc) = &self.render else {
+                    shared.fail("indirect mesh dispatch outside a pass");
+                    return;
+                };
+                let Some(args) = self.buffers.get(&indirect.buffer) else {
+                    shared.fail(&format!("indirect mesh dispatch reads unknown buffer {}", indirect.buffer));
+                    return;
+                };
+                if !self.bind_mesh_buffers(shared, enc, buffers) {
+                    return;
+                }
+                let size = |v: [u32; 3]| MTLSize { width: v[0] as usize, height: v[1] as usize, depth: v[2] as usize };
+                // SAFETY: a live buffer; the clamp wrote three group counts.
+                unsafe {
+                    enc.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        args,
+                        indirect.offset as usize,
+                        size(object),
+                        size(mesh),
+                    )
+                };
             }
             Cmd::DrawIndirect {
                 primitive,

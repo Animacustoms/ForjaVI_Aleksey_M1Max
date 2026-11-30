@@ -11,6 +11,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLClearColor, MTLCullMode, MTLDepthClipMode, MTLDevice, MTLLibrary, MTLLoadAction,
+    MTLMeshRenderPipelineDescriptor, MTLPipelineOption,
     MTLPixelFormat, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLScissorRect, MTLStoreAction, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureType, MTLTextureUsage, MTLTriangleFillMode, MTLViewport, MTLWinding,
@@ -115,6 +116,7 @@ pub fn descriptor(
 pub fn make_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
+    mesh: bool,
     formats: &[u8],
     depth: u32,
     vertex: &str,
@@ -125,6 +127,26 @@ pub fn make_pipeline(
             .newFunctionWithName(&NSString::from_str(n))
             .ok_or_else(|| format!("no function {n}"))
     };
+    let (z, s) = crate::render::depth_format(depth).ok_or_else(|| format!("depth format {depth}"))?;
+    if mesh {
+        let d = MTLMeshRenderPipelineDescriptor::new();
+        let (m, fr) = (f(vertex)?, f(fragment)?);
+        // SAFETY: live functions; attachment indices below 8.
+        unsafe {
+            d.setMeshFunction(Some(&m));
+            d.setFragmentFunction(Some(&fr));
+            for (i, c) in formats.as_chunks::<4>().0.iter().enumerate() {
+                let dxgi = u32::from_le_bytes(*c);
+                let pf = crate::render::color_format(dxgi).ok_or_else(|| format!("format {dxgi}"))?;
+                d.colorAttachments().objectAtIndexedSubscript(i).setPixelFormat(pf);
+            }
+            d.setDepthAttachmentPixelFormat(z);
+            d.setStencilAttachmentPixelFormat(s);
+        }
+        return device
+            .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
+            .map_err(|e| e.localizedDescription().to_string());
+    }
     let d = MTLRenderPipelineDescriptor::new();
     let (v, fr) = (f(vertex)?, f(fragment)?);
     d.setVertexFunction(Some(&v));
@@ -135,7 +157,6 @@ pub fn make_pipeline(
         // SAFETY: an index below 8 (checked by Metal when made).
         unsafe { d.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(pf);
     }
-    let (z, s) = crate::render::depth_format(depth).ok_or_else(|| format!("depth format {depth}"))?;
     d.setDepthAttachmentPixelFormat(z);
     d.setStencilAttachmentPixelFormat(s);
     device
