@@ -265,6 +265,34 @@ These are Rosetta numbers; arm64 is the same within noise. A GPU-written bottom-
 
 ---
 
+## 8. Measured: typed buffers, per-stage b0, static samplers through MSC (28 Nov 2026, M4 16 GB)
+
+§4 probes 2 and 6. Tool: `tools/metal/msc-probes`. HLSL goes through D3DMetal's `libdxcompiler` to DXIL, then through D3DMetal's own `libmetalirconverter.dylib` (GPTK 4.0b3, x86_64, the copy the bridge dlopens in-game) to a metallib, then runs on the GPU. MSC settings are the same as `msc.rs`: Apple9, macOS 26, explicit root signature, heaps directly indexed. **[V measured]**
+
+**Probe 2: typed buffers.** Heap entry = `{gpuVA, textureViewID = texture-buffer view's gpuResourceID, metadata = bytes | misalignment << 32 | 1 << 63}`, the view made on a NoCopy buffer at the offset rounded down to `minimumTextureBufferAlignmentForPixelFormat`.
+
+| View | Alignment (Metal) | Start aligned | Start 1, 3 or 17 elements past the aligned offset |
+|---|---|---|---|
+| `Buffer<float4>`, RGBA32Float | 16 bytes | 256/256 right | always aligned (16-byte elements) |
+| `Buffer<float>`, R32Float | 16 bytes | 256/256 right | **0/256**: reads start at the view's first element |
+| `RWBuffer<uint>`, R32Uint | 16 bytes | 256/256 right | **0/256**: writes land `misalignment` elements early |
+
+- **This MSC ignores the misalignment field.** The shader reads `view[i]`, whatever bits 32–39 hold. The same happened with the field at bits 40, 48 or 56, in bytes instead of elements, without the typed bit, with `gpuVA` at the view's base, and with each of compatibility flags bits 0–11. With `textureViewID` = 0 nothing reads, so the view is the only path.
+- So a typed view whose start isn't a multiple of 16 bytes can't be expressed through the heap as the manual describes. On Apple GPUs that only hits 1-, 2- and 4-byte element formats. Options:
+  - our emitter adds the misalignment to the element index itself (it already rewrites typed access: `buffer_load/store_format_*`); for example, the mark table could carry it;
+  - or a shifted shadow copy for those views;
+  - or keep these views on the raw path.
+- RGB32 (`R32G32B32_*`): Metal has no 96-bit pixel format, so there's no texture-buffer view at all. These stay raw (`widened.rs` or the emitter).
+
+**Probe 6: root signature.**
+- Two 32-bit-constant parameters both at `b0 space0`, one with Vertex visibility and one with Pixel, are **accepted**. The top-level AB gets them at offsets **0 and 16**, in parameter order. A draw with vertex b0 = (0.25, 0, 0, 0) and pixel b0 = (0, 0.5, 0, 1), with the vertex value passed through and added in the pixel stage, gave exactly (0.25, 0.5, 0, 1). So **each stage reads its own parameter** from one shared top-level AB bound at index 2 for both stages.
+- **Static samplers are not constexpr.** A root signature with one static sampler (and no parameters) gets one 8-byte `"Type":"Table"` entry at top-level offset 0. The shader samples through a pointer to a one-entry table, and that entry has to hold an `MTLSamplerState`'s `gpuResourceID` **in `gpuVA`**.
+  - Sampler id in `gpuVA`: linear filtering, red 0.250, correct.
+  - Sampler id in `textureViewID`, or a null pointer: red 0.000, silently wrong.
+  - So the native path has to make an `MTLSamplerState` (with `supportArgumentBuffers`) for each distinct static sampler, keep a small table per root signature, and write its address into the top-level AB.
+
+---
+
 ## 9. Measured: NoCopy over write-watched private pages (28 Nov 2026, M4 16 GB)
 
 The open item from PROGRESS.md: Metal refuses NoCopy for private regions whose pages are read-only (VIctory's write watches). Measured with `tools/metal/nocopy-probe` (`run.sh watch`), x86_64 under Rosetta, where Wine's 4 KiB protections exist. Natively the 4 KiB `mprotect`s don't apply on 16 KiB pages, so only the Rosetta numbers count. 256 KiB region; the watch makes pages 2 and later read-only. **[V measured]**
