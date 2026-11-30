@@ -71,6 +71,8 @@ pub(crate) struct State {
     pub(crate) pass_plan: crate::native_metal::census::PassPlan,
     /// The GPU address of the last bind's native argument buffer, if whole.
     native_args_at: Option<u64>,
+    /// Its indirect calls since its last barrier (census).
+    pub(crate) indirect_runs: crate::native_metal::census::IndirectRuns,
     /// Last render target and depth keys set on the host list.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
     /// None leaves the host list's default bounds (0..1) in place.

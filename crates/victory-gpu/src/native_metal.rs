@@ -1337,6 +1337,41 @@ pub(crate) mod census {
         }
     }
 
+    /// Runs of indirect calls between barriers (one `Cmd::ClampIndirectRun`
+    /// each): runs, calls in them, and runs of 1, 2-7, 8-63, 64 or more.
+    static RUNS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    /// A list's indirect calls since its last barrier: what one
+    /// `Cmd::ClampIndirectRun` would clamp before them.
+    #[derive(Default)]
+    pub(crate) struct IndirectRuns {
+        calls: u64,
+    }
+
+    impl IndirectRuns {
+        pub(crate) fn call(&mut self) {
+            if on() {
+                self.calls += 1;
+            }
+        }
+        /// A barrier or the list's close ends the run.
+        pub(crate) fn end(&mut self) {
+            let n = std::mem::take(&mut self.calls);
+            if n == 0 {
+                return;
+            }
+            RUNS[0].fetch_add(1, Relaxed);
+            RUNS[1].fetch_add(n, Relaxed);
+            let bucket = match n {
+                1 => 2,
+                2..=7 => 3,
+                8..=63 => 4,
+                _ => 5,
+            };
+            RUNS[bucket].fetch_add(1, Relaxed);
+        }
+    }
+
     /// Counts an indirect execution VIctory doesn't run (see [`INDIRECT_OTHER`]).
     pub(crate) fn indirect_other() {
         if on() {
@@ -1511,6 +1546,17 @@ pub(crate) mod census {
                 kind("dispatches", &i[2]),
                 kind("mesh dispatches", &i[3]),
                 INDIRECT_OTHER.load(Relaxed)
+            );
+            let r: Vec<u64> = RUNS.iter().map(|c| c.load(Relaxed)).collect();
+            tracing::info!(
+                "native Metal indirect runs between barriers: {} runs of {} calls ({:.1} each); of 1 call {}, 2-7 {}, 8-63 {}, 64 or more {}",
+                r[0],
+                r[1],
+                r[1] as f64 / r[0].max(1) as f64,
+                r[2],
+                r[3],
+                r[4],
+                r[5]
             );
             let p: Vec<u64> = PLAN.iter().map(|c| c.load(Relaxed)).collect();
             tracing::info!(

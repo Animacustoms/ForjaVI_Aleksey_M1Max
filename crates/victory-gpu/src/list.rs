@@ -615,7 +615,10 @@ extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         end_hoist(this);
-        with_state(this, |_, s| s.pass_plan.close());
+        with_state(this, |_, s| {
+            s.pass_plan.close();
+            s.indirect_runs.end();
+        });
         host.close();
     }
     S_OK
@@ -757,6 +760,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // A run of hoisted clamps of indirect dispatches ends here.
         list.count_order();
         list.native_op(crate::native_metal::recorder::NativeOp::Barrier);
+        with_state(this, |_, s| s.indirect_runs.end());
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         #[cfg(feature = "diagnostics")]
@@ -1980,6 +1984,7 @@ extern "system" fn execute_indirect(
         hoist(this, kind);
         crate::native_metal::census::indirect(kind, stride, max, address, counter);
         with_state(this, |list, s| {
+            s.indirect_runs.call();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -2046,6 +2051,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         list.count_order();
+        with_state(this, |_, s| s.indirect_runs.end());
         // Which kinds of barriers (0 global, 1 texture, 2 buffer) and how many.
         #[cfg(feature = "diagnostics")]
         if !_groups.is_null() {
