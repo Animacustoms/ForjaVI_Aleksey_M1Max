@@ -67,6 +67,8 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// The native render passes this list's work would make (census).
+    pub(crate) pass_plan: crate::native_metal::census::PassPlan,
     /// Last render target and depth keys set on the host list.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
     /// None leaves the host list's default bounds (0..1) in place.
@@ -603,6 +605,7 @@ impl State {
             dsv_key = Some((texture.as_raw() as usize, record.key()));
             dsv_view = Some((texture, record.depth_desc()));
         }
+        self.pass_plan.targets(&self.targets, self.depth);
         if bind_cache_enabled()
             && self
                 .host_targets
@@ -853,6 +856,7 @@ impl State {
             list.note_memory_program(&p.name);
         }
         crate::native_metal::census::draw(p.pso.as_raw() as usize, compute);
+        self.pass_plan.work(compute);
         // The native backend's top-level argument buffer, filled beside the
         // host's root arguments (`VICTORY_METAL_ARGS=1`).
         let mut native_args = crate::native_metal::args::enabled()

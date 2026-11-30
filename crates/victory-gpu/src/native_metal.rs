@@ -993,6 +993,136 @@ pub(crate) mod census {
         }
     }
 
+    /// The pass plan's counts, in [`PassPlan`]'s order: passes, draws in
+    /// them, clears folded into a load action, clears as passes of their
+    /// own, passes broken by a dispatch, passes broken by a clear of one of
+    /// their targets, target changes with no draw before the next.
+    static PLAN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    const PASSES_MADE: usize = 0;
+    const PASS_DRAWS: usize = 1;
+    const FOLDED: usize = 2;
+    const STANDALONE: usize = 3;
+    const BY_DISPATCH: usize = 4;
+    const BY_CLEAR: usize = 5;
+    const UNUSED: usize = 6;
+    /// Of the clears as passes of their own: before a dispatch, at the list's close.
+    const BEFORE_DISPATCH: usize = 7;
+    const AT_CLOSE: usize = 8;
+
+    /// A list's Metal render passes as they would be cut, beside the D3D12
+    /// path (docs/metal/RENDER_PATH.md): a pass holds the draws between two
+    /// target changes, a dispatch or a clear of one of its targets ends it,
+    /// and a clear before a pass's first draw becomes its load action when
+    /// it clears one of the pass's targets, or a pass of its own otherwise.
+    #[derive(Default)]
+    pub(crate) struct PassPlan {
+        /// The targets set: render targets, then depth (title resources).
+        targets: Vec<usize>,
+        /// A pass with draws is open on `targets`.
+        open: bool,
+        draws: u64,
+        /// Resources cleared since the last pass began.
+        cleared: Vec<usize>,
+        /// Counted since the list was opened, added to the census when
+        /// it is closed.
+        counts: [u64; 9],
+    }
+
+    impl PassPlan {
+        fn end(&mut self) {
+            if self.open {
+                self.counts[PASSES_MADE] += 1;
+                self.counts[PASS_DRAWS] += self.draws;
+                (self.open, self.draws) = (false, 0);
+            }
+        }
+
+        /// Pending clears run before the work that follows: as passes of
+        /// their own.
+        fn flush(&mut self, why: usize) {
+            self.counts[STANDALONE] += self.cleared.len() as u64;
+            self.counts[why] += self.cleared.len() as u64;
+            self.cleared.clear();
+        }
+
+        /// The list set render targets `rtvs` and depth `depth` (0: none).
+        pub(crate) fn targets(&mut self, rtvs: &[usize], depth: usize) {
+            if !(cfg!(test) || on()) {
+                return;
+            }
+            let mut t = rtvs.to_vec();
+            if depth != 0 {
+                t.push(depth);
+            }
+            if t == self.targets {
+                return;
+            }
+            if self.open {
+                self.end();
+            } else if !self.targets.is_empty() {
+                self.counts[UNUSED] += 1;
+            }
+            self.targets = t;
+        }
+
+        /// The list cleared `resource` (a render target or depth view's).
+        pub(crate) fn clear(&mut self, resource: usize) {
+            if !(cfg!(test) || on()) {
+                return;
+            }
+            if self.open && self.targets.contains(&resource) {
+                self.end();
+                self.counts[BY_CLEAR] += 1;
+            }
+            self.cleared.push(resource);
+        }
+
+        /// A draw (`compute` false) or dispatch.
+        pub(crate) fn work(&mut self, compute: bool) {
+            if !(cfg!(test) || on()) {
+                return;
+            }
+            if compute {
+                if self.open {
+                    self.end();
+                    self.counts[BY_DISPATCH] += 1;
+                }
+                self.flush(BEFORE_DISPATCH);
+                return;
+            }
+            if !self.open {
+                self.open = true;
+                let targets = &self.targets;
+                let folded = self.cleared.iter().filter(|r| targets.contains(r)).count();
+                self.counts[FOLDED] += folded as u64;
+                self.counts[STANDALONE] += (self.cleared.len() - folded) as u64;
+                self.cleared.clear();
+            }
+            self.draws += 1;
+        }
+
+        /// What [`close`](Self::close) would add to the census (tests).
+        #[cfg(test)]
+        pub(crate) fn counts(mut self) -> [u64; 9] {
+            self.end();
+            self.flush(AT_CLOSE);
+            self.counts
+        }
+
+        /// The list was closed.
+        pub(crate) fn close(&mut self) {
+            if !(cfg!(test) || on()) {
+                return;
+            }
+            self.end();
+            self.flush(AT_CLOSE);
+            self.targets.clear();
+            for (c, n) in PLAN.iter().zip(std::mem::take(&mut self.counts)) {
+                c.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
     /// Draws (0) and dispatches (1) by what became of their host pipeline's
     /// native copy: made, refused, no copy.
     static BY_PIPELINE: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
@@ -1145,6 +1275,19 @@ pub(crate) mod census {
                 PASSES[0].load(Relaxed),
                 PASSES[1].load(Relaxed),
                 PASSES[2].load(Relaxed)
+            );
+            let p: Vec<u64> = PLAN.iter().map(|c| c.load(Relaxed)).collect();
+            tracing::info!(
+                "native Metal pass plan: {} passes ({:.1} draws each), ended by a dispatch {}, by a clear of a target {}; clears as load actions {}, as passes of their own {} ({} before a dispatch, {} at a list's close, the rest for other targets); {} target changes with no draw",
+                p[PASSES_MADE],
+                p[PASS_DRAWS] as f64 / p[PASSES_MADE].max(1) as f64,
+                p[BY_DISPATCH],
+                p[BY_CLEAR],
+                p[FOLDED],
+                p[STANDALONE],
+                p[BEFORE_DISPATCH],
+                p[AT_CLOSE],
+                p[UNUSED]
             );
             let by =
                 |k: usize| std::array::from_fn::<u64, 3, _>(|i| BY_PIPELINE[k][i].load(Relaxed));
@@ -2393,5 +2536,50 @@ mod raster_tests {
         r.ForcedSampleCount = 0;
         r.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
         assert_eq!(raster(&r), Err(RasterRefused::Conservative));
+    }
+}
+
+#[cfg(test)]
+mod pass_plan_tests {
+    use super::census::PassPlan;
+
+    /// [passes, draws, folded, standalone, by dispatch, by clear, unused,
+    /// standalone before a dispatch, at close].
+    fn plan(steps: &[(&str, usize)]) -> [u64; 9] {
+        let mut p = PassPlan::default();
+        for &(s, r) in steps {
+            match s {
+                "rt" => p.targets(&[r], 0),
+                "rtd" => p.targets(&[r], 99),
+                "clear" => p.clear(r),
+                "draw" => p.work(false),
+                "dispatch" => p.work(true),
+                _ => unreachable!(),
+            }
+        }
+        p.counts()
+    }
+
+    #[test]
+    fn passes_and_clears() {
+        // Clear the target and depth, then draw: one pass, both as load actions.
+        assert_eq!(
+            plan(&[("clear", 1), ("clear", 99), ("rtd", 1), ("draw", 0), ("draw", 0)]),
+            [1, 2, 2, 0, 0, 0, 0, 0, 0]
+        );
+        // A clear of something else, a dispatch in the middle, then the same targets again.
+        assert_eq!(
+            plan(&[("rt", 1), ("clear", 5), ("draw", 0), ("dispatch", 0), ("draw", 0)]),
+            [2, 2, 0, 1, 1, 0, 0, 0, 0]
+        );
+        // Clearing a target mid-pass splits it; a change with no draw makes none.
+        assert_eq!(
+            plan(&[("rt", 1), ("draw", 0), ("clear", 1), ("draw", 0), ("rt", 2), ("rt", 3), ("draw", 0)]),
+            [3, 3, 1, 0, 0, 1, 1, 0, 0]
+        );
+        // A clear, then a dispatch: it runs before the dispatch, as a pass of its own.
+        assert_eq!(plan(&[("rt", 1), ("clear", 1), ("dispatch", 0), ("draw", 0)]), [1, 1, 0, 1, 0, 0, 0, 1, 0]);
+        // Setting the same targets again changes nothing; a clear left at close is a pass.
+        assert_eq!(plan(&[("rt", 1), ("draw", 0), ("rt", 1), ("draw", 0), ("clear", 4)]), [1, 2, 0, 1, 0, 0, 0, 0, 1]);
     }
 }

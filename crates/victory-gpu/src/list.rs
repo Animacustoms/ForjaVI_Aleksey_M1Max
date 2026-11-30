@@ -615,6 +615,7 @@ extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         end_hoist(this);
+        with_state(this, |_, s| s.pass_plan.close());
         host.close();
     }
     S_OK
@@ -1272,6 +1273,7 @@ extern "system" fn clear_rtv(
                 )]);
             }
             crate::native_metal::census::pass(1);
+            with_state(this, |_, s| s.pass_plan.clear(record.resource as usize));
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -1313,6 +1315,7 @@ extern "system" fn clear_dsv(
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             crate::native_metal::census::pass(2);
+            with_state(this, |_, s| s.pass_plan.clear(record.resource as usize));
             list.list.ClearDepthStencilView(
                 dsv,
                 D3D12_CLEAR_FLAGS(flags as i32 & 3),
