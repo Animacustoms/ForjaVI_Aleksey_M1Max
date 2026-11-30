@@ -322,3 +322,27 @@ The open item from PROGRESS.md: Metal refuses NoCopy for private regions whose p
   - The §6 rule still applies: on decommit or remap, drop the alias and the buffer together.
   - Watches never see GPU writes, by nature, so anything that depends on them for GPU-written pages needs its own signal (the same as today's copy-back).
 - If the alias can't be taken early, "make the buffer while RW" works too. The writes the title makes in that window then have to be counted as dirty, for example by marking the whole region written after the creation.
+
+---
+
+## 10. Measured: residency for the textures a heap reaches by index (30 Nov 2026, M5 Pro 24 GB)
+
+The open item of section 7 and of the census (COMPATIBILITY.md): 75 % of binds are of shaders that index the descriptor heap themselves, so the textures they read are named by no table and `Cmd::UseTextures` cannot declare them. What makes such textures resident without a cost on every pass? Measured by `victory-metal-host`'s `residency::tests::cost_of_residency_per_pass` (an ignored test, `cargo test -p victory-metal-host --release --target x86_64-apple-darwin -- --ignored --nocapture cost_of_residency_per_pass`; x86_64 under Rosetta, as the dylib runs; real GPU, Apple M5 Pro, macOS 27.2.1). N private 4x4 RGBA8 textures filled by a blit, a heap of N 24-byte entries naming them, a pass is an empty render pass (the render columns) or one dispatch of 64 threads each reading one texture through its entry (the compute columns), 64 passes to a command buffer. Times are per pass.
+
+| Textures | Way | Encode, compute | Encode, render | Commit and finish, render | One pass a command buffer | Set: build, then +64 and commit |
+|---:|---|---:|---:|---:|---:|---|
+| 1,024 | nothing | 0.4 us | 4.9 us | 10 us | 173 us | |
+| 1,024 | `useResources` of all, each pass | 8.6 us | 22.5 us | 322 us | 257 us | |
+| 1,024 | queue-attached set | 0.5 us | 5.8 us | 12 us | 166 us | 0.2 ms, 0.01 ms |
+| 4,096 | nothing | 0.4 us | 5.1 us | 10 us | 163 us | |
+| 4,096 | `useResources` of all, each pass | 42 us | 123 us | **2,632 us** | 587 us | |
+| 4,096 | queue-attached set | 0.5 us | 4.8 us | 13 us | 174 us | 0.8 ms, 0.01 ms |
+| 16,384 | nothing | 0.6 us | 5.8 us | 11 us | 167 us | |
+| 16,384 | `useResources` of all, each pass | 671 us | 517 us | **32,711 us** | 2,405 us | |
+| 16,384 | queue-attached set | 0.7 us | 5.9 us | 13 us | 221 us | 3.7 ms, 0.02 ms |
+
+- **Declaring everything on every pass is not an option.** 16,384 textures cost half a millisecond to encode and 33 ms to commit and finish per render pass. Already 4,096 textures cost 2.6 ms a pass, and 4,315 is what the game's set held (C3c, below): the census sees about 90 render passes a frame in the prison cell (N17), so declaring them all every pass would cost a quarter of a second a frame.
+- **A residency set costs nothing per pass.** `MTLResidencySet` of the textures, added to the queue once (`addResidencySet`): no encode cost, no commit cost above the empty pass; one pass to a command buffer is 3 us per 1,000 textures dearer (221 against 167 us at 16,384). Building it for 16,384 textures takes 3.7 ms, and 64 more added (with a commit) 0.02 ms: texture churn costs next to nothing. The set's own memory is 4 MiB at 16,384 textures.
+- **All reads were right in every way, including nothing declared.** Plain private textures made by `newTexture`, and textures placed in a heap, read correctly through their entries' `gpuResourceID` with no declaration, no set, and with a set holding the heap instead of the textures (tests `placed_textures_are_read_through_heap_entries`, `a_view_is_read_through_its_base_or_by_itself`; Metal API validation on). So on this Mac the declaration is the documented rule (the section 7 probe 5 showed it fails for NoCopy buffers, which are not device allocations), not something a read shows when it is missing. A set that holds a texture view or its base reads right both ways.
+- **The price of a set is wired memory** (RESIDENCY_16GB.md: a set keeps what it holds wired and the kernel cannot take it back under pressure). For textures that is the textures the bridge keeps (the Mac side logs their bytes with the set), not new allocations: D3DMetal made them. D11 chose per-pass declaration for the textures a table names because a pass reads few of them; for a bindless pass the textures it reads are unknown, so there is nothing to declare per pass. The set is therefore a separate, default-off choice (`VICTORY_METAL_TEXTURE_RESIDENCY=1`, DECISIONS.md D12), not a change to D11.
+- **In the game** (C3c, COMPATIBILITY.md; nothing drawn natively): the set held 4,315 allocations at the end of a 9.5-minute run: 2,500 textures of their own (2,200 MiB) and 1,815 views (3,465 MiB as the set counts them); 24,363 added, 20,048 removed, 10,768 commits in 84.8 ms in all, so keeping the set up to date cost 8 us a commit. What it costs a native frame, and the wired memory it adds on a 24 GB Mac (up to the 2.2 GiB of textures; RESIDENCY_16GB.md measured the wiring for buffers only), is not measured.

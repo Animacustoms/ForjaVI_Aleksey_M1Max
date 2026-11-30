@@ -45,7 +45,7 @@ With 6 GB of ballast (fits in RAM):
 
 **Suggestion for M4 (residency on 16/24 GB):**
 - One `MTLResidencySet` for the canonical section buffers, added to the queue once.
-- Leave textures and other allocations out of it, so the kernel can still reclaim those.
+- Leave textures and other allocations out of it, so the kernel can still reclaim those. (For the textures a bindless shader reads, whose use a pass cannot declare, DECISIONS.md D12 makes the opposite choice behind a default-off switch; the per-pass alternative was measured in BINDING_SYNC.md section 10.)
 - On 16 GB, watch `recommendedMaxWorkingSetSize` (12.71 GB here) minus the sections' 7 GB: that is the budget for everything else the GPU holds.
 
 ## Not covered yet

@@ -29,7 +29,7 @@ Measured 30 Nov 2026 on `78a1c25a` (the `integration` head; no code changed for 
 | NATIVE_WITH_ADAPTATION | Works through a layer that exists but sits behind a switch or has only run in encode tests | `typed buffers` (texture buffer view, `VICTORY_METAL_TYPED`, gap fold `_TYPED_FOLD`); `textures` that got a native entry (bridge texture or texture view, `mirror texture views`); samplers (static sampler entries) | A texture bind served by the per-bind check (`served natively`, residency by `UseTextures`); a render target or depth view attached through a bridge texture or mip/slice view |
 | TRANSLATION_REQUIRED | Only works through VIctory's own copy and translation path today (the D3D12 path stays) | `buffers outside the registry`; `textures` with no native entry (`another format`, `view refused`) | Pipeline with no native copy (`pipeline`); title copies or root arguments the native side cannot take (`title copies`, `root arguments`, `host values in constants`) |
 | UNSUPPORTED | A limit of Metal or the converter recorded in this repository | Not separable in the census: RGB32 typed formats are inside `typed buffers` and not counted apart | `rasterizer states: refused ... conservative`; `graphics pipelines with the depth bounds test`; mesh outputs over 32 KiB (a log warning); partial clears and rectangles (`render state`) |
-| UNKNOWN | The counters cannot say | `other` (a resource with neither buffer bytes nor a texture copy) | A blocker whose cause is not split: texture slots `outside the bound heaps`, textures reached by indexing the heap (`bindless`), `immediate writes`, the part of `render targets` that no view counter explains |
+| UNKNOWN | The counters cannot say | `other` (a resource with neither buffer bytes nor a texture copy) | A blocker whose cause is not split: `immediate writes`, the part of `render targets` that no view counter explains |
 
 A submission is as bad as its worst reason, and the census keeps only per-reason counts ("in" the submission, and "alone" stopping it), not combinations. So only NATIVE_READY is exact at submission level; the other classes are given per reason, bind or slot.
 
@@ -119,12 +119,34 @@ Reasons, as share of submissions "in" (and "alone" stopping):
 - **Rasterizer and render state:** 16 pipelines refused for conservative rasterization, 2 with a depth bounds test (the host has none; bounds are ignored), 1 mesh pipeline over Metal's 32 KiB output limit (log warning); 76,660 draws of a refused rasterizer state, in 6,551 of 73,550 lists with draws (C3b run).
 - **Value writes and copies (S2 and up):** the "value writes" census finds 41,186 of 42,568 submissions with writes all storable by registry presence (96.8 %, C3b run), yet the recorder's `immediate writes` reason stops 60.4 % of the cell's submissions. The recorder uses `resolve_buffer`, which also needs the Mac side to have answered the buffer's GPU address; the census uses the registry only. So the destination of those writes is in the registry but has no answered Mac-side buffer. Which memory it is, is not measured.
 
+### Why a slot is outside the bound heaps (C3c, 30 Nov 2026)
+
+One more run of the C3b switch set plus `VICTORY_METAL_TEXTURE_RESIDENCY=1`, on `native-bindless-textures` (built from `integration` b062d7a0 plus the counters of `draw/native_slots.rs`; same shader cache key). The game window was closed from outside after 57 of 66 cell frames (the run's last frames are a heavier scene, 7,100 draws a frame), so these are run totals up to that point, loading included, and its frame time is not compared with C3b's. The census splits the old block `a slot outside the bound heaps` into eleven causes, counted per stopped bind (its first failing slot) and per failing slot:
+
+| | Run total |
+|---|---:|
+| Binds reading textures or samplers | 3,911,825 |
+| Served natively | 512,298 (13.1 %; C3b 13.0 %) |
+| Stopped: a slot outside the bound heaps | 3,309,406 (84.6 %; C3b 84.7 %) |
+| Stopped: a texture slot with no native texture | 90,121 (2.3 %) |
+| Failing slots of stopped binds, root parameter not a table | 11,947,021, **every one a sampler** |
+| Failing slots, texture without a native texture | 4,353,408 (no sampler) |
+| Slots past their heap's end (any distance), a table in a heap the list did not bind, a table in no registered heap, no heap bound, a sampler table made afresh, a heap without a host heap or a mirror, a root parameter the title did not set | **0** each |
+| Stopped binds that are also bindless | 2,705,867 of the 3,309,406 (81.8 %) |
+| Stages with tables made afresh in dynamic slots | 0 |
+| Binds of shaders that index the heap themselves | 6,355,628 |
+
+- **The cause is a sampler that is not in a heap.** The block counted every used-resource entry whose root is not a table as a slot outside the bound heaps. Those entries are `RootType::ImmediateSampler` ("a sampler the root signature fixes": its words are in the shader's code, `victory-shader/src/native.rs`): they are no slot of any heap, and the pipeline's static sampler table (`args::sampler_table`, in the top-level arguments; the arguments census says it is whole for 99.988 % of binds) serves them. The counters show only "root parameter not a table, all samplers"; that these are the immediate samplers is an inference from the code (the FSPX parser knows only table, root-descriptor and immediate roots; the XDAT used-resource list accepts any root type), not counted by root type: the next census should count them by root type.
+- So it was not the bound heap differing from the mirrored one, not dynamic indices, not unbounded ranges, and not the range arithmetic: every such counter is 0 in 3.9 M binds.
+- **Fixed** in `14864934` (the check leaves immediate samplers out, counted as `immediate samplers left to the static sampler table`). **Not re-measured:** what share of binds is served natively once they no longer stop. It is at most 97.7 % (the 2.3 % with a texture slot that has no native texture stay stopped, and the 4.35 M failing texture slots of stopped binds say that more binds than the 90,121 counted first fail there too); the mirror's own counts say 11 % of the texture slots made have no native entry (view refused by Metal, another format), which would stop binds with several textures. A new census after the fix is the way to know.
+- **Bindless:** 6.36 M binds index the heap themselves (more than the binds that read textures through tables: many read buffers through it). Of the stages the check ran on (a bind has several), 135,241 served and 2,765,705 stopped were bindless. With the residency set the Mac side logs 4,315 allocations at the end (2,500 textures of their own, 2,200 MiB, and 1,815 views; 3,465 MiB as the set counts them), 24,363 added, 20,048 removed, 10,768 commits taking 84.8 ms in all (8 us a commit) in a run of 9.5 minutes. Nothing was drawn, so no native pass has read a texture through the set; the cost per pass is measured in a host test only (BINDING_SYNC.md section 10).
+
 ### Top 3 blockers by share of submissions (C3b cell, 41,197 submissions with work)
 
 | | Reason | In | Alone | What it is |
 |---|---|---:|---:|---|
 | 1 | `format reads` | 80.4 % | 0.01 % (32.2 % in C3a, textures unchecked) | Static per-shader flag for any stage that reads or writes a buffer with a format; not lifted by the served typed views |
-| 2 | `textures` | 78.6 % | 1.7 % | 84.7 % of texture binds refused as a slot outside the bound heaps; 75 % of binds index the heap themselves |
+| 2 | `textures` | 78.6 % | 1.7 % | 84.7 % of texture binds refused as a slot outside the bound heaps: immediate samplers, which are no heap slots at all (see "Why a slot is outside the bound heaps" below; fixed in the check, not re-measured); 75 % of binds index the heap themselves |
 | 3 | `immediate writes` | 60.4 % | 10.7 % | Destination without an answered Mac-side buffer |
 
 Next are `render state` (34.2 %), `render targets` (14.3 %), `title copies` (7.1 %), VIctory's own passes (7.2 %) and `root arguments` (3.6 %); `pipeline` is 0.02 %. Order by "alone" instead and `immediate writes` leads (10.7 %), then `textures` (1.7 %).
@@ -171,4 +193,5 @@ Frame time of D1: 251 ms median over the 12 measured lines (range 241-351 ms), a
 - Execution: nothing drawn natively, no shadow compare, no native frame time.
 - Other scenes (the boat, the opening, the yard) and other Macs; one scene on one 24 GB M5 Pro.
 - Combinations of reasons per submission; (the destination memory of `immediate writes`: measured in D1, below, for registered memory; the memory outside the registry is not described yet); the cause of the 14.3 % `render targets` stops; the share of RGB32 typed slots; textures a bindless shader reaches; the cause of "a slot outside the bound heaps"; the cost of `useResource` per pass; the effect of `VICTORY_METAL_TYPED_FOLD`, `VICTORY_METAL_LIFT` and `VICTORY_METAL_CPU_WRITES` (none run in the game); a 66-line census with the per-bind format check; whether the served typed views need `useResource` in a native pass.
+- Combinations of reasons per submission; the destination memory of `immediate writes`; the cause of the 14.3 % `render targets` stops; the share of RGB32 typed slots; what a bindless read finds in a native frame (nothing is drawn natively; the residency set's cost per pass is measured in a host test only, BINDING_SYNC.md section 10); the effect of `VICTORY_METAL_TYPED_FOLD` and `VICTORY_METAL_LIFT`.
 - Repeat runs for S1, S3a and S3b (one each); C3a's title copy and root argument counters are not reproduced.

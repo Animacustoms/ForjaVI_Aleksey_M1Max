@@ -2,7 +2,8 @@
 # Builds victory-metal-host (x86_64 Mac dylib) and the bridge's write_values,
 # copy_buffers, indirect, native_list, native_draws and render_pass tests (PE), and runs them under VIctory's Wine with the
 # dylib injected, in a Wine prefix of its own (it never touches the game's).
-# No metallib needed. Arguments name the tests to run (default: all).
+# No metallib needed. Arguments name the tests to run (default: all);
+# native_draws runs twice, the second time with VICTORY_METAL_TEXTURE_RESIDENCY=1.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT"
@@ -33,5 +34,12 @@ for t in $TESTS; do
     ARGS=()
     [ "$t" = native_list ] && ARGS=("Z:${SMOKE//\//\\}\\smoke.dxil")
     /usr/bin/env DYLD_INSERT_LIBRARIES="$HOST" "$WINE" "$TD/x86_64-pc-windows-gnullvm/release/examples/$t.exe" ${ARGS[@]+"${ARGS[@]}"} || status=1
+    # native_draws again with the Mac side's texture residency set on
+    # (VICTORY_METAL_TEXTURE_RESIDENCY=1): the textures its bindless case reads
+    # are then resident through one MTLResidencySet on the native queue.
+    if [ "$t" = native_draws ]; then
+        rm -f "$OUT"/box.*
+        VICTORY_METAL_TEXTURE_RESIDENCY=1 /usr/bin/env DYLD_INSERT_LIBRARIES="$HOST" "$WINE" "$TD/x86_64-pc-windows-gnullvm/release/examples/$t.exe" || status=1
+    fi
 done
 exit $status

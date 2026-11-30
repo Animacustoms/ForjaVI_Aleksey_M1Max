@@ -159,6 +159,9 @@ fn serve(shared: Shared) {
     };
     shared.set_device(&device.name().to_string());
     crate::identity::serve(&shared);
+    // The textures shaders reach through heap entries stay resident through
+    // a set on the queue (`VICTORY_METAL_TEXTURE_RESIDENCY=1`).
+    crate::residency::attach(&device, &queue, crate::identity::resident_textures);
     let mut s = Server {
         device,
         queue,
@@ -209,6 +212,7 @@ fn serve(shared: Shared) {
             // the longer the ring stays empty (up to 1 ms): spinning on, under
             // Rosetta, kept a core busy while the title loaded.
             idle += 1;
+            crate::residency::flush_idle();
             if idle < 2_000 {
                 std::hint::spin_loop();
             } else {
@@ -980,6 +984,9 @@ impl Server {
         });
         // SAFETY: the block is valid and Metal copies it.
         unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        // The textures kept since the last commit are in the set before this
+        // buffer's turn.
+        crate::residency::flush();
         cb.commit();
         shared.header().submitted.store(fence, Ordering::Release);
     }
@@ -1485,6 +1492,7 @@ impl Server {
             Cmd::MakeTexture { id, format, width, height } => {
                 match crate::pass::make_texture(&self.device, format, width, height) {
                     Ok(t) => {
+                        crate::residency::add(&t);
                         self.textures.insert(id, t);
                     }
                     Err(e) => shared.fail(&format!("texture {id}: {e}")),

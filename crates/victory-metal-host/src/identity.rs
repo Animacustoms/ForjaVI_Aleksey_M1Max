@@ -28,8 +28,10 @@ use victory_metal_proto::{Shared, TextureDesc};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
-/// A kept texture.
-struct Kept(Texture);
+/// A kept texture, and whether it is in the native queue's residency set
+/// (`crate::residency`): texture buffer views are not, they live in their
+/// buffer's memory.
+struct Kept(Texture, bool);
 
 // SAFETY: Metal resources may be used and released from any thread; the
 // table only holds and hands out references.
@@ -133,12 +135,49 @@ pub fn make_view(base: Option<Texture>, v: &victory_metal_proto::TextureView) ->
     };
     VIEWS[0].fetch_add(1, Relaxed);
     let id = view.gpuResourceID().to_raw();
+    keep(v.view, view, true);
+    id
+}
+
+/// Keeps `texture` as bridge texture `id`, in the residency set if it is
+/// one shaders read through heap entries (`resident`).
+fn keep(id: u32, texture: Texture, resident: bool) {
     TEXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_default()
-        .insert(v.view, Kept(view));
-    id
+        .insert(id, Kept(texture.clone(), resident));
+    if resident {
+        crate::residency::add(&texture);
+    }
+}
+
+/// The kept textures that belong in the residency set, for the set's start.
+pub fn resident_textures() -> Vec<Texture> {
+    TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|t| t.values().filter(|k| k.1).map(|k| k.0.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// What the residency set holds, counted from the kept textures: how many
+/// are textures of their own, how many views of one, and the bytes of the
+/// textures of their own (a view shares its texture's storage).
+fn resident_stats() -> (usize, usize, u64) {
+    use objc2_metal::MTLResource;
+    let kept = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut own, mut views, mut bytes) = (0, 0, 0u64);
+    for k in kept.iter().flat_map(|t| t.values()).filter(|k| k.1) {
+        if k.0.parentTexture().is_some() {
+            views += 1;
+        } else {
+            own += 1;
+            bytes += k.0.allocatedSize() as u64;
+        }
+    }
+    (own, views, bytes)
 }
 
 /// The PE side let go of bridge texture `id`.
@@ -148,8 +187,11 @@ pub fn forget(id: u32) {
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|t| t.remove(&id));
-    if gone.is_some() {
+    if let Some(Kept(texture, resident)) = gone {
         FORGOTTEN.fetch_add(1, Relaxed);
+        if resident {
+            crate::residency::remove(&texture);
+        }
     }
 }
 
@@ -222,11 +264,7 @@ pub fn make_buffer_view(
     };
     BUFFER_MADE[0].fetch_add(1, Relaxed);
     let resource = texture.gpuResourceID().to_raw();
-    TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_default()
-        .insert(view, Kept(texture));
+    keep(view, texture, false);
     BUFFER_VIEWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -389,11 +427,7 @@ pub fn made(kind: usize, descriptor: *mut c_void, texture: *mut c_void) {
             // SAFETY: as above.
             unsafe { Shared::new(base as *mut u8) }
                 .set_texture_resource(t.gpuResourceID().to_raw(), t.textureType().0 as u32);
-            TEXTURES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_default()
-                .insert(id, Kept(t));
+            keep(id, t, true);
             KEPT.fetch_add(1, Relaxed);
         }
     } else {
@@ -442,6 +476,13 @@ fn report() {
         VIEWS[1].load(Relaxed),
         formats.join(", ")
     );
+    if let Some(line) = crate::residency::report() {
+        let (own, views, bytes) = resident_stats();
+        eprintln!(
+            "victory-metal: {line}; of the kept: {own} textures of their own ({} MiB), {views} views",
+            bytes >> 20
+        );
+    }
 }
 
 #[cfg(test)]
