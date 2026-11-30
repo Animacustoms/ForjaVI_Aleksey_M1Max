@@ -1,6 +1,6 @@
-# What's new on `main-mac`
+# What's new in ApplePickerVI
 
-The `main-mac` branch runs VIctory on Apple Silicon. It starts from VIctory for macOS (Wine plus D3DMetal) and adds fixes from the Windows forks that already run the game well. Every change is tested on one MacBook Pro (M4 Pro, 48 GB) with the Xbox Series X profile.
+ApplePickerVI is the `main-mac` branch: it runs VIctory on Apple Silicon. It starts from VIctory for macOS (Wine plus D3DMetal) and adds fixes from the Windows forks that already run the game well. Every change is tested on one MacBook Pro (M4 Pro, 48 GB) with the Xbox Series X profile.
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
