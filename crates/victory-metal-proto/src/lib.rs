@@ -195,9 +195,14 @@ pub enum Cmd<'a> {
     /// Shader Converter (macOS 26, Apple9; entry point `victory_main`) with
     /// this root signature (`params`: 20 bytes each, `samplers`: D3D12's
     /// static sampler descriptions, 52 bytes each). `reply` (PE memory, 0:
-    /// none) gets 1 when it is made, 2 when not.
+    /// none) gets 1 when it is made, 2 when not. `stage` is Metal Shader
+    /// Converter's (`IRShaderStage`): compute (8) makes pipeline `id`; a
+    /// graphics stage (vertex 1, fragment 2, mesh 5, amplification 6) is
+    /// converted and made a Metal function, which render pipelines are to
+    /// use (M3; for now it is counted only).
     MakeComputeDxil {
         id: u32,
+        stage: u32,
         flags: u32,
         params: &'a [u8],
         samplers: &'a [u8],
@@ -216,6 +221,9 @@ pub enum Cmd<'a> {
         reply: u64,
     },
 }
+
+/// Metal Shader Converter's compute stage (`IRShaderStageCompute`).
+pub const STAGE_COMPUTE: u32 = 8;
 
 /// The root parameters of a [`Cmd::MakeComputeDxil`], as stored.
 pub fn root_params(b: &[u8]) -> impl Iterator<Item = RootParam> + '_ {
@@ -308,13 +316,25 @@ impl Record {
         dxil: &[u8],
         reply: u64,
     ) -> Record {
+        Record::make_stage_dxil(id, STAGE_COMPUTE, flags, params, samplers, dxil, reply)
+    }
+    /// As [`Record::make_compute_dxil`], for any `IRShaderStage`.
+    pub fn make_stage_dxil(
+        id: u32,
+        stage: u32,
+        flags: u32,
+        params: &[RootParam],
+        samplers: &[[u32; 13]],
+        dxil: &[u8],
+        reply: u64,
+    ) -> Record {
         let mut r = Record::new(Op::MakeComputeDxil)
             .u32(id)
             .u32(flags)
             .u32(params.len() as u32)
             .u32(samplers.len() as u32)
             .u32(dxil.len() as u32)
-            .u32(0)
+            .u32(stage)
             .u64(reply);
         for p in params {
             r = r
@@ -485,6 +505,10 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
             need(b + nd)?;
             Some(Cmd::MakeComputeDxil {
                 id: u32_at(p, 0),
+                stage: match u32_at(p, 20) {
+                    0 => STAGE_COMPUTE,
+                    s => s,
+                },
                 flags: u32_at(p, 4),
                 params: &p[32..a],
                 samplers: &p[a..b],
@@ -799,6 +823,7 @@ mod tests {
                     9,
                     Cmd::MakeComputeDxil {
                         id: 7,
+                        stage: STAGE_COMPUTE,
                         flags: 3072,
                         params,
                         samplers,

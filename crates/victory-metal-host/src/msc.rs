@@ -10,7 +10,6 @@ use victory_metal_proto::RootParam;
 /// The entry point every converted shader gets.
 pub const ENTRY: &str = "victory_main";
 const ENTRY_C: &CStr = c"victory_main";
-const STAGE_COMPUTE: u32 = 8; // IRShaderStageCompute
 const GPU_APPLE9: u32 = 1009; // IRGPUFamilyApple9
 const OS_MACOS: u32 = 0; // IROperatingSystem_macOS
 const ROOT_SIGNATURE_1_1: u32 = 2; // IRRootSignatureVersion_1_1
@@ -128,9 +127,11 @@ fn api() -> Result<&'static Api, String> {
     .map_err(Clone::clone)
 }
 
-/// The metallib of compute shader `dxil` with this root signature.
-pub fn compute(
+/// The metallib of shader `dxil` for `stage` (`IRShaderStage`) with this
+/// root signature.
+pub fn convert(
     dxil: &[u8],
+    stage: u32,
     flags: u32,
     params: impl Iterator<Item = RootParam>,
     samplers: &[u8],
@@ -196,12 +197,14 @@ pub fn compute(
             Err(format!("conversion refused (error {code})"))
         } else {
             let lib = (api.metallib_create)();
-            let r = if (api.get_metallib)(out, STAGE_COMPUTE, lib) {
+            let r = if (api.get_metallib)(out, stage, lib) {
                 let mut bytes = vec![0u8; (api.metallib_size)(lib)];
                 (api.metallib_bytes)(lib, bytes.as_mut_ptr());
                 Ok(bytes)
             } else {
-                Err("no compute metallib in the converted object".into())
+                Err(format!(
+                    "no metallib for stage {stage} in the converted object"
+                ))
             };
             (api.metallib_destroy)(lib);
             (api.object_destroy)(out);

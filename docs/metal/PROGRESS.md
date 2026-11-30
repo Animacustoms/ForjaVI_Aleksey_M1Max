@@ -95,8 +95,21 @@
   - Consequence: order on the GPU (D10), but exchange data only through title memory the backend shares itself, never through D3DMetal's mapped heaps or its shadows.
   - Native dispatches pay off where their inputs and outputs live in title memory and the D3D12 work in the same submission does not depend on them. Otherwise whole submissions natively (M3).
 
+- **All GTA VI pipeline stages are made natively in the game (runs N9 and N10):**
+
+  | Stage | Made | Refused |
+  |---|---:|---:|
+  | Compute | 1,197 | 0 |
+  | Vertex | 656 | 0 |
+  | Pixel | 1,500 | 0 |
+  | Mesh | 1,101 | 0 |
+
+  - Same DXIL and root signatures as the D3D12 path, converted in the dylib (ring command with an `IRShaderStage`; graphics stages become Metal functions, so far only counted).
+  - Frame time per 1,000 draws unchanged (43.1 vs 42.7 ms).
+  - The interop A test with D3D12 default buffers was dropped: D3DMetal's results reach title memory only through VIctory's CPU copy-back, so inside one submission native work never sees fresh D3D results. Mixed submissions therefore go native whole (M3).
+
 ## Backlog (by priority)
-1. M2: the first end-to-end shader, our emitter → MSC → bridge → GPU, with a verified result (an agent is on it).
+1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.
 3. M2: route the title's compute dispatches with buffer-only bindings to the bridge, behind a switch.
 2. M1 rest: `VICTORY_METAL=1` in victory.sh and play scripts; a registry from title mapping to buffer in victory-gpu (one buffer per VirtualAlloc region or section view).

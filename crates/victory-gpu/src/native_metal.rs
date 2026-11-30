@@ -214,9 +214,93 @@ pub(crate) fn compute_pipeline(
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
     dxil: &[u8],
 ) {
+    let Some(mut s) = state() else { return };
+    let (params, samplers) = root_signature(params, samplers);
+    let id = s.next;
+    s.next += 1;
+    let answer = Box::new(0u64);
+    // The heap flags, as the host root signature sets them (compute: no input layout).
+    s.client.push(&Record::make_compute_dxil(
+        id,
+        0xc00,
+        &params,
+        &samplers,
+        dxil,
+        &*answer as *const u64 as u64,
+    ));
+    PIPELINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(answer);
+}
+
+/// Graphics stages sent to the Mac side, by `IRShaderStage`, with their
+/// answers: counted in the census line.
+static STAGES: Mutex<Vec<(u32, Box<u64>)>> = Mutex::new(Vec::new());
+
+/// Has the Mac side convert graphics stage `dxil` (D3D12's `visibility`
+/// names the stage) with the host root signature (M3; counted only).
+pub(crate) fn graphics_stage(
+    visibility: windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY,
+    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
+    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+    dxil: &[u8],
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let stage = match visibility {
+        D3D12_SHADER_VISIBILITY_VERTEX => 1,
+        D3D12_SHADER_VISIBILITY_PIXEL => 2,
+        D3D12_SHADER_VISIBILITY_MESH => 5,
+        D3D12_SHADER_VISIBILITY_AMPLIFICATION => 6,
+        _ => return,
+    };
+    let Some(mut s) = state() else { return };
+    let (params, samplers) = root_signature(params, samplers);
+    let id = s.next;
+    s.next += 1;
+    let answer = Box::new(0u64);
+    // The host root signature's flags for graphics: input layout and both heaps.
+    s.client.push(&Record::make_stage_dxil(
+        id,
+        stage,
+        0xc01,
+        &params,
+        &samplers,
+        dxil,
+        &*answer as *const u64 as u64,
+    ));
+    STAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((stage, answer));
+}
+
+/// Per stage (vertex, pixel, mesh, amplification): sent, made, refused.
+fn stage_counts() -> [(usize, usize, usize); 4] {
+    let list = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+    std::array::from_fn(|k| {
+        let stage = [1, 2, 5, 6][k];
+        let of: Vec<u64> = list
+            .iter()
+            .filter(|(s, _)| *s == stage)
+            // SAFETY: the Mac side writes each answer once.
+            .map(|(_, a)| unsafe { std::ptr::read_volatile(&**a) })
+            .collect();
+        (
+            of.len(),
+            of.iter().filter(|&&v| v == 1).count(),
+            of.iter().filter(|&&v| v == 2).count(),
+        )
+    })
+}
+
+/// The host root signature (`pipeline::host`) as the ring carries it.
+fn root_signature(
+    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
+    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+) -> (Vec<victory_metal_proto::RootParam>, Vec<[u32; 13]>) {
     use victory_metal_proto::RootParam;
     use windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    let Some(mut s) = state() else { return };
     let params: Vec<RootParam> = params
         .iter()
         .map(|p| {
@@ -244,22 +328,7 @@ pub(crate) fn compute_pipeline(
         // SAFETY: D3D12's static sampler description is 13 four-byte fields.
         .map(|d| unsafe { std::ptr::from_ref(d).cast::<[u32; 13]>().read() })
         .collect();
-    let id = s.next;
-    s.next += 1;
-    let answer = Box::new(0u64);
-    // The heap flags, as the host root signature sets them (compute: no input layout).
-    s.client.push(&Record::make_compute_dxil(
-        id,
-        0xc00,
-        &params,
-        &samplers,
-        dxil,
-        &*answer as *const u64 as u64,
-    ));
-    PIPELINES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(answer);
+    (params, samplers)
 }
 
 /// Compute pipelines sent, made and refused on the Mac side so far.
@@ -425,6 +494,14 @@ pub(crate) mod census {
             let (sent, made, refused) = super::pipeline_counts();
             tracing::info!(
                 "native Metal compute pipelines from DXIL: {sent} sent, {made} made, {refused} refused"
+            );
+            let st = super::stage_counts();
+            tracing::info!(
+                "native Metal graphics stages from DXIL (sent, made, refused): vertex {:?}, pixel {:?}, mesh {:?}, amplification {:?}",
+                st[0],
+                st[1],
+                st[2],
+                st[3]
             );
         }
     }

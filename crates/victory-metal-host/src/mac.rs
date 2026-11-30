@@ -217,6 +217,8 @@ struct Server {
 /// A compute pipeline to convert from DXIL and make.
 struct Job {
     id: u32,
+    /// `IRShaderStage`: compute makes a pipeline, a graphics stage a function.
+    stage: u32,
     flags: u32,
     params: Vec<u8>,
     samplers: Vec<u8>,
@@ -224,7 +226,9 @@ struct Job {
 }
 
 /// A conversion's result.
-struct Done(u32, Result<Pipeline, String>);
+/// A compute pipeline, or `None` for a graphics stage's function (made, and
+/// for now dropped: render pipelines are M3).
+struct Done(u32, Result<Option<Pipeline>, String>);
 
 /// What crosses to and from the conversion threads.
 struct SendBox<T>(T);
@@ -399,10 +403,11 @@ impl Server {
             };
             self.pending.remove(&id);
             match made {
-                Ok(p) => {
+                Ok(Some(p)) => {
                     self.pipelines.insert(id, p);
                 }
-                Err(e) => shared.fail(&format!("compute pipeline {id} from DXIL: {e}")),
+                Ok(None) => {}
+                Err(e) => shared.fail(&format!("shader {id} from DXIL: {e}")),
             }
         }
     }
@@ -464,6 +469,7 @@ impl Server {
             }
             Cmd::MakeComputeDxil {
                 id,
+                stage,
                 flags,
                 params,
                 samplers,
@@ -473,6 +479,7 @@ impl Server {
                 self.pending.insert(id);
                 let job = Job {
                     id,
+                    stage,
                     flags,
                     params: params.to_vec(),
                     samplers: samplers.to_vec(),
@@ -626,9 +633,13 @@ impl Server {
 const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
 
 /// Converts `job`'s DXIL and makes its compute pipeline.
-fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Pipeline, String> {
-    let metallib = crate::msc::compute(
+fn make_compute(
+    device: &ProtocolObject<dyn MTLDevice>,
+    job: &Job,
+) -> Result<Option<Pipeline>, String> {
+    let metallib = crate::msc::convert(
         &job.dxil,
+        job.stage,
         job.flags,
         root_params(&job.params),
         &job.samplers,
@@ -639,7 +650,11 @@ fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Pip
     let f = lib
         .newFunctionWithName(&NSString::from_str(crate::msc::ENTRY))
         .ok_or("no victory_main in the converted metallib")?;
+    if job.stage != victory_metal_proto::STAGE_COMPUTE {
+        return Ok(None);
+    }
     device
         .newComputePipelineStateWithFunction_error(&f)
+        .map(Some)
         .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
 }

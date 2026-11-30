@@ -818,6 +818,11 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            for &(shader, visibility) in &stages {
+                if let Some(t) = shader.translated() {
+                    crate::native_metal::graphics_stage(visibility, &params, &samplers, &t.host.dxil);
+                }
+            }
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -935,6 +940,12 @@ impl HostPipeline {
             "host pipeline"
         );
         crate::host::name(&pso, || format!("{shaders:?}"));
+        // The native Metal backend's copies of its stages (M3; counted only).
+        for &(shader, visibility) in &stages {
+            if let Some(t) = shader.translated() {
+                crate::native_metal::graphics_stage(visibility, &params, &samplers, &t.host.dxil);
+            }
+        }
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
