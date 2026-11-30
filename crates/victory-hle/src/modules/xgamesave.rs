@@ -343,10 +343,13 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
+        } else if let Some(name) = decode(&file) {
+            match migrate(root, &name, &path) {
+                Ok(dir) => out.push((name, dir)),
+                Err(error) => {
+                    tracing::warn!(dir = %path.display(), %error, "could not migrate legacy save");
+                }
+            }
         }
     }
     out.sort();
@@ -355,29 +358,30 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    let done = current_named(&dir, name)?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        let mut blobs = Vec::new();
+        for entry in std::fs::read_dir(old)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(blob) = file.to_str().and_then(decode) else {
+                continue;
+            };
+            blobs.push((blob, std::fs::read(entry.path())?));
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        commit(&dir, 1, name, &display, &sources)?;
     }
-    std::fs::remove_dir_all(old).ok()?;
+    std::fs::remove_dir_all(old)?;
     tracing::info!(container = name, "game save moved to the versioned layout");
-    Some(dir)
+    Ok(dir)
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -1337,6 +1341,41 @@ mod tests {
         );
         let v = current_named(&c.dir, "Player").unwrap().unwrap();
         assert_eq!((v.dir.file_name(), v.display.as_str()), (Some("v1".as_ref()), "Chapter 1"));
+    }
+
+    #[test]
+    fn legacy_migration_preserves_the_original_on_a_blob_read_error() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves
+            .path()
+            .join(format!("{:016X}", xuser::XUID))
+            .join("scid");
+        let old = root.join("Player");
+        let blocked = old.join("Save%20Game%20Header");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(old.join("Save%20Game%20Data"), b"data").unwrap();
+        std::fs::write(old.join(".display"), b"Chapter 1").unwrap();
+
+        let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        let container = provider.container("Player");
+        assert!(blocked.is_dir(), "the original save folder was removed");
+        assert_eq!(
+            std::fs::read(old.join("Save%20Game%20Data")).unwrap(),
+            b"data"
+        );
+        assert!(!container.dir.exists(), "a partial version was published");
+
+        std::fs::remove_dir(&blocked).unwrap();
+        std::fs::write(blocked, b"header").unwrap();
+        Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(!old.exists());
+        assert_eq!(
+            read(&container, None).unwrap(),
+            [
+                ("Save Game Data".into(), b"data".to_vec()),
+                ("Save Game Header".into(), b"header".to_vec())
+            ]
+        );
     }
 
     /// An empty configuration id names none. As a folder name it would be

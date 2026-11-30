@@ -1920,6 +1920,8 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::s;
 
+    mod worker_width;
+
     /// Reads slots 0 (raw buffer) and 2 (texture) of the heap and writes
     /// slot 1 (raw unordered buffer): through a table over the heap's
     /// start, the same slots a shader indexing the heap reads.

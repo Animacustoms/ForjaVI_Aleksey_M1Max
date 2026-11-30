@@ -515,6 +515,7 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -526,7 +527,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request);
+        let result = execute(&job.request, &mut input);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -772,16 +773,22 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Bytes reserved for a file input and for the intermediate decoded by
+/// zlib before BCPack. Both buffers coexist during the inflation step.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let options = request.options;
+    let buffered = options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
+    let input = if buffered && options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    let intermediate = if options & ZLIB != 0 && options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else {
+        0
+    };
+    input + intermediate
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -984,7 +991,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1021,7 +1028,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1101,12 +1108,23 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(request: &Request, input: &'a mut Vec<u8>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
+    }
+    // Bound retained scratch per worker. Larger requests keep their existing
+    // temporary allocation and release it before the worker takes another job.
+    const KEEP: usize = 512 * 1024;
+    if size <= KEEP {
+        if size > input.capacity() {
+            input.reserve_exact(size - input.len());
+        }
+        input.resize(size, 0);
+        read_into(request, input)?;
+        return Ok(Cow::Borrowed(input));
     }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
@@ -1407,6 +1425,68 @@ mod tests {
     }
 
     #[test]
+    fn file_input_scratch_reuses_only_small_complete_reads() {
+        let bytes = pattern(512 * 1024 + 1);
+        let (_dir, file) = file_with(&bytes);
+        let mut out = [0u8; 1];
+        let mut scratch = Vec::new();
+        for (offset, size) in [(32, 4096), (64, 512)] {
+            let req = request(ZLIB, out.as_mut_ptr().cast(), 1, file, offset, size);
+            let source = read_source(&req, &mut scratch).expect("file read");
+            assert!(matches!(&source, Cow::Borrowed(_)));
+            assert_eq!(source.as_ref(), &bytes[offset as usize..offset as usize + size]);
+        }
+        let reused = scratch.as_ptr();
+        let oversized = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, bytes.len());
+        let source = read_source(&oversized, &mut scratch).expect("large file read");
+        assert!(matches!(&source, Cow::Owned(_)));
+        assert_eq!(source.as_ref(), bytes);
+        drop(source);
+        assert_eq!(scratch.as_ptr(), reused);
+
+        let short = request(ZLIB, out.as_mut_ptr().cast(), 1, file, bytes.len() as u64 - 2, 8);
+        assert!(read_source(&short, &mut scratch).is_err());
+        let valid = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 1, 8);
+        assert_eq!(read_source(&valid, &mut scratch).unwrap().as_ref(), &bytes[1..9]);
+    }
+
+    #[test]
+    #[ignore = "measures warm file-backed DirectStorage reads"]
+    fn benchmark_zlib_file_input() {
+        const REQUESTS: usize = 96;
+        let mut state = 0x88_2231u32;
+        let plain: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+        let (_dir, file) = file_with(&compressed);
+        let mut out = vec![0u8; plain.len()];
+        let job = request(
+            ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, compressed.len(),
+        );
+        let mut input = Vec::new();
+        for sample in 0..=7 {
+            for _ in 0..8 {
+                assert_eq!(execute(&job, &mut input), Ok(()));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..REQUESTS {
+                assert_eq!(execute(&job, &mut input), Ok(()));
+            }
+            let duration = start.elapsed();
+            assert_eq!(out, plain);
+            if sample > 0 {
+                eprintln!("dstorage-input sample={sample} requests={REQUESTS} wall_ns={}", duration.as_nanos());
+            }
+        }
+    }
+
+    #[test]
     fn raw_and_zlib_reads_from_a_file() {
         let plain = pattern(300_000);
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
@@ -1642,6 +1722,41 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn staging_bounds_zlib_bcpack_intermediates_from_memory() {
+        with_test_tables();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let mut outputs = [[0u8; 16]; 2];
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let options = ZLIB | (4 << 1) | MEMORY_SOURCE;
+        let intermediate = 24 << 20;
+        for out in &mut outputs {
+            let mut r = request(
+                options, out.as_mut_ptr().cast(), 16, packed.as_ptr().cast(), 0, packed.len(),
+            );
+            r.intermediate_size = intermediate;
+            l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(r));
+        }
+        l.submit(0);
+        let first = l.start().expect("first read has space");
+        assert_eq!(execute(&first.request, &mut Vec::new()), Ok(()));
+        assert_eq!(outputs[0], bc4_blocks());
+        let second = l.start();
+        assert_eq!(
+            l.staged,
+            u64::from(intermediate),
+            "charge allocated scratch, even for memory input"
+        );
+        assert!(second.is_none(), "two 24 MiB intermediates exceed the 32 MiB budget");
+        l.finish(&first, Ok(()));
+        let second = l.start().expect("first completion frees space");
+        assert_eq!(execute(&second.request, &mut Vec::new()), Ok(()));
+        l.finish(&second, Ok(()));
+        assert_eq!(l.staged, 0);
+        assert_eq!(outputs[1], bc4_blocks());
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,

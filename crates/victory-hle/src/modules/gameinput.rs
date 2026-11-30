@@ -862,8 +862,10 @@ extern "system" fn temporal_reading(
     };
     let mut state = hub.state();
     let history = &state.slots[index].history;
+    let reads_latest = history.back().is_some_and(|r| r.timestamp <= time);
     let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
-    if hr == S_OK {
+    // Reading an older snapshot does not acknowledge the pending latch.
+    if hr == S_OK && reads_latest {
         state.mac.handed(index, now());
     }
     hr
@@ -1804,6 +1806,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gamepad_reading_survives_255_changes_and_expires_on_the_next() {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[1] = Some(PadState { left_x: -1.0, ..Default::default() });
+        hub.poll();
+        let first = current(hub, GAMEPAD_KIND, 1).unwrap();
+
+        // One device changes between frames while the title keeps its last reading.
+        for i in 0..255 {
+            let x = if i % 2 == 0 { 1.0 } else { -1.0 };
+            host.lock().unwrap().pads[1].as_mut().unwrap().left_x = x;
+            hub.poll();
+        }
+        let second = walk(hub, 0x28, first).unwrap();
+        assert_eq!(stamp(second).1, stamp(first).1 + 1);
+        assert_eq!(pad(second).left_x, 1.0);
+
+        host.lock().unwrap().pads[1].as_mut().unwrap().left_x = -1.0;
+        hub.poll();
+        assert_eq!(walk(hub, 0x28, first), Err(REFERENCE_TOO_OLD));
+        let third = walk(hub, 0x28, second).unwrap();
+        assert_eq!(stamp(third).1, stamp(second).1 + 1);
+        assert_eq!(pad(third).left_x, -1.0);
+        for r in [first, second, third] {
+            release(r);
+        }
+    }
+
+    #[test]
     fn with_no_device_readings_are_walked_across_devices_in_time_order() {
         type Walk = extern "system" fn(This, *const Reading, u32, *const Device, Out) -> HRESULT;
         let any = |hub: &Hub, offset, from, kind| {
@@ -2098,6 +2128,57 @@ mod tests {
         set(0);
         hub.poll();
         assert_eq!(read(), 0);
+    }
+
+    #[test]
+    fn historical_temporal_reading_keeps_an_unread_tap_latched() {
+        let (hub, _) = fake();
+        hub.state().mac = mac::latch_for_tests(0);
+        let index = 1;
+        let sample = |timestamp, buttons| {
+            let mut state = hub.state();
+            let host = PadState {
+                buttons,
+                ..Default::default()
+            };
+            let latched = state.mac.latch(index, Some(host), timestamp);
+            state.update(
+                &hub.devices,
+                index,
+                latched.map(Value::Pad),
+                timestamp,
+                &mut Vec::new(),
+            );
+        };
+        let read_at = |timestamp| {
+            type Temporal = extern "system" fn(This, u64, *const Device, Out) -> HRESULT;
+            let mut out = std::ptr::null();
+            let hr = slot::<Temporal, _>(&hub.object, 0x38)(
+                &hub.object,
+                timestamp,
+                &hub.devices[index],
+                &mut out,
+            );
+            let reading = result(hr, out).unwrap();
+            let buttons = pad(reading).buttons;
+            release(reading);
+            buttons
+        };
+
+        sample(10, 0);
+        sample(20, A);
+        sample(30, 0);
+        assert_eq!(read_at(10), 0);
+
+        sample(40, 0);
+        assert_eq!(
+            read_at(40),
+            A,
+            "the historical read did not observe the tap"
+        );
+
+        sample(50, 0);
+        assert_eq!(read_at(50), 0, "reading the latest state consumed the tap");
     }
 
     #[test]

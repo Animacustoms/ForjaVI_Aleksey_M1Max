@@ -592,7 +592,7 @@ pub(crate) mod tests {
         // SAFETY: a hidden Win32 control owned by this test thread.
         let hwnd = unsafe {
             CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("VIctory display test"),
-                WS_OVERLAPPEDWINDOW, 0, 0, 320, 180, None, None, None, None)
+                WS_POPUP, 0, 0, 1280, 720, None, None, None, None)
         }.unwrap();
         let presenter = host.presenter_for_window(&host.queue(), hwnd, 320, 180, format).unwrap();
         host.presenter.lock().unwrap().presenter = Some(presenter);
@@ -600,11 +600,19 @@ pub(crate) mod tests {
         let picture = crate::composite::result_texture(&host.device, 1920, 1080, format).unwrap();
         let ui = crate::composite::result_texture(&host.device, 3840, 2160, format).unwrap();
         let small = crate::composite::result_texture(&host.device, 640, 360, format).unwrap();
-        for (frame, (source, overlay, expected)) in [
-            (&picture, None, (1280, 720)),
-            (&picture, Some((&ui, state)), (1280, 720)),
-            (&small, None, (640, 360)),
+        for (frame, (client, source, overlay, expected)) in [
+            ((1280, 720), &picture, None, (1280, 720)),
+            ((1280, 720), &picture, Some((&ui, state)), (1280, 720)),
+            ((1280, 720), &small, None, (640, 360)),
+            ((1024, 768), &picture, None, (960, 720)),
+            ((1280, 540), &picture, Some((&ui, state)), (1280, 540)),
         ].into_iter().enumerate() {
+            // SAFETY: this thread owns the hidden, borderless window. Its
+            // outer dimensions are its client dimensions even under Wine.
+            unsafe {
+                SetWindowPos(hwnd, None, 0, 0, client.0, client.1,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+            }.unwrap();
             assert!(host.present(source, state, overlay, frame as u64 + 1).is_some());
             let presentation = host.presenter.lock().unwrap();
             let chain = &presentation.presenter.as_ref().unwrap().swap_chain;

@@ -350,9 +350,12 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 #[cfg(windows)]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     let own = pc_format(resource(this).desc.format);
-    let host = host_resource(this)?;
+    let host = host_copy(this)?;
+    if host.promoted_from == Some(own) {
+        return None;
+    }
     // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    let format = unsafe { host.texture.GetDesc() }.Format.0 as u32;
     (format != own).then_some(own)
 }
 
@@ -407,11 +410,16 @@ impl PlacedFootprint {
     }
 
     /// The bytes it spans in a buffer: every row pitched but the last.
+    /// `None` when the dimensions overflow u64.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
-        let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
-        let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        let lines = u64::from(self.height)
+            .div_ceil(block)
+            .checked_mul(u64::from(self.depth))?;
+        let last = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        u64::from(self.row_pitch)
+            .checked_mul(lines.saturating_sub(1))?
+            .checked_add(last)
     }
 
     /// The byte ranges (from the footprint's start) that a `size` texel
@@ -478,23 +486,27 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
         _ => return None,
     };
     let (element, block) = element(format)?;
-    let width = (desc.width >> mip).max(1).next_multiple_of(block);
-    let height = (u64::from(desc.height) >> mip)
+    // Checked: extreme dimensions and mip indices must not wrap or panic,
+    // they give the same unknown-size values as an unreadable description.
+    let width = (desc.width.checked_shr(mip)?)
         .max(1)
-        .next_multiple_of(block);
+        .checked_next_multiple_of(block)?;
+    let height = (u64::from(desc.height).checked_shr(mip)?)
+        .max(1)
+        .checked_next_multiple_of(block)?;
     let depth = if desc.dimension == TEXTURE_3D {
-        (u32::from(desc.depth_or_array_size) >> mip).max(1)
+        u32::from(desc.depth_or_array_size).checked_shr(mip)?.max(1)
     } else {
         1
     };
-    let row_size = width / block * element;
+    let row_size = (width / block).checked_mul(element)?;
     let footprint = PlacedFootprint {
         offset: 0,
         format,
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
         depth,
-        row_pitch: u32::try_from(row_size.next_multiple_of(pitch_alignment)).ok()?,
+        row_pitch: u32::try_from(row_size.checked_next_multiple_of(pitch_alignment)?).ok()?,
     };
     Some((footprint, u32::try_from(height / block).ok()?, row_size))
 }
@@ -519,14 +531,30 @@ pub(crate) extern "system" fn copyable_footprints(
     let mut end = base;
     let mut known = desc.is_some();
     for i in 0..count {
-        let one = desc.and_then(|d| subresource(d, first + i));
+        let one =
+            desc.and_then(|d| first.checked_add(i).and_then(|index| subresource(d, index)));
         let (layout, row_count, row_size) = match one {
             Some((mut footprint, row_count, row_size)) => {
-                footprint.offset = end.next_multiple_of(PLACEMENT);
-                let pitch = u64::from(footprint.row_pitch);
-                let lines = u64::from(row_count) * u64::from(footprint.depth);
-                end = footprint.offset + pitch * lines.saturating_sub(1) + row_size;
-                (footprint, row_count, row_size)
+                // Checked: extreme dimensions must not wrap or panic, they
+                // give the same unknown-size values as an unreadable one.
+                let placed = end.checked_next_multiple_of(PLACEMENT).and_then(|offset| {
+                    let lines = u64::from(row_count).checked_mul(u64::from(footprint.depth))?;
+                    let span = u64::from(footprint.row_pitch)
+                        .checked_mul(lines.saturating_sub(1))?
+                        .checked_add(row_size)?;
+                    Some((offset, offset.checked_add(span)?))
+                });
+                match placed {
+                    Some((offset, next)) => {
+                        footprint.offset = offset;
+                        end = next;
+                        (footprint, row_count, row_size)
+                    }
+                    None => {
+                        known = false;
+                        (NO_FOOTPRINT, u32::MAX, u64::MAX)
+                    }
+                }
             }
             None => {
                 known = false;
@@ -551,8 +579,9 @@ pub(crate) extern "system" fn copyable_footprints(
         tracing::warn!(?desc, "no footprint for this resource");
     }
     if !total.is_null() {
+        let size = if known { end.checked_sub(base) } else { None };
         // SAFETY: checked non-null.
-        unsafe { total.write(if known { end - base } else { u64::MAX }) };
+        unsafe { total.write(size.unwrap_or(u64::MAX)) };
     }
 }
 
@@ -881,6 +910,8 @@ pub(crate) struct HostTexture {
     /// Formats views may take besides the texture's own family: the host
     /// took them as castable formats when it made the texture.
     pub(crate) castable: Vec<u32>,
+    /// Original packed encoding when the host renders these texels as RGBA8.
+    pub(crate) promoted_from: Option<u32>,
     /// A host copy or resolve wrote it: its contents are the host's, not
     /// title memory's (`crate::texture`).
     pub(crate) host_written: std::sync::atomic::AtomicBool,
@@ -941,6 +972,7 @@ impl HostTexture {
             texture,
             state: state.into(),
             castable,
+            promoted_from: None,
             host_written: false.into(),
             gpu_written: false.into(),
             heap_writable: false.into(),
@@ -1257,13 +1289,11 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     if d.flags & DEPTH != 0 {
         d.flags &= !UNORDERED;
     }
-    const RENDER_TARGET: u32 = 1;
     d.format = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
         target_format(d.format)
     } else {
         pc_format(d.format)
     };
-    const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
     {
@@ -1277,9 +1307,13 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     Some(d)
 }
 
+#[cfg(windows)]
+const RENDER_TARGET: u32 = 1;
 const DEPTH: u32 = 2;
 #[cfg(windows)]
 const UNORDERED: u32 = 4;
+#[cfg(windows)]
+const DENY_SHADER_RESOURCE: u32 = 8;
 /// Render target, depth, unordered access: what a host texture allows.
 #[cfg(windows)]
 const USES: u32 = 0x7;
@@ -1382,12 +1416,13 @@ fn shared_texture(
     clear: *const c_void,
 ) -> Option<std::sync::Arc<HostTexture>> {
     let d = host_desc(desc)?;
+    let title_format = pc_format(desc.format);
     let key = memory_key(address, desc);
     let mut map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(Default::default);
     let live = key.and_then(|k| map.get(&k)?.upgrade());
     if let Some(t) = &live
-        && takes(t, &d)
+        && takes(t, &d, title_format)
     {
         SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(host) = crate::host::host() {
@@ -1406,7 +1441,9 @@ fn shared_texture(
     if let Some(k) = key {
         let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
         for r in at.get(&address).into_iter().flatten().map(|&r| resource(r as This)) {
-            if memory_key(address, &r.desc) == Some(k) {
+            if memory_key(address, &r.desc) == Some(k)
+                && (!PACKED_16.contains(&title_format) || pc_format(r.desc.format) == title_format)
+            {
                 d.flags |= host_desc(&r.desc).map_or(0, |h| h.flags & USES);
             }
         }
@@ -1414,7 +1451,14 @@ fn shared_texture(
     // shortcut: title textures of a replaced host texture keep it (placed
     // views move to the new one, `texture_at`); copies (`alias_source`)
     // bridge the two where the shapes allow.
+    // A placed SRV can be the first alias materialized for a known target.
+    if PACKED_16.contains(&title_format) && d.flags & (RENDER_TARGET | UNORDERED) != 0 {
+        d.format = target_format(title_format);
+    }
     let mut t = make_texture(&d, state, clear)?;
+    if PACKED_16.contains(&title_format) && d.format == RGBA8_UNORM {
+        t.promoted_from = Some(title_format);
+    }
     t.key = key;
     let t = std::sync::Arc::new(t);
     if let Some(k) = key {
@@ -1435,13 +1479,19 @@ fn shared_texture(
 /// `d` at its memory: its uses, and a view format of its family or
 /// castable list.
 #[cfg(windows)]
-fn takes(t: &HostTexture, d: &ResourceDesc) -> bool {
+fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
     // SAFETY: a live resource.
     let td = unsafe { t.texture.GetDesc() };
     let (flags, own) = (td.Flags.0 as u32, td.Format.0 as u32);
-    d.flags & USES & !flags == 0
-        && (family(d.format) == family(own)
-            || t.castable.iter().any(|&c| family(c) == family(d.format)))
+    if d.flags & USES & !flags != 0 {
+        return false;
+    }
+    if let Some(packed) = t.promoted_from {
+        let permits_sampling = flags & DENY_SHADER_RESOURCE == 0 || d.flags & DENY_SHADER_RESOURCE != 0;
+        return packed == title_format && permits_sampling;
+    }
+    family(d.format) == family(own)
+        || t.castable.iter().any(|&c| family(c) == family(d.format))
 }
 
 /// Whether `this`'s host texture is still its memory's (not replaced by one
@@ -3678,6 +3728,160 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
+    }
+
+    #[test]
+    fn footprint_bytes_do_not_overflow() {
+        // Ordinary footprints still add up: 100x60 RGBA8, 512-byte pitch.
+        assert_eq!(
+            PlacedFootprint::new(0, 28, 100, 60, 512).bytes(),
+            Some(512 * 59 + 400)
+        );
+        // Extreme type-valid dimensions overflow u64: `None`, no panic.
+        let huge = PlacedFootprint {
+            offset: 0,
+            format: 28,
+            width: u32::MAX,
+            height: u32::MAX,
+            depth: u32::MAX,
+            row_pitch: u32::MAX,
+        };
+        assert_eq!(huge.bytes(), None);
+    }
+
+    #[test]
+    fn copyable_footprints_do_not_overflow() {
+        let null = std::ptr::null();
+        const POISON: PlacedFootprint = PlacedFootprint {
+            offset: 0xDEAD_BEEF,
+            format: 0xDEAD_BEEF,
+            width: 0xDEAD_BEEF,
+            height: 0xDEAD_BEEF,
+            depth: 0xDEAD_BEEF,
+            row_pitch: 0xDEAD_BEEF,
+        };
+        let footprints = |desc: &ResourceDesc, base: u64| {
+            let mut layouts = [POISON; 1];
+            let (mut rows, mut sizes, mut total) = ([123; 1], [456; 1], 789);
+            copyable_footprints(
+                null,
+                desc,
+                0,
+                1,
+                base,
+                layouts.as_mut_ptr(),
+                rows.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                &mut total,
+            );
+            (layouts[0], rows[0], sizes[0], total)
+        };
+        // RGBA8 3D texture with extreme type-valid dimensions: the pitched
+        // rows alone exceed u64, so the unknown-size values come back.
+        let desc = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: u16::MAX,
+            ..texture(1 << 28, u32::MAX, 28, 1)
+        };
+        assert_eq!(
+            footprints(&desc, 0),
+            (NO_FOOTPRINT, u32::MAX, u64::MAX, u64::MAX)
+        );
+        // A base near u64::MAX: 512-byte alignment overflows (it must not
+        // wrap the offset to 0) and an aligned offset plus the span does too.
+        let small = texture(4, 4, 28, 1);
+        for base in [u64::MAX, u64::MAX - 512, u64::MAX - 511] {
+            assert_eq!(
+                footprints(&small, base),
+                (NO_FOOTPRINT, u32::MAX, u64::MAX, u64::MAX),
+                "base {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn copyable_footprints_survive_extreme_subresources() {
+        let null = std::ptr::null();
+        // Poisoned outputs: every slot must be written, so seed them with
+        // values no result can be confused with.
+        const POISON: PlacedFootprint = PlacedFootprint {
+            offset: 0xDEAD_BEEF,
+            format: 0xDEAD_BEEF,
+            width: 0xDEAD_BEEF,
+            height: 0xDEAD_BEEF,
+            depth: 0xDEAD_BEEF,
+            row_pitch: 0xDEAD_BEEF,
+        };
+        let run = |desc: &ResourceDesc, first: u32, count: u32| {
+            let mut layouts = [POISON; 2];
+            let mut rows = [0xAAAA_AAAA; 2];
+            let mut sizes = [0xAAAA_AAAA_AAAA_AAAA; 2];
+            let mut total = 0xAAAA_AAAA_AAAA_AAAA;
+            copyable_footprints(
+                null,
+                desc,
+                first,
+                count,
+                0,
+                layouts.as_mut_ptr(),
+                rows.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                &mut total,
+            );
+            (layouts, rows, sizes, total)
+        };
+        let sentinel = (NO_FOOTPRINT, u32::MAX, u64::MAX, u64::MAX);
+        // BC1 with width u64::MAX: the block alignment overflows u64.
+        let (l, r, s, t) = run(&texture(u64::MAX, 1, 71, 1), 0, 1);
+        assert_eq!((l[0], r[0], s[0], t), sentinel);
+        // RGBA8 with width 1 << 62: the row size (width * 4) overflows u64.
+        let (l, r, s, t) = run(&texture(1 << 62, 1, 28, 1), 0, 1);
+        assert_eq!((l[0], r[0], s[0], t), sentinel);
+        // A mip index too big to shift the width by (64)...
+        let (l, r, s, t) = run(&texture(64, 64, 28, 65), 64, 1);
+        assert_eq!((l[0], r[0], s[0], t), sentinel);
+        // ...or a 3D depth by (32).
+        let depth3d = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: 8,
+            ..texture(64, 64, 28, 33)
+        };
+        let (l, r, s, t) = run(&depth3d, 32, 1);
+        assert_eq!((l[0], r[0], s[0], t), sentinel);
+        // first = u32::MAX with count = 2: first + 1 overflows u32.
+        let (l, r, s, t) = run(&texture(64, 64, 28, 1), u32::MAX, 2);
+        assert_eq!(
+            (l, r, s, t),
+            ([NO_FOOTPRINT; 2], [u32::MAX; 2], [u64::MAX; 2], u64::MAX)
+        );
+        // Multi-subresource: an overflowing mip followed by a valid one.
+        let array2 =
+            ResourceDesc { depth_or_array_size: 2, ..texture(64, 64, 28, 65) };
+        let (l, r, s, t) = run(&array2, 64, 2);
+        let full = PlacedFootprint {
+            offset: 0,
+            format: 28,
+            width: 64,
+            height: 64,
+            depth: 1,
+            row_pitch: 256,
+        };
+        assert_eq!((l[0], r[0], s[0]), (NO_FOOTPRINT, u32::MAX, u64::MAX));
+        assert_eq!((l[1], r[1], s[1]), (full, 64, 256));
+        assert_eq!(t, u64::MAX);
+        // A valid mip followed by an overflowing one.
+        let (l, r, s, t) = run(&texture(64, 64, 28, 65), 63, 2);
+        let tiny = PlacedFootprint {
+            offset: 0,
+            format: 28,
+            width: 1,
+            height: 1,
+            depth: 1,
+            row_pitch: 256,
+        };
+        assert_eq!((l[0], r[0], s[0]), (tiny, 1, 4));
+        assert_eq!((l[1], r[1], s[1]), (NO_FOOTPRINT, u32::MAX, u64::MAX));
+        assert_eq!(t, u64::MAX);
     }
 
     #[test]

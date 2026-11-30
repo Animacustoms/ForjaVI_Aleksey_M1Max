@@ -63,8 +63,9 @@ pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const BATCH_BYTES: u64 = 48 << 20;
 const BATCH_MS: u128 = 40;
 
-/// Soft cap on pre-staged bytes waiting in [`READY`] so unified memory does not
-/// grow unboundedly if submissions stall.
+/// Soft cap on staging buffer capacity waiting in [`READY`] so unified
+/// memory does not grow unboundedly if submissions stall. The batch in
+/// progress can cross the cap, including a single oversized upload.
 const MAX_READY_BYTES: u64 = 192 << 20;
 
 /// Worker-owned staging chunk size and retention bounds.
@@ -271,6 +272,27 @@ pub(crate) fn has_ready() -> bool {
     READY_COUNT.load(Relaxed) > 0
 }
 
+/// Number of batches, budget charge, and native buffer widths waiting for a submission.
+#[cfg(test)]
+pub(crate) fn ready_widths_for_test() -> (usize, u64, u64) {
+    let ready = lock(&READY);
+    let width = |buffer: &ID3D12Resource| {
+        // SAFETY: this queue owns the live staging buffer.
+        unsafe { buffer.GetDesc() }.Width
+    };
+    let native = ready
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .chunks
+                .iter()
+                .map(|(buffer, _)| width(buffer))
+                .chain(batch.oversize.iter().map(|(_, buffer, _)| width(buffer)))
+        })
+        .sum();
+    (ready.len(), READY_BYTES.load(Relaxed), native)
+}
+
 /// Drains all pre-staged batches ready for the submission about to run.
 /// Called by `bindless::uploads` under `Host::submitted`.
 pub(crate) fn take_ready() -> ReadyDrain {
@@ -294,7 +316,7 @@ struct Batch {
     active: Option<(ID3D12Resource, usize, u64)>,
     chunks: Vec<(ID3D12Resource, usize)>,
     oversize: Vec<(u64, ID3D12Resource, usize)>,
-    bytes: u64,
+    payload_bytes: u64,
     began: Instant,
 }
 
@@ -306,7 +328,7 @@ impl Batch {
             active: None,
             chunks: Vec::new(),
             oversize: Vec::new(),
-            bytes: 0,
+            payload_bytes: 0,
             began: Instant::now(),
         }
     }
@@ -341,8 +363,8 @@ impl Batch {
             self.began = Instant::now();
         }
         self.uploads.push(upload);
-        self.bytes += staging_bytes;
-        if self.bytes >= BATCH_BYTES || self.began.elapsed().as_millis() >= BATCH_MS {
+        self.payload_bytes += staging_bytes;
+        if self.payload_bytes >= BATCH_BYTES || self.began.elapsed().as_millis() >= BATCH_MS {
             self.flush();
         }
     }
@@ -354,13 +376,17 @@ impl Batch {
         let uploads = std::mem::take(&mut self.uploads);
         let chunks = std::mem::take(&mut self.chunks);
         let oversize = std::mem::take(&mut self.oversize);
-        let bytes = std::mem::replace(&mut self.bytes, 0);
+        self.payload_bytes = 0;
         if uploads.is_empty() {
             if !chunks.is_empty() || !oversize.is_empty() {
                 return_staging(chunks, oversize);
             }
             return;
         }
+        // A partially used chunk or rounded oversize buffer occupies its
+        // full capacity until the submitting thread drains this batch.
+        let bytes = chunks.len() as u64 * WORKER_CHUNK
+            + oversize.iter().map(|&(capacity, ..)| capacity).sum::<u64>();
         let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
         let mut ready = lock(&READY);
         ready.push(ReadyBatch {

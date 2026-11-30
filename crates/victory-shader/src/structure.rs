@@ -67,7 +67,14 @@ pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// `ite`'s computed table: `(f, g, h, result)` per slot, direct-mapped,
+    /// allocated on first use. Slot `[0; 4]` is empty: `ite` never stores
+    /// `f == FALSE`.
+    memo: Vec<[u32; 4]>,
+    /// Its size is `1 << memo_bits` slots.
+    memo_bits: u32,
+    /// Results stored since it last grew.
+    memo_stores: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -147,9 +154,15 @@ const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
-/// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
-/// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
-const MAX_MEMO: usize = 1 << 18;
+/// `ite`'s computed table is direct-mapped, as BDD packages keep one: a new
+/// result replaces the one entry in its slot. It starts at `2^MEMO_MIN_BITS`
+/// slots (16 bytes each) and doubles, up to `2^MEMO_MAX_BITS` (16 MB), each
+/// time it has stored twice its size. Clearing a whole hash map when it
+/// filled up (2^18 entries) threw away every result at once, and the
+/// recursion then recomputed them: single compute shaders took 3 to 8 s
+/// (M5 Max, 29 November 2026).
+const MEMO_MIN_BITS: u32 = 12;
+const MEMO_MAX_BITS: u32 = 20;
 
 impl Bools {
     fn new() -> Self {
@@ -159,7 +172,9 @@ impl Bools {
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
             unique: Map::default(),
-            memo: Map::default(),
+            memo: Vec::new(),
+            memo_bits: 0,
+            memo_stores: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -235,6 +250,24 @@ impl Bools {
         }
     }
 
+    fn memo_slot(f: u32, g: u32, h: u32, bits: u32) -> usize {
+        let k = (u64::from(f) | u64::from(g) << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(h).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        (k.wrapping_mul(0x517c_c1b7_2722_0a95) >> (64 - bits)) as usize
+    }
+
+    /// Doubles the computed table, keeping its entries.
+    fn memo_grow(&mut self) {
+        let bits = self.memo_bits + 1;
+        let mut memo = vec![[0; 4]; 1 << bits];
+        for e in self.memo.iter().filter(|e| e[0] != 0) {
+            memo[Self::memo_slot(e[0], e[1], e[2], bits)] = *e;
+        }
+        self.memo = memo;
+        self.memo_bits = bits;
+        self.memo_stores = 0;
+    }
+
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
         if self.overflow {
             return Bool::FALSE;
@@ -248,8 +281,13 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        if self.memo.is_empty() {
+            self.memo = vec![[0; 4]; 1 << MEMO_MIN_BITS];
+            self.memo_bits = MEMO_MIN_BITS;
+        }
+        let [mf, mg, mh, mr] = self.memo[Self::memo_slot(f.0, g.0, h.0, self.memo_bits)];
+        if (mf, mg, mh) == (f.0, g.0, h.0) {
+            return Bool(mr);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -258,10 +296,13 @@ impl Bools {
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
         if !self.overflow {
-            if self.memo.len() >= MAX_MEMO {
-                self.memo.clear();
+            // The recursion may have grown the table: the slot is looked up again.
+            let slot = Self::memo_slot(f.0, g.0, h.0, self.memo_bits);
+            self.memo[slot] = [f.0, g.0, h.0, r.0];
+            self.memo_stores += 1;
+            if self.memo_stores > 2 << self.memo_bits && self.memo_bits < MEMO_MAX_BITS {
+                self.memo_grow();
             }
-            self.memo.insert((f, g, h), r);
         }
         r
     }
