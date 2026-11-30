@@ -3288,24 +3288,26 @@ const TRIANGLE_FAN: u32 = 6;
 const RECTANGLES: u32 = 17;
 
 /// The bridge textures of render target views at `handles` and depth view
-/// `depth` (0: none), if every one is the whole of a 2D texture with one.
+/// `depth` (0: none), if every one has one: a 2D texture's whole mip 0, or a
+/// texture view of one mip or slice (`crate::native_metal::target_view`;
+/// layers, samples and volumes are refused there, counted by why).
 fn native_targets(handles: &[u64], depth: u64) -> Option<NativeTargets> {
     let mut size = (u32::MAX, u32::MAX);
-    let mut one = |resource: This, whole: bool| {
-        let (id, w, h) = crate::native_metal::target_texture(resource, whole)?;
+    let mut one = |resource: This, shown| {
+        let (id, w, h) = crate::native_metal::target_view(resource, shown).ok()?;
         size = (size.0.min(w), size.1.min(h));
         Some(id)
     };
     let mut colors = Vec::with_capacity(handles.len());
     for &h in handles {
         let record = crate::descriptor::rtv_record(h)?;
-        colors.push(one(record.resource, record.whole_2d(4, 2))?);
+        colors.push(one(record.resource, record.subresources(false))?);
     }
     let depth = match depth {
         0 => None,
         d => {
             let record = crate::descriptor::dsv_record(d)?;
-            Some(one(record.resource, record.whole_2d(3, 3))?)
+            Some(one(record.resource, record.subresources(true))?)
         }
     };
     // No target at all (a draw that only writes through views): there is no

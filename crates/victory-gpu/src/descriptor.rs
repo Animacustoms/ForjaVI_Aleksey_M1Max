@@ -826,14 +826,32 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
-    /// Whether the view shows mip 0 of a 2D texture as a whole: no description (the default
-    /// view), or one of dimension `dimension` (2D: 4 for a render target view, 3 for a depth
-    /// one) whose mip slice, word `mip` of the description, is 0 (2 for a render target view,
-    /// 3 for a depth one, after its flags). The native render pass attaches the bridge
-    /// texture itself.
+    /// The subresources the view shows of its texture, as `(mip, first
+    /// slice, slice count)`; a count of `u32::MAX` is every slice from the
+    /// first (what a view with no description of an array texture shows). Of
+    /// the dimensions a native render pass attaches: 2D, and one mip of 2D
+    /// arrays; `depth` is a depth view, whose description has its flags
+    /// before the dimension's words. The refusals are counted by why
+    /// (`crate::native_metal::TargetWhy`): samples, volumes and the rest.
     #[cfg(windows)]
-    pub(crate) fn whole_2d(&self, dimension: u32, mip: usize) -> bool {
-        self.described == 0 || (self.desc[1] == dimension && self.desc[mip] == 0)
+    pub(crate) fn subresources(&self, depth: bool) -> Result<(u32, u32, u32), crate::native_metal::TargetWhy> {
+        use crate::native_metal::TargetWhy::{Dimension, Multisample, Volume};
+        if self.described == 0 {
+            return Ok((0, 0, u32::MAX));
+        }
+        let d = &self.desc;
+        // `D3D12_RTV_DIMENSION` and `D3D12_DSV_DIMENSION`: 2D and its array,
+        // multisampled and its array (an RTV's 3D is 8). Words 2 and on are
+        // the dimension's; a depth view's start at 3, after its flags.
+        match (depth, d[1]) {
+            (false, 4) => (d[3] == 0).then_some((d[2], 0, 1)).ok_or(Dimension),
+            (false, 5) => (d[5] == 0).then_some((d[2], d[3], d[4])).ok_or(Dimension),
+            (true, 3) => Ok((d[3], 0, 1)),
+            (true, 4) => Ok((d[3], d[4], d[5])),
+            (false, 6 | 7) | (true, 5 | 6) => Err(Multisample),
+            (false, 8) => Err(Volume),
+            _ => Err(Dimension),
+        }
     }
 
     /// All the view it records is made from: records with equal keys have
@@ -1646,6 +1664,43 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The subresources a render target or depth view shows, for the native
+    /// pass to attach a mip or a slice as a texture view, and the
+    /// dimensions it refuses (each counted by why).
+    #[cfg(windows)]
+    #[test]
+    fn views_name_their_mip_and_slices() {
+        use crate::native_metal::TargetWhy;
+        let rtv = |desc: Option<[u32; 6]>| RtvRecord {
+            tag: RTV_TAG,
+            described: u32::from(desc.is_some()),
+            resource: std::ptr::null(),
+            desc: desc.unwrap_or_default(),
+        };
+        // The default view: mip 0 and every slice.
+        assert_eq!(rtv(None).subresources(false), Ok((0, 0, u32::MAX)));
+        assert_eq!(rtv(None).subresources(true), Ok((0, 0, u32::MAX)));
+        // 2D: its mip slice (word 2) and plane (word 3).
+        assert_eq!(rtv(Some([28, 4, 3, 0, 0, 0])).subresources(false), Ok((3, 0, 1)));
+        assert_eq!(rtv(Some([28, 4, 3, 1, 0, 0])).subresources(false), Err(TargetWhy::Dimension));
+        // 2D array: mip, first slice, array size, then the plane.
+        assert_eq!(rtv(Some([28, 5, 2, 7, 1, 0])).subresources(false), Ok((2, 7, 1)));
+        assert_eq!(rtv(Some([28, 5, 0, 0, 6, 0])).subresources(false), Ok((0, 0, 6)));
+        assert_eq!(rtv(Some([28, 5, 0, 0, 6, 1])).subresources(false), Err(TargetWhy::Dimension));
+        // Samples and volumes.
+        assert_eq!(rtv(Some([28, 6, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Multisample));
+        assert_eq!(rtv(Some([28, 7, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Multisample));
+        assert_eq!(rtv(Some([28, 8, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Volume));
+        assert_eq!(rtv(Some([28, 1, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Dimension));
+        // A depth view has its flags in word 2: 2D's mip slice is word 3, the
+        // array's words 3 to 5.
+        assert_eq!(rtv(Some([40, 3, 0, 2, 0, 0])).subresources(true), Ok((2, 0, 1)));
+        assert_eq!(rtv(Some([40, 4, 1, 1, 5, 2])).subresources(true), Ok((1, 5, 2)));
+        assert_eq!(rtv(Some([40, 5, 0, 0, 0, 0])).subresources(true), Err(TargetWhy::Multisample));
+        assert_eq!(rtv(Some([40, 6, 0, 0, 0, 0])).subresources(true), Err(TargetWhy::Multisample));
+        assert_eq!(rtv(Some([40, 1, 0, 0, 0, 0])).subresources(true), Err(TargetWhy::Dimension));
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

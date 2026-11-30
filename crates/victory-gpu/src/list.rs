@@ -1279,7 +1279,7 @@ extern "system" fn clear_rtv(
             }
             crate::native_metal::census::pass(1);
             with_state(this, |_, s| s.pass_plan.clear(record.resource as usize));
-            native_clear(list, record.resource, record.whole_2d(4, 2) && rects.is_none(), |texture| {
+            native_clear(list, record.resource, record.subresources(false), rects.is_none(), |texture| {
                 victory_metal_proto::native::ListOp::ClearColor { texture, color: *color }
             });
             list.list.ClearRenderTargetView(rtv, color, rects);
@@ -1289,13 +1289,15 @@ extern "system" fn clear_rtv(
     let _ = (this, handle, color, count, rects);
 }
 
-/// A clear of `resource` as a native op (`VICTORY_METAL_NATIVE_DRAWS`): of
-/// the whole of a texture that has a bridge texture, else the list stops
-/// being whole.
+/// A clear of the subresources `shown` of `resource` (`RtvRecord::subresources`)
+/// as a native op (`VICTORY_METAL_NATIVE_DRAWS`): of the whole texture or of
+/// one mip or slice that has a bridge texture (or a view of it), else the
+/// list stops being whole. `whole`: the clear has no rectangles.
 #[cfg(windows)]
 fn native_clear(
     list: &crate::host::HostList,
     resource: This,
+    shown: Result<(u32, u32, u32), crate::native_metal::TargetWhy>,
     whole: bool,
     op: impl FnOnce(u32) -> victory_metal_proto::native::ListOp,
 ) {
@@ -1305,7 +1307,7 @@ fn native_clear(
     }
     if !whole {
         list.block_native(PASSES);
-    } else if let Some((id, ..)) = crate::native_metal::target_texture(resource, true) {
+    } else if let Ok((id, ..)) = crate::native_metal::target_view(resource, shown) {
         list.native_op(NativeOp::Render(op(id)));
     } else {
         list.block_native(TARGETS);
@@ -1347,7 +1349,7 @@ extern "system" fn clear_dsv(
         unsafe {
             crate::native_metal::census::pass(2);
             with_state(this, |_, s| s.pass_plan.clear(record.resource as usize));
-            native_clear(list, record.resource, record.whole_2d(3, 3) && rects.is_none(), |texture| {
+            native_clear(list, record.resource, record.subresources(true), rects.is_none(), |texture| {
                 victory_metal_proto::native::ListOp::ClearDepth {
                     texture,
                     depth: (flags & 1 != 0).then_some(depth),

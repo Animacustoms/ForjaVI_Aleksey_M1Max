@@ -1988,6 +1988,18 @@ pub(crate) mod census {
                 t[6],
                 t[7]
             );
+            let g = super::target_counts();
+            tracing::info!(
+                "native Metal render target and depth views checked (VICTORY_METAL_NATIVE_DRAWS): {} attached as the whole bridge texture, {} as a texture view of one mip or slice; not attached: no bridge texture {}, layers {}, samples {}, volume {}, another dimension or out of range {}, view refused {}",
+                g[0],
+                g[1],
+                g[2],
+                g[3],
+                g[4],
+                g[5],
+                g[6],
+                g[7]
+            );
             let (n, by) = super::render_counts();
             tracing::info!(
                 "native Metal render pipelines: {n} sent, {} made, {} refused by Metal, {} for a format, {} for an input layout, {} for a geometry shader, {} for a stage, {} not answered yet; {} pipelines or stages left out (ring full)",
@@ -2480,18 +2492,87 @@ pub(crate) fn locate_title(at: u64) -> Option<(u32, u64)> {
     Some((r.buffer, r.offset))
 }
 
-/// The bridge texture of title texture `resource`, for a native render pass
-/// to attach: its id and size, if it is a single-sample 2D texture with
-/// no array and `whole` (the view shows all of mip 0). The bridge texture
-/// is D3DMetal's own `MTLTexture` of the host texture (`textures`).
-pub(crate) fn target_texture(resource: crate::object::This, whole: bool) -> Option<(u32, u32, u32)> {
-    if !whole {
-        return None;
-    }
-    let host = crate::resource::host_copy(resource)?;
-    let n = host.native.as_ref()?;
-    // `D3D12_RESOURCE_DIMENSION_TEXTURE2D` is 3.
-    (n.desc.dimension == 3 && n.desc.depth_or_array == 1 && n.desc.samples <= 1).then_some((n.id, n.desc.width, n.desc.height))
+/// Why a render target or depth view is not attached natively (counted, in
+/// [`target_counts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetWhy {
+    /// Its texture has no host texture or no bridge texture (made outside a
+    /// key window, or `VICTORY_METAL_TEXTURES` is off).
+    NoBridge = 0,
+    /// A view of more than one slice (layered rendering), or the default view
+    /// of an array texture.
+    Array = 1,
+    /// A multisampled texture or view.
+    Multisample = 2,
+    /// A 3D texture or view.
+    Volume = 3,
+    /// Another dimension, a plane, or a mip or slice past the texture's.
+    Dimension = 4,
+    /// Metal refused the texture view of the mip or slice.
+    Refused = 5,
+}
+
+const TARGET_WHY: usize = 6;
+
+/// Render target and depth views checked: attached as the whole bridge
+/// texture, attached as a texture view of one mip or slice, then those not
+/// attached by [`TargetWhy`].
+static TARGET_VIEWS: [std::sync::atomic::AtomicU64; TARGET_WHY + 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; TARGET_WHY + 2];
+
+/// The counts of [`TARGET_VIEWS`], for the census line.
+pub(crate) fn target_counts() -> [u64; TARGET_WHY + 2] {
+    std::array::from_fn(|k| TARGET_VIEWS[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The bridge texture a native render pass attaches for a render target or
+/// depth view of title texture `resource` showing `subresources` (`(mip,
+/// first slice, slices)`, `RtvRecord::subresources`): its id and the size
+/// of the subresource. The bridge texture is D3DMetal's own `MTLTexture` of
+/// the host texture (`textures`), attached itself when the view is the
+/// whole of a one-layer 2D texture's mip 0; one mip or slice is a texture
+/// view of it (`Cmd::MakeTextureView`, made the first time). Layers,
+/// samples and volumes are refused, by [`TargetWhy`].
+pub(crate) fn target_view(
+    resource: crate::object::This,
+    subresources: Result<(u32, u32, u32), TargetWhy>,
+) -> Result<(u32, u32, u32), TargetWhy> {
+    let made = (|| {
+        let (mip, first, slices) = subresources?;
+        let host = crate::resource::host_copy(resource).ok_or(TargetWhy::NoBridge)?;
+        let n = host.native.as_ref().ok_or(TargetWhy::NoBridge)?;
+        let d = &n.desc;
+        // `D3D12_RESOURCE_DIMENSION_TEXTURE2D` is 3, the 3D texture 4.
+        match d.dimension {
+            3 => {}
+            4 => return Err(TargetWhy::Volume),
+            _ => return Err(TargetWhy::Dimension),
+        }
+        if d.samples > 1 {
+            return Err(TargetWhy::Multisample);
+        }
+        let (mips, layers) = mirror::extent(d);
+        if mip >= mips || first >= layers {
+            return Err(TargetWhy::Dimension);
+        }
+        if slices == u32::MAX && layers > 1 || slices != u32::MAX && slices != 1 {
+            return Err(TargetWhy::Array);
+        }
+        let size = (d.width.checked_shr(mip).unwrap_or(0).max(1), d.height.checked_shr(mip).unwrap_or(0).max(1));
+        if (mip, first, layers) == (0, 0, 1) {
+            return Ok((n.id, size, false));
+        }
+        // `MTLTextureType2D`.
+        let shape = mirror::Shape { texture_type: 2, first_mip: mip, mips: 1, first_slice: first, slices: 1, min_lod: 0 };
+        let (view, _) = n.view(&shape).ok_or(TargetWhy::Refused)?;
+        Ok((view, size, true))
+    })();
+    let k = match made {
+        Ok((_, _, view)) => usize::from(view),
+        Err(why) => 2 + why as usize,
+    };
+    TARGET_VIEWS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    made.map(|(id, (w, h), _)| (id, w, h))
 }
 
 /// Whether `[at, at + len)` lies in one registered buffer.
@@ -3199,7 +3280,7 @@ pub(crate) mod mirror {
 
     /// The mips and slices a texture of description `t` has, in Metal's
     /// terms (3D textures have one slice).
-    fn extent(t: &victory_metal_proto::TextureDesc) -> (u32, u32) {
+    pub(crate) fn extent(t: &victory_metal_proto::TextureDesc) -> (u32, u32) {
         let mips = if t.mips == 0 {
             32 - t.width.max(t.height).max(1).leading_zeros()
         } else {
