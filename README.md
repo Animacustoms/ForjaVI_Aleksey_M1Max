@@ -53,6 +53,8 @@ Recent changes: [WHATS-NEW.md](WHATS-NEW.md).
 | Textures | Detiles the console's tiled textures for the Mac GPU | ✅ |
 | Speed | | 🟡 2 fps driving, 2.8–3.4 in the prison cell, up to 5.1 in cutscenes (7.5 on the Series S profile at 720p; M4 Pro); the goal is 15 fps on the Series X profile |
 
+The experimental native Metal path (`VICTORY_METAL=1`, off by default; no Wine D3D12 in its way) talks to a helper dylib in the Wine process over a shared command ring, protocol VERSION 15. Its switches include `VICTORY_METAL_CACHE` (disk cache of converted shaders), `VICTORY_METAL_SHADOW` (compare with D3D12) and `VICTORY_METAL_LIFT` (NoCopy over write-watched memory). The design, the ring's commands (`ForgetTexture` 21, render passes 22 to 33, `MakeTextureView` 34) and the measurements are in [docs/metal/](docs/metal/PROGRESS.md).
+
 Tests: `cargo test --workspace` runs the loader, HLE and shader tests; [docs/macos.md](docs/macos.md) has the results under Wine.
 
 ## Tested on

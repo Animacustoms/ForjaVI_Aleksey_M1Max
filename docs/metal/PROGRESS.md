@@ -193,6 +193,28 @@
 - **A mistake of mine, recorded:** I read `info[2]` (inheritance) of `vm_region_submap_info_64` as the protection (it is `info[0]`) and "restored" every segment to read-only after the creation. The title then faulted in a loop and hung for 8 minutes (run N26, stopped by hand). Removed.
 - **Textures, hybrid path (probe, `VICTORY_METAL_SPY=1`):** D3DMetal makes every texture with `newTextureWithDescriptor:` on the Metal device, on several threads, never through heaps or buffers (RGBA16F 960×540, RG11B10 and so on). Native draws can use these `MTLTexture`s directly if each is matched to its title resource. Candidates: PE-side key window around the creation, or the texture's label if D3DMetal sets one from `SetName`.
 
+## Native Metal: ring protocol VERSION 15 (30 Nov 2026)
+
+`victory_metal_proto::VERSION` is 15. The change that made it 15 moved the render pass commands up to make room for `ForgetTexture`; the two sides must agree on the number, or the Mac side refuses the ring.
+
+| Op | Number | What it does |
+|---|---:|---|
+| `ForgetTexture` | 21 | The Mac side lets go of the `MTLTexture` kept for a title texture or texture view (`VICTORY_METAL_TEXTURES=1`) |
+| `MakeTexture` | 22 | A 2D private texture, as target and shader resource (for tests until title textures have native identity) |
+| `ReadTexture` | 23 | Copies a texture's first mip into a buffer after the work before it |
+| `MakeRenderSource` | 24 | A render pipeline from Metal source (tests) |
+| `BeginPass`, `EndPass` | 25, 26 | Open a render pass on colour and depth targets with the pass plan's load and store actions; end it |
+| `RenderState` | 27 | Pipeline, depth-stencil state, rasterizer settings, viewport, scissor, stencil reference, blend colour before a draw |
+| `Draw`, `DrawIndirect`, `DrawIndexed`, `DrawIndexedIndirect` | 28 to 31 | Draws with Metal Shader Converter's draw arguments |
+| `DrawMesh`, `DrawMeshIndirect` | 32, 33 | Mesh draws |
+| `MakeTextureView` | 34 | A view of a bridge texture in its own pixel format, type, mips and slices, for views of part of a texture; its `gpuResourceID` (0 if Metal refused) goes to a reply word in PE memory, and `ForgetTexture` lets go of it |
+
+Ops 0 to 20 are unchanged (see `Op` in `crates/victory-metal-proto/src/lib.rs`). Render passes are described in [RENDER_PATH.md](RENDER_PATH.md).
+
+- **`MakeBuffer` carries a `lift` flag** (bit 0 of its second word; old Mac sides ignore it, so VERSION stays 15). With `VICTORY_METAL_LIFT=1` (off by default) the PE side waits for the buffer of a fresh private commit and the Mac side lifts Wine's write watch for a moment to make the NoCopy buffer, then puts every entry's protection back (`victory-metal-host/src/lift.rs`). The reply word holds `LIFT_WAITING`, then `LIFT_TAKEN`, so a late answer cannot lift once the title has the range.
+- **`VICTORY_METAL_CACHE`** (Mac side, off when unset): a disk cache of Metal Shader Converter's results (`victory-metal-host/src/cache.rs`). `1` uses `~/Library/Caches/victory-metal/msc`, any other value is the folder. A key is the BLAKE3 hash of the converter library, this crate's conversion settings, and the job's stage, flags, root signature, input layout and DXIL. The folder holds metallibs made from the game's shaders, so it stays outside the repository; it has no size bound (about 250 to 350 MB after two sessions) and may be deleted when the game is not running. Entries of another file format are swept once a run.
+- **Shadow compare** (`VICTORY_METAL_SHADOW=1` with `VICTORY_METAL_NATIVE_EXEC=1`, off by default): one waited submission in `VICTORY_METAL_SHADOW_EVERY` (200) whose lists are whole runs natively from the same memory as D3D12 and is compared byte for byte. Native lists now hold the title's buffer copies (`CopyBuffers`) and bottom-of-pipe value writes (`WriteValues`).
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.
