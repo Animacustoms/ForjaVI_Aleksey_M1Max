@@ -141,6 +141,10 @@
 
     Loading varies by more than a minute between identical runs. Only N11 (7:09) was a real regression, and it is fixed.
 
+- **First community contribution (PR #1, Stefa008):** residency benchmark on a 16 GB M4 (`tools/metal/residency/`, `docs/metal/RESIDENCY_16GB.md`).
+  - It corrects D7: the section buffers are wired after first use.
+  - It shows the residency-set remedy (see DECISIONS, D7 corrected).
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.

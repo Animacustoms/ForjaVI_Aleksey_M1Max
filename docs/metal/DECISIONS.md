@@ -37,6 +37,13 @@ Measured with 4 and 8 GiB sections:
 
 This avoids what made #653 run out of memory on 24 GB.
 
+### D7, corrected (28 Nov 2026, Stefa008's residency benchmark, docs/metal/RESIDENCY_16GB.md, 16 GB M4)
+- "Not wired" was measured as process RSS, and holds only until the GPU first uses a buffer. After that, the NoCopy section buffers are **wired: +7.0–7.3 GB for 6.99 GB**.
+- Unlike #653's heaps, the driver's wiring is reclaimable. Under memory pressure the kernel unwires idle buffers, and the next use wires them again: 100–140 ms for 7 GB, a hitch.
+- An `MTLResidencySet` for the canonical section buffers makes first use 5 ms instead of 1 s and avoids the re-wiring, but keeps the 7 GB wired.
+- Plan for M4: one residency set with the section buffers only. Textures and other allocations stay out of it, so the kernel can reclaim them. The budget for the rest is `recommendedMaxWorkingSetSize` minus the sections: about 5.7 GB on 16 GB.
+- To verify inside the Wine process, with real section views.
+
 ## D8: shaders through MSC with target macOS 26 and Apple9, on our wave32 path (28 Nov 2026)
 - 30,725 of 30,725 unique GTA VI shaders from the cache convert: 14,135 pixel, 9,494 mesh, 4,874 compute, 2,222 vertex.
 - They need `--deployment-os=macOS --minimum-os-build-version=26.0.0 --minimum-gpu-family=Apple9`.
