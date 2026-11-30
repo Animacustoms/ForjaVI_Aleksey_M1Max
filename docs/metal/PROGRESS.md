@@ -172,7 +172,8 @@
 - **Input layouts through MSC stage-in functions** (ring VERSION 6, builds on the `native/stagein` agent's protocol work).
   - The vertex stage is converted with a separate stage-in function, synthesized from the pipeline's input layout (`IRMetalLibSynthesizeStageInFunction`) and linked to the render pipeline (`setVertexLinkedFunctions`).
   - The PE side sends the layout with offsets worked out.
-  - Game measurement (N23) is running.
+  - **N23 (prison cell, 179 ms): 0 pipelines refused for an input layout (before: 70).** 1,437 of 1,765 render pipelines are made (81 %); draws with a native pipeline 91 % (4.54M of 4.99M).
+  - 246 pipelines or stages were left out because the 8 MiB ring was full (thousands of shaders sent at once). The ring is 64 MiB now.
 - **Geometry shaders (327 pipelines) are next:** `rectangle_gs` and `vertex_delta_gs` both produce DXIL geometry stages. MSC emulates them through a mesh pipeline: vertex stage as object function (`IRCompilerEnableGeometryAndTessellationEmulation`), geometry stage as mesh function, plus a stage-in function. The runtime header's `IRRuntimeNewGeometryEmulationPipeline` is the recipe to port.
 
 ## Backlog (by priority)

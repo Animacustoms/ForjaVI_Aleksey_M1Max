@@ -35,7 +35,7 @@ pub const VERSION: u32 = 6;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
-pub const RING_BYTES: usize = 8 << 20;
+pub const RING_BYTES: usize = 64 << 20;
 /// The environment variable naming the file the PE side writes the
 /// header's address to (a Unix path; Wine passes the environment through).
 pub const BOX_ENV: &str = "VICTORY_METAL_BOX";
