@@ -1942,14 +1942,25 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_draw();
-    if let Some(list) = host_list(this) {
-        list.block_native(crate::native_metal::recorder::INDIRECT);
-    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    // The native side clamps one-argument executions whose records and
+    // count lie in the registry (`Cmd::ClampIndirect`, #32).
+    #[cfg(windows)]
+    if crate::native_metal::recorder::on()
+        && let Some(list) = host_list(this)
+    {
+        let len = (u64::from(stride) * u64::from(max.max(1))) as usize;
+        let clampable = args.len() == 1
+            && address.is_some_and(|a| crate::native_metal::resolve_buffer(a as usize, len).is_some())
+            && (count.is_null() || counter.is_some_and(|c| crate::native_metal::resolve_buffer(c as usize, 4).is_some()));
+        if !clampable {
+            list.block_native(crate::native_metal::recorder::INDIRECT);
+        }
+    }
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)

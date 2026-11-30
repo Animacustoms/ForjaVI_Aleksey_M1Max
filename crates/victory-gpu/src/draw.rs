@@ -1284,9 +1284,12 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
-        if let Some(a) = native_args {
+        let whole = native_args.is_some_and(|a| {
             let native = crate::native_metal::pipeline_made(p.pso.as_raw() as usize);
-            a.finish(compute, native);
+            a.finish(compute, native)
+        });
+        if !whole {
+            list.block_native(crate::native_metal::recorder::ROOT_ARGS);
         }
         true
     }

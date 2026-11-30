@@ -1442,17 +1442,20 @@ pub(crate) mod recorder {
     pub(crate) const TARGETS: u32 = 1 << 1;
     /// A stage reading texture or sampler descriptors.
     pub(crate) const TEXTURES: u32 = 1 << 2;
-    /// An indirect execution.
+    /// An indirect execution the native side can't clamp (#32): a
+    /// signature of more than one argument, or records or a count outside
+    /// the registry.
     pub(crate) const INDIRECT: u32 = 1 << 3;
-    /// A title buffer copy or move (a CPU step at submission today).
+    /// A title buffer copy or move with a range outside the registry
+    /// (the others are `Cmd::CopyBuffers`, #28).
     pub(crate) const COPY: u32 = 1 << 4;
-    /// An immediate or bottom-of-pipe value write (CPU, after the list).
+    /// A value write to memory outside the registry (the others are
+    /// `Cmd::WriteValues`, #26; timestamps stay a CPU write after the fence).
     pub(crate) const WRITE: u32 = 1 << 5;
     /// A UAV clear.
     pub(crate) const CLEAR: u32 = 1 << 6;
-    /// A root argument with no native equivalent (for the top-level
-    /// argument buffer, issue #16).
-    #[allow(dead_code)] // set by the argument buffer's resolve
+    /// A draw or dispatch whose native top-level argument buffer is not
+    /// whole (#22), or every one without `VICTORY_METAL_ARGS`.
     pub(crate) const ROOT_ARGS: u32 = 1 << 7;
     const REASONS: usize = 8;
     const NAMES: [&str; REASONS] = [
@@ -2190,8 +2193,9 @@ pub(crate) mod args {
             }
         }
 
-        /// Puts the buffer in the ring and counts it.
-        pub(crate) fn finish(self, compute: bool, native_pipeline: bool) {
+        /// Puts the buffer in the ring and counts it; whether it is whole.
+        pub(crate) fn finish(self, compute: bool, native_pipeline: bool) -> bool {
+            let whole = self.missing.is_none();
             let written = Ring::get().map(|r| r.put(&self.bytes));
             let c = &COUNTS;
             c.bound[usize::from(compute)].fetch_add(1, Relaxed);
@@ -2225,6 +2229,7 @@ pub(crate) mod args {
                 c.no_ring.fetch_add(1, Relaxed);
             }
             report();
+            whole
         }
     }
 

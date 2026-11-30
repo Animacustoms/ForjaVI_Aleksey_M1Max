@@ -3962,7 +3962,13 @@ impl HostList {
 
     fn defer_title_copy(&self, step: Step) {
         self.count_write();
-        self.block_native(crate::native_metal::recorder::COPY);
+        if crate::native_metal::recorder::on()
+            && let Step::Copy(dst, src, len) | Step::Move(dst, src, len) = step
+            && (crate::native_metal::resolve_buffer(src, len).is_none()
+                || crate::native_metal::resolve_buffer(dst, len).is_none())
+        {
+            self.block_native(crate::native_metal::recorder::COPY);
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(step);
         deferred.refreshed.clear();
@@ -4172,7 +4178,12 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.count_write();
-        self.block_native(crate::native_metal::recorder::WRITE);
+        if crate::native_metal::recorder::on()
+            && matches!(what, crate::queue::Written::Value(_))
+            && crate::native_metal::resolve_buffer(dst as usize, bytes).is_none()
+        {
+            self.block_native(crate::native_metal::recorder::WRITE);
+        }
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
