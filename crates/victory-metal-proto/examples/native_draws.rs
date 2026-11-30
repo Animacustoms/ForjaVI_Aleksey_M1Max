@@ -154,7 +154,7 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
                 scratch: Some(Scratch { buffer: BUF, offset: SCRATCH as u64, len: scratch_needed(ops).max(16) }),
                 widest: 1 << 20,
             };
-            let r = records(ops, env, |a| self.locate(a), |a| self.title(a)).map_err(|e| format!("refused: {e:?}"))?;
+            let r = records(ops, &[], env, |a| self.locate(a), |a| self.title(a)).map_err(|e| format!("refused: {e:?}"))?;
             for rec in &r {
                 self.c.push(rec);
             }
