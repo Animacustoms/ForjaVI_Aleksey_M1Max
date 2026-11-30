@@ -235,6 +235,36 @@ These are Rosetta numbers; arm64 is the same within noise. A GPU-written bottom-
 
 ---
 
+## 7. Measured: residency for bindless reads, Depth32Float writes, 64-bit texture atomics (28 Nov 2026, M4 16 GB)
+
+§4 probes 5 and 7, Metal side only (the MSC half of 7 is still open). Runs were x86_64 under Rosetta and arm64, with the same results. **[V measured]**
+
+**Probe 5** (`tools/metal/bindless-residency`). N NoCopy buffers of 256 KiB over anonymous memory, each reached only through its `gpuAddress` in a table, the way MSC's heap reaches title memory. One dispatch a frame reads two words and writes one in every buffer. 30 frames; Rosetta numbers:
+
+| N | Residency | One-off | Encode per frame | Frame (commit + wait) | Wrong reads / lost writes |
+|---:|---|---:|---:|---:|---|
+| 1,024 | none | | 0.002 ms | 0.43 ms | **all** (reads 0, writes gone) |
+| 1,024 | `useResources` each encoder | | 0.08 ms | 0.75 ms | 0 |
+| 1,024 | one `MTLResidencySet` on the queue | 6 ms | 0.002 ms | 0.33 ms | 0 |
+| 8,192 | none | | 0.002 ms | 0.66 ms | **all** |
+| 8,192 | `useResources` | | 0.70 ms | 3.80 ms | 0 |
+| 8,192 | `MTLResidencySet` | 56 ms | 0.002 ms | 0.40 ms | 0 |
+
+- A NoCopy buffer reached only by address is **not resident**. Reads return 0 and writes vanish, with no error, no fault and a "completed" command buffer. So every canonical buffer has to be made resident, or the native path renders garbage silently.
+- `useResources` grows with N on the CPU and on the commit: 3.8 ms a frame at 8k buffers, per encoder. A residency set costs ~7 µs per buffer once, then nothing per frame.
+- Recommendation: one `MTLResidencySet` per queue holding every canonical buffer, updated when the registry adds or drops one. The incremental add-and-commit cost isn't measured yet.
+
+**Probe 7, Metal side** (`tools/metal/texture-features`).
+
+- `Depth32Float` takes `ShaderRead | ShaderWrite | RenderTarget` (and `PixelFormatView`) at creation.
+- `depth2d<float, access::write>` doesn't exist: MSL allows only `sample` and `read` on depth textures.
+- A `texture2d<float, access::write>` bound to the depth texture writes correctly without the validation layer. A later render pass (load, depth test Less) then sees those values. With `MTL_DEBUG_LAYER=1` it is rejected: "Non-writeable texture format MTLPixelFormatDepth32Float … with write access enabled". That's undefined behaviour, not something to build on.
+- An `R32Float` view of `Depth32Float` is a failed assertion that ends the process ("Depth32Float not castable").
+- So twin.rs's scheme stays: a separate `R32Float` texture for the UAV side, copied to depth by a pass whose fragment writes `[[depth(any)]]` (or through a buffer with two blits).
+- 64-bit texture atomics work on Apple9. `texture2d<ulong, access::read_write>` on `RG32Uint` with `ShaderAtomic` usage supports `atomic_max` and `atomic_min`. 1M threads into 16 texels gave the CPU's result for 16 of 16 texels, both ways, in 0.5 ms of GPU time.
+
+---
+
 ## 9. Measured: NoCopy over write-watched private pages (28 Nov 2026, M4 16 GB)
 
 The open item from PROGRESS.md: Metal refuses NoCopy for private regions whose pages are read-only (VIctory's write watches). Measured with `tools/metal/nocopy-probe` (`run.sh watch`), x86_64 under Rosetta, where Wine's 4 KiB protections exist. Natively the 4 KiB `mprotect`s don't apply on 16 KiB pages, so only the Rosetta numbers count. 256 KiB region; the watch makes pages 2 and later read-only. **[V measured]**
