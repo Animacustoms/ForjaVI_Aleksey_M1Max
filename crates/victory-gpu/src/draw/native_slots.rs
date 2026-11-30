@@ -88,8 +88,11 @@ static BINDS: [[AtomicU64; 2]; CAUSES] = [const { [const { AtomicU64::new(0) }; 
 static SLOTS: [[AtomicU64; 2]; CAUSES] = [const { [const { AtomicU64::new(0) }; 2] }; CAUSES];
 /// Slots past their heap's end, by how far past: 1-8, 9-64, 65-1024, more.
 static PAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Binds with tables made afresh (in dynamic slots): all, and served.
+/// Stages with tables made afresh (in dynamic slots): all, and served.
 static FRESH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Stages that read tables of textures or samplers, checked, by whether they were served (1) or stopped (0) and
+/// whether the shader also indexes the heap itself.
+static STAGES: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
 impl State {
     /// The textures and samplers `used` reads through tables, against the
@@ -110,6 +113,7 @@ impl State {
             FRESH[0].fetch_add(1, Relaxed);
         }
         let mut stopped: Option<Cause> = None;
+        let mut any = false;
         for u in used {
             let sampler = u.kind == ResourceType::Sampler;
             if !sampler
@@ -117,6 +121,7 @@ impl State {
             {
                 continue;
             }
+            any = true;
             match self.table_slot(compute, u, made, sampler) {
                 Ok(Some(t)) if stopped.is_none() => {
                     match found.iter_mut().find(|f| f.texture == t.texture) {
@@ -133,6 +138,9 @@ impl State {
                     }
                 }
             }
+        }
+        if any {
+            STAGES[usize::from(stopped.is_none())][usize::from(bindless)].fetch_add(1, Relaxed);
         }
         match stopped {
             Some(why) => Err(why.block()),
@@ -262,7 +270,11 @@ pub(crate) fn report() {
         )
     });
     tracing::info!(
-        "native Metal texture binds by cause: stopped binds, by their first failing slot: {binds}; failing slots in stopped binds: {slots}; slots past their heap's end by 1-8 / 9-64 / 65-1024 / more: {} / {} / {} / {}; stages with tables made afresh: {}, of them served {}",
+        "native Metal texture binds by cause: stages checked: {} served ({} of them bindless), {} stopped ({} bindless); stopped binds, by their first failing slot: {binds}; failing slots in stopped binds: {slots}; slots past their heap's end by 1-8 / 9-64 / 65-1024 / more: {} / {} / {} / {}; stages with tables made afresh: {}, of them served {}",
+        load(&STAGES[1][0]) + load(&STAGES[1][1]),
+        load(&STAGES[1][1]),
+        load(&STAGES[0][0]) + load(&STAGES[0][1]),
+        load(&STAGES[0][1]),
         load(&PAST[0]),
         load(&PAST[1]),
         load(&PAST[2]),
