@@ -428,6 +428,9 @@ pub(crate) struct HostPipeline {
     /// written-pages bitmap, if a stage marks its writes through views
     /// (`victory_shader::emit`, "Write marks").
     pub(crate) marks: Option<(u32, u32)>,
+    /// The native backend's top-level argument buffer of its root
+    /// signature (`native_metal::args::layout`).
+    pub(crate) args: crate::native_metal::args::TopLevel,
 }
 
 /// For `victory replay --retranslate` (`crate::replay::play::retranslate`):
@@ -720,6 +723,7 @@ impl HostPipeline {
                 }
                 (first, first + 1)
             });
+        let args = crate::native_metal::args::layout(&params, !samplers.is_empty());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -777,6 +781,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 marks,
+                args,
             });
         }
         let Some(g) = g else {
@@ -869,6 +874,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 marks,
+                args,
             });
         }
 
@@ -1010,6 +1016,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             marks,
+            args,
         })
     }
 }

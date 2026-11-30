@@ -305,6 +305,10 @@ pub(crate) struct HostHeap {
     strides: Option<(ID3D12Resource, usize)>,
     /// The native Metal backend's mirror of the view table (`VICTORY_METAL_MIRROR=1`).
     mirror: Option<crate::native_metal::mirror::Mirror>,
+    /// Native copies of the view-stride and view-mark tables, for native
+    /// argument buffers (`VICTORY_METAL_ARGS=1`).
+    native_strides: Option<crate::native_metal::args::Table>,
+    native_marks: Option<crate::native_metal::args::Table>,
     /// View heaps: the view-mark table translated shaders read
     /// (`victory_shader::emit`, "Write marks"), two dwords per slot as the
     /// stride table has one: the mark bit and phase of the unordered buffer
@@ -500,6 +504,13 @@ impl HostHeap {
             },
             strides,
             mirror: (!sampler).then(|| crate::native_metal::mirror::Mirror::new(count.max(victory_shader::emit::HEAP_VIEWS))).flatten(),
+            native_strides: (!sampler)
+                .then(|| crate::native_metal::args::Table::new(count.max(victory_shader::emit::HEAP_VIEWS) as usize * 4, 0))
+                .flatten(),
+            // Every slot unmarked (all ones), as the host's table.
+            native_marks: (!sampler)
+                .then(|| crate::native_metal::args::Table::new(count.max(victory_shader::emit::HEAP_VIEWS) as usize * 8, 0xFF))
+                .flatten(),
             marks,
             addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
@@ -826,6 +837,9 @@ impl HostHeap {
         if index >= self.count.max(victory_shader::emit::HEAP_VIEWS) {
             return;
         }
+        if let Some(t) = &self.native_strides {
+            t.write(index as usize, stride);
+        }
         // SAFETY: a dword of the mapped table, which has one per slot below
         // the larger of the title's count and `HEAP_VIEWS`.
         unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride) };
@@ -845,6 +859,10 @@ impl HostHeap {
             return;
         }
         let entry = entry.unwrap_or((victory_shader::emit::VIEW_MARK_NONE, 0));
+        if let Some(t) = &self.native_marks {
+            t.write(2 * index as usize, entry.0);
+            t.write(2 * index as usize + 1, entry.1);
+        }
         // SAFETY: two dwords of the mapped table, which has two per slot
         // below the larger of the title's count and `HEAP_VIEWS`.
         unsafe {
@@ -881,6 +899,15 @@ impl HostHeap {
     /// The view-mark table, for the root SRV of shaders marking their writes.
     pub(crate) fn marks(&self) -> Option<&ID3D12Resource> {
         self.marks.as_ref().map(|(buffer, _)| buffer)
+    }
+
+    /// The GPU addresses of the native copies of the view-stride and
+    /// view-mark tables (`VICTORY_METAL_ARGS=1`).
+    pub(crate) fn native_tables(&self) -> (Option<u64>, Option<u64>) {
+        (
+            self.native_strides.as_ref().map(|t| t.gpu()),
+            self.native_marks.as_ref().map(|t| t.gpu()),
+        )
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).

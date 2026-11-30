@@ -853,6 +853,10 @@ impl State {
             list.note_memory_program(&p.name);
         }
         crate::native_metal::census::draw(p.pso.as_raw() as usize, compute);
+        // The native backend's top-level argument buffer, filled beside the
+        // host's root arguments (`VICTORY_METAL_ARGS=1`).
+        let mut native_args = crate::native_metal::args::enabled()
+            .then(|| crate::native_metal::args::Args::new(&p.args));
         let l = &list.list;
         // A depth copy of ours (`crate::twin`) since the last one ran a
         // compute pipeline.
@@ -902,6 +906,11 @@ impl State {
             // Shaders using title memory mark in a bitmap of their own, held
             // back while their results are (`crate::memory::withholding`).
             let memory = p.stages.iter().any(|s| s.memory.is_some());
+            if let Some(a) = &mut native_args {
+                use crate::native_metal::args::Missing;
+                a.table(table_param, heap.and_then(|h| h.native_tables().1), Missing::Marks);
+                a.missing(Missing::WriteBitmap);
+            }
             let (Some(table), Some(bitmap)) = (heap.and_then(|h| h.marks()), crate::shadow::view_writes(memory)) else {
                 once!("a shader marking its writes without a view heap: dropped");
                 not_run("write marks without a view heap");
@@ -1006,6 +1015,8 @@ impl State {
             let mut roots = Vec::new();
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = vec![0u32; dwords as usize];
+                // Values that are the host's own slots or offsets.
+                let mut host_values = false;
                 for u in &t.host.user_data {
                     if u.root == RootType::Descriptor
                         && u.dword == 0
@@ -1024,6 +1035,7 @@ impl State {
                     let fresh = made
                         .iter()
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    host_values |= fresh.is_some() || is_root_view_offset(u) || is_root_view(u);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None if is_root_view_offset(u) => {
@@ -1077,6 +1089,9 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+                if let Some(a) = &mut native_args {
+                    a.constants(param, &values, host_values);
+                }
             } else if !t.host.host_reads.is_empty() {
                 // mac (prep115): marks of constant indices and memory alone.
                 let draw = self.host_draw(t, &[], compute);
@@ -1106,13 +1121,23 @@ impl State {
                                 l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
+                        if let Some(a) = &mut native_args {
+                            let native = heap.and_then(|h| h.native_tables().0);
+                            a.table(param, native, crate::native_metal::args::Missing::Strides);
+                        }
                         continue;
                     }
                     let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
+                        if let Some(a) = &mut native_args {
+                            a.missing(crate::native_metal::args::Missing::NotSet);
+                        }
                         continue;
                     };
+                    if let Some(a) = &mut native_args {
+                        a.title_view(param, *address);
+                    }
                     let Some(gpu) = root_view(list, *address, kind == 1, kind == 2) else {
                         continue;
                     };
@@ -1130,6 +1155,9 @@ impl State {
                 }
             }
             if let Some(param) = stage.view_addresses {
+                if let Some(a) = &mut native_args {
+                    a.missing(crate::native_metal::args::Missing::ViewAddresses);
+                }
                 let gpu = (self.heaps[0] != 0)
                     .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
                     .flatten()
@@ -1149,6 +1177,9 @@ impl State {
                 }
             }
             if let Some(param) = stage.memory {
+                if let Some(a) = &mut native_args {
+                    a.missing(crate::native_metal::args::Missing::Memory);
+                }
                 let Some((table, dirty)) = self.memory_map(list) else {
                     once!("a shader reading title memory dropped: no view heap or page table");
                     not_run("title memory without a view heap or page table");
@@ -1184,6 +1215,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
+        if let Some(a) = native_args {
+            let native = crate::native_metal::pipeline_made(p.pso.as_raw() as usize);
+            a.finish(compute, native);
+        }
         true
     }
 

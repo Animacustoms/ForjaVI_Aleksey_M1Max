@@ -263,6 +263,11 @@ static ANSWERS: Mutex<std::collections::BTreeMap<usize, usize>> =
 /// What became of host pipeline `key`'s native copy: 1 made, 2 or more
 /// refused (`Cmd::MakeRender`'s reasons), 0 not answered yet; `None` if no
 /// copy was sent (copies off, or left out with the ring full).
+/// Whether the native copy of host pipeline `key` was made.
+pub(crate) fn pipeline_made(key: usize) -> bool {
+    pipeline_answer(key) == Some(1)
+}
+
 fn pipeline_answer(key: usize) -> Option<u64> {
     let at = *ANSWERS
         .lock()
@@ -951,5 +956,499 @@ pub(crate) mod mirror {
     /// Entries written with an address and as zero, for the census line.
     pub(crate) fn counts() -> (u64, u64) {
         (WRITTEN[0].load(Relaxed), WRITTEN[1].load(Relaxed))
+    }
+}
+
+/// The GPU address of title range `[at, at + len)` if its canonical buffer's
+/// address is already known; never waits for the Mac side (per-draw use).
+fn resolve_now(at: usize, len: usize) -> Option<u64> {
+    let s = state()?;
+    let r = s.registry.resolve(at, len)?;
+    let gpu = s.gpu.get(&r.buffer).map_or(0, |g| {
+        // SAFETY: the Mac side writes the answer once.
+        unsafe { std::ptr::read_volatile(&**g) }
+    });
+    (gpu != 0).then_some(gpu + r.offset)
+}
+
+/// The top-level argument buffer of each draw and dispatch, filled beside
+/// the D3D12 path (`VICTORY_METAL_ARGS=1`; docs/metal/RENDER_PATH.md step 2,
+/// BINDING_SYNC.md §5). Each bind that `draw.rs` makes for the host list
+/// also lays its root arguments out as Metal Shader Converter's top-level
+/// argument buffer (constants first, 4-byte aligned, then 8 bytes per root
+/// view, in the host root signature's order) in a ring of shared memory
+/// the bridge has a buffer over, so it has a GPU address to bind at index 2.
+/// A root view on title memory gets its address through the registry;
+/// VIctory's own views have no native copy yet, and are counted by kind:
+/// the census line says how many draws and dispatches resolve whole, and
+/// for the others what was first missing. Nothing changes for D3D12.
+pub(crate) mod args {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    pub(crate) use victory_metal_proto::TopLevel;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER1,
+    };
+
+    /// Whether argument buffers are filled (`VICTORY_METAL_ARGS=1`, bridge on).
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| super::on() && crate::switch::on("VICTORY_METAL_ARGS"))
+    }
+
+    /// The top-level argument buffer of the host root signature `params`,
+    /// with or without static samplers (Metal Shader Converter's layout,
+    /// `victory_metal_proto::TopLevel`, checked against the converter).
+    pub(crate) fn layout(params: &[D3D12_ROOT_PARAMETER1], static_samplers: bool) -> TopLevel {
+        TopLevel::new(
+            params.iter().map(|p| {
+                if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+                    // SAFETY: the union member the type names.
+                    (TopLevel::CONSTANTS, unsafe {
+                        p.Anonymous.Constants.Num32BitValues
+                    })
+                } else {
+                    (TopLevel::VIEW, 0)
+                }
+            }),
+            static_samplers,
+        )
+    }
+
+    /// Why a draw's argument buffer is not whole: the first parameter that
+    /// could not be filled.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Missing {
+        /// Constants that hold host values: heap slots or offsets of the
+        /// host's own copies (fresh tables, root views read through views).
+        HostConstants = 0,
+        /// A root view on memory the registry has no buffer over (yet).
+        Unresolved = 1,
+        /// A root view the title did not set.
+        NotSet = 2,
+        /// VIctory's view-mark table, with no native copy (heap without one).
+        Marks = 3,
+        /// VIctory's view stride table.
+        Strides = 4,
+        /// VIctory's table of view addresses.
+        ViewAddresses = 5,
+        /// VIctory's title-memory page table and its dirty bitmap.
+        Memory = 6,
+        /// Static samplers: the table pointer needs native sampler states.
+        Samplers = 7,
+        /// VIctory's written-pages bitmap of views (`VIEW_WRITES`), which the
+        /// copy-back reads on the CPU: no native copy yet.
+        WriteBitmap = 8,
+    }
+    const KINDS: usize = 9;
+
+    /// One draw's or dispatch's argument buffer, as the bind fills it.
+    pub(crate) struct Args<'a> {
+        offsets: &'a [u32],
+        bytes: Vec<u8>,
+        missing: Option<Missing>,
+        /// Every kind missing (bit per [`Missing`]).
+        all: u32,
+    }
+
+    impl<'a> Args<'a> {
+        /// For a pipeline with `layout` ([`layout`]'s result).
+        pub(crate) fn new(layout: &'a TopLevel) -> Args<'a> {
+            let mut a = Args {
+                offsets: &layout.offsets,
+                bytes: vec![0; layout.size as usize],
+                missing: None,
+                all: 0,
+            };
+            if layout.samplers.is_some() {
+                a.miss(Missing::Samplers);
+            }
+            a
+        }
+
+        fn at(&mut self, param: u32, len: usize) -> Option<&mut [u8]> {
+            let at = *self.offsets.get(param as usize)? as usize;
+            self.bytes.get_mut(at..at + len)
+        }
+
+        fn miss(&mut self, why: Missing) {
+            self.missing.get_or_insert(why);
+            self.all |= 1 << why as u32;
+        }
+
+        /// Constants `values` of root parameter `param`; `host`: some of
+        /// them are the host's own slots or offsets.
+        pub(crate) fn constants(&mut self, param: u32, values: &[u32], host: bool) {
+            if let Some(b) = self.at(param, 4 * values.len()) {
+                for (d, v) in b.chunks_exact_mut(4).zip(values) {
+                    d.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            if host {
+                self.miss(Missing::HostConstants);
+            }
+        }
+
+        /// Root view `param` on title address `address`.
+        pub(crate) fn title_view(&mut self, param: u32, address: u64) {
+            match super::resolve_now(address as usize, 1) {
+                Some(gpu) => {
+                    if let Some(b) = self.at(param, 8) {
+                        b.copy_from_slice(&gpu.to_le_bytes());
+                    }
+                }
+                None => self.miss(Missing::Unresolved),
+            }
+        }
+
+        /// Root parameter `param` holds a view with no native copy yet.
+        pub(crate) fn missing(&mut self, why: Missing) {
+            self.miss(why);
+        }
+
+        /// Root view `param` on one of VIctory's native tables ([`Table`]),
+        /// or `why` is missing when there is none.
+        pub(crate) fn table(&mut self, param: u32, gpu: Option<u64>, why: Missing) {
+            match gpu {
+                Some(gpu) => {
+                    if let Some(b) = self.at(param, 8) {
+                        b.copy_from_slice(&gpu.to_le_bytes());
+                    }
+                }
+                None => self.miss(why),
+            }
+        }
+
+        /// Puts the buffer in the ring and counts it.
+        pub(crate) fn finish(self, compute: bool, native_pipeline: bool) {
+            let written = Ring::get().map(|r| r.put(&self.bytes));
+            let c = &COUNTS;
+            c.bound[usize::from(compute)].fetch_add(1, Relaxed);
+            if native_pipeline {
+                c.native.fetch_add(1, Relaxed);
+            }
+            match self.missing {
+                None => c.whole.fetch_add(1, Relaxed),
+                Some(m) => c.missing[m as usize].fetch_add(1, Relaxed),
+            };
+            for k in 0..KINDS {
+                if self.all & 1 << k != 0 {
+                    c.any[k].fetch_add(1, Relaxed);
+                    if self.all == 1 << k {
+                        c.only[k].fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            if written.is_some() {
+                c.bytes.fetch_add(self.bytes.len() as u64, Relaxed);
+            } else {
+                c.no_ring.fetch_add(1, Relaxed);
+            }
+            report();
+        }
+    }
+
+    struct Counts {
+        /// Draws, dispatches.
+        bound: [AtomicU64; 2],
+        /// Of them with a native copy of their pipeline made.
+        native: AtomicU64,
+        whole: AtomicU64,
+        missing: [AtomicU64; KINDS],
+        /// Binds missing each kind at all, and missing that kind alone.
+        any: [AtomicU64; KINDS],
+        only: [AtomicU64; KINDS],
+        bytes: AtomicU64,
+        no_ring: AtomicU64,
+    }
+
+    static COUNTS: Counts = Counts {
+        bound: [const { AtomicU64::new(0) }; 2],
+        native: AtomicU64::new(0),
+        whole: AtomicU64::new(0),
+        missing: [const { AtomicU64::new(0) }; KINDS],
+        any: [const { AtomicU64::new(0) }; KINDS],
+        only: [const { AtomicU64::new(0) }; KINDS],
+        bytes: AtomicU64::new(0),
+        no_ring: AtomicU64::new(0),
+    };
+
+    /// The census line, every 5 s while draws are bound.
+    fn report() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        match *last {
+            Some(t) if now.duration_since(t) < Duration::from_secs(5) => return,
+            None => {
+                *last = Some(now);
+                return;
+            }
+            _ => *last = Some(now),
+        }
+        let c = &COUNTS;
+        let m = |k: Missing| c.missing[k as usize].load(Relaxed);
+        tracing::info!(
+            "native Metal arguments: {} draws and {} dispatches bound ({} with a native pipeline); whole {}; first missing: static samplers {}, host values in constants {}, root view outside the registry {}, root view not set {}, view-mark table {}, write bitmap {}, view strides {}, view addresses {}, title memory {}; {:.1} MB written, {} without the ring",
+            c.bound[0].load(Relaxed),
+            c.bound[1].load(Relaxed),
+            c.native.load(Relaxed),
+            c.whole.load(Relaxed),
+            m(Missing::Samplers),
+            m(Missing::HostConstants),
+            m(Missing::Unresolved),
+            m(Missing::NotSet),
+            m(Missing::Marks),
+            m(Missing::WriteBitmap),
+            m(Missing::Strides),
+            m(Missing::ViewAddresses),
+            m(Missing::Memory),
+            c.bytes.load(Relaxed) as f64 / 1e6,
+            c.no_ring.load(Relaxed)
+        );
+        let pair = |k: Missing| {
+            (
+                c.any[k as usize].load(Relaxed),
+                c.only[k as usize].load(Relaxed),
+            )
+        };
+        tracing::info!(
+            "native Metal arguments, each kind missing (in all, alone): static samplers {:?}, host values in constants {:?}, root view outside the registry {:?}, root view not set {:?}, view-mark table {:?}, write bitmap {:?}, view strides {:?}, view addresses {:?}, title memory {:?}",
+            pair(Missing::Samplers),
+            pair(Missing::HostConstants),
+            pair(Missing::Unresolved),
+            pair(Missing::NotSet),
+            pair(Missing::Marks),
+            pair(Missing::WriteBitmap),
+            pair(Missing::Strides),
+            pair(Missing::ViewAddresses),
+            pair(Missing::Memory)
+        );
+    }
+
+    /// One of VIctory's per-slot tables that shaders read as a root view
+    /// (view strides, view marks), copied into shared memory the bridge has
+    /// a buffer over, so native argument buffers can point at it. Written
+    /// beside the host's table, slot by slot.
+    pub(crate) struct Table {
+        base: usize,
+        len: usize,
+        gpu: u64,
+    }
+
+    impl Table {
+        /// `bytes` of table, every byte `fill`; `None` when argument buffers
+        /// are off or the memory or its buffer cannot be made.
+        pub(crate) fn new(bytes: usize, fill: u8) -> Option<Table> {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            if !enabled() {
+                return None;
+            }
+            let len = bytes.next_multiple_of(64 << 10);
+            // SAFETY: a plain allocation, checked.
+            let base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            if base == 0 {
+                return None;
+            }
+            // SAFETY: our fresh allocation of `len` bytes.
+            unsafe { std::ptr::write_bytes(base as *mut u8, fill, len) };
+            super::private_committed(base, len);
+            let Some((_, gpu)) = super::resolve(base, len) else {
+                super::private_released(base);
+                // SAFETY: our allocation, which the bridge does not name.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        base as *mut _,
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    )
+                };
+                return None;
+            };
+            Some(Table { base, len, gpu })
+        }
+
+        /// Writes dword `index`.
+        pub(crate) fn write(&self, index: usize, value: u32) {
+            if (index + 1) * 4 <= self.len {
+                // SAFETY: inside our committed memory; plain words the GPU
+                // reads between submissions.
+                unsafe { ((self.base + 4 * index) as *mut u32).write_volatile(value) };
+            }
+        }
+
+        /// The GPU address of dword 0.
+        pub(crate) fn gpu(&self) -> u64 {
+            self.gpu
+        }
+    }
+
+    impl Drop for Table {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            super::private_released(self.base);
+            // SAFETY: our allocation, no longer named by the bridge.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Shared memory the argument buffers are written into, in turn, with
+    /// its GPU address: a canonical buffer of the bridge over private
+    /// memory, as the mirror heap's.
+    struct Ring {
+        base: usize,
+        #[allow(dead_code)] // read by the native recorder (M3)
+        gpu: u64,
+        next: AtomicUsize,
+    }
+
+    const RING_BYTES: usize = 16 << 20;
+
+    impl Ring {
+        fn get() -> Option<&'static Ring> {
+            static RING: OnceLock<Option<Ring>> = OnceLock::new();
+            RING.get_or_init(|| {
+                use windows_sys::Win32::System::Memory::{
+                    MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+                };
+                // SAFETY: a plain allocation, checked.
+                let base = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null(),
+                        RING_BYTES,
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_READWRITE,
+                    )
+                } as usize;
+                if base == 0 {
+                    tracing::warn!("native Metal: argument ring memory refused");
+                    return None;
+                }
+                super::private_committed(base, RING_BYTES);
+                let Some((_, gpu)) = super::resolve(base, RING_BYTES) else {
+                    tracing::warn!("native Metal: argument ring has no buffer");
+                    super::private_released(base);
+                    return None;
+                };
+                tracing::info!(bytes = RING_BYTES, gpu, "native Metal: argument ring");
+                Some(Ring {
+                    base,
+                    gpu,
+                    next: AtomicUsize::new(0),
+                })
+            })
+            .as_ref()
+        }
+
+        /// Copies `bytes` to the next 8-byte aligned place, from the start
+        /// again when the end is reached; returns its offset.
+        fn put(&self, bytes: &[u8]) -> usize {
+            let len = bytes.len().next_multiple_of(8).min(RING_BYTES);
+            let mut at = self.next.fetch_add(len, Relaxed) % RING_BYTES;
+            if at + len > RING_BYTES {
+                at = 0;
+            }
+            // SAFETY: `at..at + len` lies in the ring's committed memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (self.base + at) as *mut u8,
+                    bytes.len().min(len),
+                );
+            }
+            at
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV,
+            D3D12_ROOT_PARAMETER1_0,
+        };
+
+        fn constants(n: u32) -> D3D12_ROOT_PARAMETER1 {
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: n,
+                    },
+                },
+                ..Default::default()
+            }
+        }
+
+        fn view(
+            kind: windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE,
+        ) -> D3D12_ROOT_PARAMETER1 {
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                ..Default::default()
+            }
+        }
+
+        /// The smoke test's measured layout (BINDING_SYNC §5): 4 dwords of
+        /// constants, then two root views at 16 and 24, 32 bytes in all;
+        /// static samplers add the table pointer after them (the converter's
+        /// own offsets, `victory-metal-host`'s `layout_check`).
+        #[test]
+        fn layout_follows_the_converters_rule() {
+            let params = [
+                constants(4),
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV),
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV),
+            ];
+            let l = layout(&params, false);
+            assert_eq!((l.offsets, l.samplers, l.size), (vec![0, 16, 24], None, 32));
+            let l = layout(&params, true);
+            assert_eq!(
+                (l.offsets, l.samplers, l.size),
+                (vec![0, 16, 24], Some(32), 40)
+            );
+            // An odd number of dwords: the next view is 8-byte aligned.
+            let params = [
+                constants(3),
+                view(D3D12_ROOT_PARAMETER_TYPE_CBV),
+                constants(1),
+            ];
+            let l = layout(&params, true);
+            assert_eq!(
+                (l.offsets, l.samplers, l.size),
+                (vec![0, 16, 24], Some(32), 40)
+            );
+            assert_eq!(layout(&[], false).size, 0);
+        }
+
+        #[test]
+        fn constants_land_at_their_offsets_and_the_first_miss_stays() {
+            let l = layout(&[constants(2), view(D3D12_ROOT_PARAMETER_TYPE_SRV)], false);
+            let mut a = Args::new(&l);
+            a.constants(0, &[7, 9], false);
+            assert_eq!(&a.bytes[..8], &[7, 0, 0, 0, 9, 0, 0, 0]);
+            assert_eq!(a.missing, None);
+            a.missing(Missing::Marks);
+            a.constants(0, &[1, 2], true);
+            assert_eq!(a.missing, Some(Missing::Marks));
+            assert_eq!(
+                a.all,
+                1 << Missing::Marks as u32 | 1 << Missing::HostConstants as u32
+            );
+            // A parameter past the layout is ignored, not a panic.
+            a.constants(5, &[1], false);
+        }
     }
 }
