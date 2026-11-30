@@ -906,6 +906,9 @@ pub(crate) struct HostTexture {
     bytes: u64,
     /// A list used it (counted once).
     used: std::sync::atomic::AtomicBool,
+    /// Native Metal (`VICTORY_METAL_TEXTURES=1`): the `MTLTexture` D3DMetal
+    /// made for it, as a bridge texture, let go of with it.
+    pub(crate) native: Option<crate::native_metal::textures::Native>,
     /// A shader-visible heap slot viewed it (diagnostics: [`texture_census`]).
     pub(crate) viewed: std::sync::atomic::AtomicBool,
     /// The memory it copies, for title textures fed from it.
@@ -946,6 +949,7 @@ impl HostTexture {
             flags: desc.Flags.0 as u32,
             bytes,
             used: false.into(),
+            native: None,
             viewed: false.into(),
             key: None,
             placement: None,
@@ -1472,7 +1476,11 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         samples: d.sample_count,
         flags: d.flags,
     };
-    crate::native_metal::textures::window(desc, || make_host_texture(d, state, clear))
+    let (made, native) =
+        crate::native_metal::textures::window(desc, || make_host_texture(d, state, clear));
+    let mut t = made?;
+    t.native = native;
+    Some(t)
 }
 
 #[cfg(windows)]

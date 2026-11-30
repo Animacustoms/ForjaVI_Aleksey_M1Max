@@ -295,8 +295,8 @@ unsafe extern "C" {
 }
 
 /// Counts texture creation `k`, logging the first 40 with their descriptors.
-fn texture_made(k: usize, descriptor: Id) {
-    crate::identity::made(k, descriptor);
+fn texture_made(k: usize, descriptor: Id, texture: Id) {
+    crate::identity::made(k, descriptor, texture);
     if !std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1") {
         return;
     }
@@ -331,31 +331,34 @@ fn texture_made(k: usize, descriptor: Id) {
 }
 
 extern "C" fn new_texture_device(this: Id, sel: Sel, descriptor: Id) -> Id {
-    texture_made(0, descriptor);
     // SAFETY: the original implementation, saved before ours replaced it.
-    unsafe {
+    let made = unsafe {
         std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id) -> Id>(orig(9))(
             this, sel, descriptor,
         )
-    }
+    };
+    texture_made(0, descriptor, made);
+    made
 }
 extern "C" fn new_texture_heap_offset(this: Id, sel: Sel, descriptor: Id, offset: usize) -> Id {
-    texture_made(1, descriptor);
     // SAFETY: as above.
-    unsafe {
+    let made = unsafe {
         std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id, usize) -> Id>(orig(10))(
             this, sel, descriptor, offset,
         )
-    }
+    };
+    texture_made(1, descriptor, made);
+    made
 }
 extern "C" fn new_texture_heap(this: Id, sel: Sel, descriptor: Id) -> Id {
-    texture_made(2, descriptor);
     // SAFETY: as above.
-    unsafe {
+    let made = unsafe {
         std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id) -> Id>(orig(11))(
             this, sel, descriptor,
         )
-    }
+    };
+    texture_made(2, descriptor, made);
+    made
 }
 extern "C" fn new_texture_buffer(
     this: Id,
@@ -364,13 +367,14 @@ extern "C" fn new_texture_buffer(
     offset: usize,
     row: usize,
 ) -> Id {
-    texture_made(3, descriptor);
     // SAFETY: as above.
-    unsafe {
+    let made = unsafe {
         std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id, usize, usize) -> Id>(orig(12))(
             this, sel, descriptor, offset, row,
         )
-    }
+    };
+    texture_made(3, descriptor, made);
+    made
 }
 
 /// Swaps in the counting texture creations on `device`'s, `heap`'s and

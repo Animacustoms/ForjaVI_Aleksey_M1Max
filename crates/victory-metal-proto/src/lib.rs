@@ -74,6 +74,11 @@ pub struct Header {
     pub texture_key: AtomicU64,
     /// That texture's description: [`TextureDesc`]'s words.
     pub texture_desc: [AtomicU32; TextureDesc::WORDS],
+    /// The `gpuResourceID` of the `MTLTexture` made for the window open
+    /// now, written by the Mac side when it matched one (0: none yet). The
+    /// Mac side keeps that texture under the key until
+    /// [`Cmd::ForgetTexture`].
+    pub texture_resource: AtomicU64,
 }
 
 /// A host texture's description, as D3D12 has it: what the Mac side checks
@@ -150,6 +155,7 @@ pub enum Op {
     DispatchIndirect = 18,
     MakeLibrarySource = 19,
     ClampIndirectRun = 20,
+    ForgetTexture = 21,
 }
 
 impl Op {
@@ -176,6 +182,7 @@ impl Op {
             18 => Op::DispatchIndirect,
             19 => Op::MakeLibrarySource,
             20 => Op::ClampIndirectRun,
+            21 => Op::ForgetTexture,
             _ => return None,
         })
     }
@@ -277,6 +284,11 @@ pub enum Cmd<'a> {
         reply: u64,
     },
     FreeBuffer {
+        id: u32,
+    },
+    /// Title texture `id` went (texture identity, `VICTORY_METAL_TEXTURES=1`):
+    /// the Mac side lets go of the `MTLTexture` it kept for it.
+    ForgetTexture {
         id: u32,
     },
     /// A metallib, carried in the ring.
@@ -859,6 +871,9 @@ impl Record {
     pub fn free_buffer(id: u32) -> Record {
         Record::new(Op::FreeBuffer).u32(id)
     }
+    pub fn forget_texture(id: u32) -> Record {
+        Record::new(Op::ForgetTexture).u32(id)
+    }
     pub fn make_library(id: u32, metallib: &[u8]) -> Record {
         Record::new(Op::MakeLibrary)
             .u32(id)
@@ -1082,6 +1097,10 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
         Op::FreeBuffer => {
             need(4)?;
             Some(Cmd::FreeBuffer { id: u32_at(p, 0) })
+        }
+        Op::ForgetTexture => {
+            need(4)?;
+            Some(Cmd::ForgetTexture { id: u32_at(p, 0) })
         }
         Op::MakeLibrary => {
             need(8)?;
@@ -1457,7 +1476,17 @@ impl Shared {
         for (slot, w) in h.texture_desc.iter().zip(d.words()) {
             slot.store(w, Ordering::Relaxed);
         }
+        h.texture_resource.store(0, Ordering::Relaxed);
         h.texture_key.store(key, Ordering::Release);
+    }
+    /// Mac side: the window's texture is matched; its `gpuResourceID`.
+    pub fn set_texture_resource(&self, id: u64) {
+        self.header().texture_resource.store(id, Ordering::Release);
+    }
+    /// PE side, before closing the window: the `gpuResourceID` of the
+    /// texture the Mac side matched in it, if it did.
+    pub fn texture_resource(&self) -> Option<u64> {
+        Some(self.header().texture_resource.load(Ordering::Acquire)).filter(|&id| id != 0)
     }
     /// PE side: the creation is over.
     pub fn close_texture_window(&self) {
@@ -1540,8 +1569,18 @@ mod tests {
         };
         pe.open_texture_window(7, &d);
         assert_eq!(mac.texture_window(), Some((7, d)));
+        assert_eq!(pe.texture_resource(), None);
+        mac.set_texture_resource(0x1234);
+        assert_eq!(pe.texture_resource(), Some(0x1234));
         pe.close_texture_window();
         assert_eq!(mac.texture_window(), None);
+        // The next window starts with no texture matched.
+        pe.open_texture_window(8, &d);
+        assert_eq!(pe.texture_resource(), None);
+        pe.push(&Record::forget_texture(7), || {});
+        let mut got = Vec::new();
+        drain(&mac, |c| got.push(matches!(c, Cmd::ForgetTexture { id: 7 })));
+        assert_eq!(got, [true]);
     }
 
     #[test]

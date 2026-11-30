@@ -1087,6 +1087,7 @@ impl Server {
                 self.buffers.remove(&id);
                 self.resident.retain(|&r| r != id);
             }
+            Cmd::ForgetTexture { id } => crate::identity::forget(id),
             Cmd::Resident { id, on } => {
                 self.resident.retain(|&r| r != id);
                 if on {

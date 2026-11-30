@@ -1,17 +1,19 @@
-//! Texture identity, step 1: a probe that counts only
-//! (`VICTORY_METAL_TEXTURES=1`, ottco-dev#29 item 1).
+//! Texture identity (`VICTORY_METAL_TEXTURES=1`, ottco-dev#29 item 1):
+//! which `MTLTexture` D3DMetal makes for each host texture, kept as a
+//! bridge texture.
 //!
 //! D3DMetal makes its textures with `newTextureWithDescriptor:` (the spy's
-//! hooks see every call). Native draws can use those `MTLTexture`s if each
-//! is matched to the host texture it backs. Around each host texture it
-//! makes, the PE side opens a key window in the ring header
-//! ([`Shared::open_texture_window`]): a key and the D3D12 description. A
-//! texture made while a window is open, whose descriptor matches that
-//! description, belongs to that key. This counts how well that works: keys
-//! with exactly one matching texture, with several, with only textures that
-//! do not match, and textures made outside any window. The PE side counts
-//! the windows it opened, so windows that got no texture are the
-//! difference. Nothing is retained or changed.
+//! hooks see every call), synchronously inside the D3D12 creation. Around
+//! each host texture it makes, the PE side opens a key window in the ring
+//! header ([`Shared::open_texture_window`]): a key and the D3D12
+//! description. The texture made while a window is open, whose descriptor
+//! matches that description, belongs to that key: it is kept here under
+//! the key as a bridge texture id ([`texture`]), and its `gpuResourceID`
+//! goes back through the header for the PE side's descriptors, until the PE
+//! side's [`Cmd::ForgetTexture`](victory_metal_proto::Cmd::ForgetTexture)
+//! when the host texture goes. A census line counts keys with exactly one
+//! matching texture, with several, with only textures that do not match,
+//! windows that got none, and textures made outside any window.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
@@ -19,8 +21,49 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use objc2::msg_send;
-use objc2::runtime::AnyObject;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_metal::MTLTexture;
 use victory_metal_proto::{Shared, TextureDesc};
+
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+
+/// A kept texture.
+struct Kept(Texture);
+
+// SAFETY: Metal resources may be used and released from any thread; the
+// table only holds and hands out references.
+unsafe impl Send for Kept {}
+
+/// The matched textures, by bridge texture id (the window's key).
+static TEXTURES: Mutex<Option<HashMap<u32, Kept>>> = Mutex::new(None);
+/// Textures kept, and let go of on the PE side's word.
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Bridge texture `id`: the `MTLTexture` D3DMetal made for that host
+/// texture, while the PE side keeps it.
+#[allow(dead_code)] // for render passes and argument buffers (#34, #29 item 2)
+pub fn texture(id: u32) -> Option<Texture> {
+    TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&id)
+        .map(|k| k.0.clone())
+}
+
+/// The PE side let go of bridge texture `id`.
+pub fn forget(id: u32) {
+    let gone = TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|t| t.remove(&id));
+    if gone.is_some() {
+        FORGOTTEN.fetch_add(1, Relaxed);
+    }
+}
 
 /// Whether the probe is on.
 pub fn enabled() -> bool {
@@ -108,9 +151,9 @@ pub fn serve(shared: &Shared) {
         });
 }
 
-/// D3DMetal is making a texture (`kind`: device, heap and offset, heap,
+/// D3DMetal made `texture` (`kind`: device, heap and offset, heap,
 /// buffer) of descriptor `descriptor`.
-pub fn made(kind: usize, descriptor: *mut c_void) {
+pub fn made(kind: usize, descriptor: *mut c_void, texture: *mut c_void) {
     if !enabled() || descriptor.is_null() {
         return;
     }
@@ -152,6 +195,23 @@ pub fn made(kind: usize, descriptor: *mut c_void) {
     if matches(&d, &m) {
         entry.0 += 1;
         *c.formats.entry((d.format, m.format)).or_default() += 1;
+        // The first match is the window's: kept, and its resource id told.
+        if entry.0 == 1
+            && let Ok(id) = u32::try_from(key)
+            // SAFETY: the texture the original call just returned (+1, ours
+            // to retain once more).
+            && let Some(t) = unsafe { Retained::retain(texture as *mut ProtocolObject<dyn MTLTexture>) }
+        {
+            // SAFETY: as above.
+            unsafe { Shared::new(base as *mut u8) }
+                .set_texture_resource(t.gpuResourceID().to_raw());
+            TEXTURES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_default()
+                .insert(id, Kept(t));
+            KEPT.fetch_add(1, Relaxed);
+        }
     } else {
         entry.1 += 1;
         if c.logged < 20 {
@@ -181,12 +241,19 @@ fn report() {
         .map(|((dxgi, mtl), n)| format!("{dxgi}->{mtl}: {n}"))
         .collect();
     eprintln!(
-        "victory-metal: texture identity: {} made; windows with textures {}: one matching {one}, several matching {several}, only mismatches {wrong}; windows that got none {} (up to the last that got one); outside windows (device, heap+offset, heap, buffer) {:?}, before the ring {}; formats (DXGI->Metal) {}",
+        "victory-metal: texture identity: {} made; windows with textures {}: one matching {one}, several matching {several}, only mismatches {wrong}; windows that got none {} (up to the last that got one); outside windows (device, heap+offset, heap, buffer) {:?}, before the ring {}; bridge textures kept {}, let go {}, held {}; formats (DXGI->Metal) {}",
         MADE.load(Relaxed),
         c.keys.len(),
         c.highest.saturating_sub(c.keys.len() as u64),
         c.outside,
         c.before,
+        KEPT.load(Relaxed),
+        FORGOTTEN.load(Relaxed),
+        TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |t| t.len()),
         formats.join(", ")
     );
 }

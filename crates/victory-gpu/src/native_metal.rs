@@ -1008,14 +1008,38 @@ pub(crate) mod textures {
 
     /// One window at a time: the key in the header names one creation.
     static WINDOW: Mutex<()> = Mutex::new(());
+    /// Keys, which are bridge texture ids: below 2^32.
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
+    /// A host texture's bridge texture (`victory-metal-host`'s `identity`):
+    /// its id, and the `gpuResourceID` of D3DMetal's `MTLTexture` for it.
+    /// The Mac side keeps that texture until this is dropped (with the host
+    /// texture).
+    #[derive(Debug)]
+    pub(crate) struct Native {
+        pub(crate) id: u32,
+        #[allow(dead_code)] // for the mirror's texture entries (#29 item 2)
+        pub(crate) resource: u64,
+    }
+
+    impl Drop for Native {
+        fn drop(&mut self) {
+            super::with_client(|c| c.push(&victory_metal_proto::Record::forget_texture(self.id)));
+            FORGOTTEN.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Windows that got a texture, and bridge textures let go of.
+    static MATCHED: AtomicU64 = AtomicU64::new(0);
+    static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
     /// Runs `make`, the creation of a host texture of description `d`,
-    /// inside a key window (or just runs it when the probe is off).
+    /// inside a key window (or just runs it when the probe is off), and
+    /// the bridge texture the Mac side matched in it, if it did.
     /// shortcut: creations wait for each other while the probe is on.
-    pub(crate) fn window<R>(d: TextureDesc, make: impl FnOnce() -> R) -> R {
+    pub(crate) fn window<R>(d: TextureDesc, make: impl FnOnce() -> R) -> (R, Option<Native>) {
         let Some(base) = base() else {
-            return make();
+            return (make(), None);
         };
         // SAFETY: the bridge's shared memory, mapped for the process's life.
         let shared = unsafe { Shared::new(base as *mut u8) };
@@ -1023,14 +1047,23 @@ pub(crate) mod textures {
         let key = NEXT.fetch_add(1, Relaxed);
         shared.open_texture_window(key, &d);
         let made = make();
+        let native = shared.texture_resource().map(|resource| Native {
+            id: key as u32,
+            resource,
+        });
         shared.close_texture_window();
+        if native.is_some() {
+            MATCHED.fetch_add(1, Relaxed);
+        }
         if key.is_power_of_two() {
             tracing::info!(
                 windows = key,
+                matched = MATCHED.load(Relaxed),
+                let_go = FORGOTTEN.load(Relaxed),
                 "native Metal: texture identity windows opened"
             );
         }
-        made
+        (made, native)
     }
 }
 
