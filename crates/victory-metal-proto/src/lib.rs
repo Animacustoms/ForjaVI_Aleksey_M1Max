@@ -684,6 +684,17 @@ impl Record {
         v
     }
 
+    /// The record as the ring holds it (header, payload, padding): what
+    /// `VICTORY_METAL_DUMP` writes and [`decode`] reads back.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.size());
+        out.extend_from_slice(&self.op.to_le_bytes());
+        out.extend_from_slice(&(self.size() as u32).to_le_bytes());
+        out.extend_from_slice(&self.bytes);
+        out.resize(self.size(), 0);
+        out
+    }
+
     pub fn make_buffer(id: u32, addr: u64, len: u64) -> Record {
         Record::make_buffer_reply(id, addr, len, 0)
     }

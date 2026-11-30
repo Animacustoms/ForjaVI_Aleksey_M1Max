@@ -381,14 +381,16 @@ pub(crate) fn compute_pipeline(
     let answer = Box::new(0u64);
     // The heap flags, as the host root signature sets them (compute: no input layout).
     // Never at the title's expense: with the ring full, the copy is left out.
-    if !s.client.try_push(&Record::make_compute_dxil(
+    let record = Record::make_compute_dxil(
         id,
         0xc00,
         &params,
         &samplers,
         dxil,
         &*answer as *const u64 as u64,
-    )) {
+    );
+    dump(&record);
+    if !s.client.try_push(&record) {
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
@@ -560,6 +562,7 @@ fn send_stage(
     } else {
         Record::make_vertex_dxil(id, flags, &params, &samplers, &elements, dxil, reply)
     };
+    dump(&record);
     if !s.client.try_push(&record) {
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
@@ -616,6 +619,24 @@ fn input_layout(
             )
         })
         .collect()
+}
+
+/// `VICTORY_METAL_DUMP=<folder>`: every pipeline, stage and render record
+/// the title makes is appended, as the ring holds it, to `<folder>/ring.bin`
+/// (reply addresses are the run's; a replay patches them). The Mac-native
+/// replay tool (`tools/metal/replay`) converts and builds them without Wine.
+fn dump(record: &Record) {
+    use std::io::Write;
+    static FILE: Mutex<Option<Option<std::fs::File>>> = Mutex::new(None);
+    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = file.get_or_insert_with(|| {
+        let dir = std::env::var_os("VICTORY_METAL_DUMP")?;
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::File::create(std::path::Path::new(&dir).join("ring.bin")).ok()
+    });
+    if let Some(f) = file {
+        let _ = f.write_all(&record.to_bytes());
+    }
 }
 
 /// Native copies of pipelines and stages left out because the ring was full:
@@ -681,10 +702,9 @@ pub(crate) fn render_pipeline(
         ];
     }
     let answer = Box::new(0u64);
-    if !s
-        .client
-        .try_push(&Record::make_render(&d, &*answer as *const u64 as u64))
-    {
+    let record = Record::make_render(&d, &*answer as *const u64 as u64);
+    dump(&record);
+    if !s.client.try_push(&record) {
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
