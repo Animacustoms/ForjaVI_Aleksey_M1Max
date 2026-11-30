@@ -23,7 +23,7 @@ use objc2_metal::{
     MTLTexture,
 };
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type ResidencySet = Retained<ProtocolObject<dyn MTLResidencySet>>;
@@ -138,6 +138,13 @@ impl Set {
 
 /// The queue's set, once [`attach`] made it.
 static SET: Mutex<Option<Set>> = Mutex::new(None);
+/// Whether the set has changes no commit applied yet, and when the last
+/// commit of [`flush_idle`] was (milliseconds since the first call).
+static PENDING: AtomicBool = AtomicBool::new(false);
+static LAST_IDLE_MS: AtomicU64 = AtomicU64::new(0);
+/// How long the serving thread leaves changes uncommitted while it has
+/// nothing else to do ([`flush_idle`]).
+const IDLE_COMMIT_MS: u64 = 100;
 
 /// Makes the native queue's set (when the switch is on and Metal has
 /// residency sets), attaches it, and adds the textures `kept` names: those
@@ -161,6 +168,7 @@ pub fn attach(
     };
     set.attach(queue);
     *SET.lock().unwrap_or_else(|e| e.into_inner()) = Some(set);
+    PENDING.store(true, Relaxed);
     let kept = kept();
     let mut guard = SET.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = guard.as_mut() {
@@ -190,6 +198,7 @@ pub fn holds(t: &Texture) -> Option<bool> {
 pub fn add(t: &Texture) {
     if let Some(set) = SET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.add(t);
+        PENDING.store(true, Relaxed);
     }
 }
 
@@ -197,14 +206,37 @@ pub fn add(t: &Texture) {
 pub fn remove(t: &Texture) {
     if let Some(set) = SET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(t);
+        PENDING.store(true, Relaxed);
     }
 }
 
 /// Applies the changes made since the last call: before a command buffer is
 /// committed, so its textures are the set's at that point.
 pub fn flush() {
+    if !PENDING.swap(false, Relaxed) {
+        return;
+    }
     if let Some(set) = SET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.commit();
+    }
+}
+
+/// [`flush`] for the serving thread's idle moments: changes older than
+/// [`IDLE_COMMIT_MS`] are applied while nothing is committed, so a command
+/// buffer's commit finds a small batch (or none) and the commit's cost shows
+/// in [`report`] even in a run that commits no command buffers.
+pub fn flush_idle() {
+    if !PENDING.load(Relaxed) {
+        return;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    if now.saturating_sub(LAST_IDLE_MS.load(Relaxed)) >= IDLE_COMMIT_MS {
+        LAST_IDLE_MS.store(now, Relaxed);
+        flush();
     }
 }
 

@@ -212,6 +212,7 @@ fn serve(shared: Shared) {
             // the longer the ring stays empty (up to 1 ms): spinning on, under
             // Rosetta, kept a core busy while the title loaded.
             idle += 1;
+            crate::residency::flush_idle();
             if idle < 2_000 {
                 std::hint::spin_loop();
             } else {
