@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -87,6 +87,7 @@ pub enum Op {
     AfterD3D = 10,
     BeforeD3D = 11,
     MakeRender = 12,
+    WriteValues = 13,
 }
 
 impl Op {
@@ -105,6 +106,7 @@ impl Op {
             10 => Op::AfterD3D,
             11 => Op::BeforeD3D,
             12 => Op::MakeRender,
+            13 => Op::WriteValues,
             _ => return None,
         })
     }
@@ -287,6 +289,47 @@ pub enum Cmd<'a> {
         desc: Box<RenderDesc>,
         reply: u64,
     },
+    /// Bottom-of-pipe value writes (D3D12.X's `WriteValueBottomOfPipe`,
+    /// BINDING_SYNC §2.3): each value stored into its buffer by the GPU,
+    /// after the work recorded before this in the same command buffer, in
+    /// list order (a later write to the same bytes wins). Timestamps are not
+    /// carried: the PE side writes those on the CPU once the fence passes.
+    WriteValues {
+        writes: ValueWrites<'a>,
+    },
+}
+
+/// One value a [`Cmd::WriteValues`] stores: `bytes` (4 or 8) of `value`
+/// (little-endian, the low ones for 4) at `offset` in buffer `buffer`
+/// (from [`Cmd::MakeBuffer`]). The offset is 4-byte aligned (the title's
+/// `WriteValueBottomOfPipe` addresses are).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueWrite {
+    pub buffer: u32,
+    pub bytes: u32,
+    pub offset: u64,
+    pub value: u64,
+}
+
+/// The writes of a [`Cmd::WriteValues`], as stored: 24 bytes each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueWrites<'a>(&'a [u8]);
+
+impl<'a> ValueWrites<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len() / 24
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = ValueWrite> + 'a {
+        self.0.as_chunks::<24>().0.iter().map(|c| ValueWrite {
+            buffer: u32_at(c, 0),
+            bytes: u32_at(c, 4),
+            offset: u64_at(c, 8),
+            value: u64_at(c, 16),
+        })
+    }
 }
 
 /// A render pipeline's description, in D3D12's terms (the Mac side maps
@@ -636,6 +679,14 @@ impl Record {
     pub fn barrier() -> Record {
         Record::new(Op::Barrier)
     }
+    /// [`Cmd::WriteValues`] of `writes`, in order.
+    pub fn write_values(writes: &[ValueWrite]) -> Record {
+        let mut r = Record::new(Op::WriteValues).u32(writes.len() as u32).u32(0);
+        for w in writes {
+            r = r.u32(w.buffer).u32(w.bytes).u64(w.offset).u64(w.value);
+        }
+        r
+    }
 }
 
 /// Why a record did not decode.
@@ -754,6 +805,14 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 },
                 dxil: &p[d..d + nd],
                 reply: u64_at(p, 24),
+            })
+        }
+        Op::WriteValues => {
+            need(8)?;
+            let n = u32_at(p, 0) as usize;
+            need(8 + 24 * n)?;
+            Some(Cmd::WriteValues {
+                writes: ValueWrites(&p[8..8 + 24 * n]),
             })
         }
         Op::MakeRender => {
@@ -1208,6 +1267,54 @@ mod tests {
             s.header().head.load(Ordering::Acquire),
             s.header().tail.load(Ordering::Acquire)
         );
+    }
+
+    #[test]
+    fn value_writes_round_trip_in_order() {
+        let (_mem, base) = shared(1 << 16);
+        let s = view(base);
+        let writes = [
+            ValueWrite {
+                buffer: 4,
+                bytes: 4,
+                offset: 0x10,
+                value: 0xdead_beef,
+            },
+            ValueWrite {
+                buffer: 4,
+                bytes: 8,
+                offset: 0x18,
+                value: u64::MAX - 1,
+            },
+            ValueWrite {
+                buffer: 9,
+                bytes: 4,
+                offset: 0x10,
+                value: 7,
+            },
+        ];
+        s.push(&Record::write_values(&writes), || {});
+        s.push(&Record::write_values(&[]), || {});
+        let mut n = 0;
+        drain(&s, |c| {
+            match (n, c) {
+                (0, Cmd::WriteValues { writes: w }) => {
+                    assert_eq!(w.iter().collect::<Vec<_>>(), writes);
+                }
+                (1, Cmd::WriteValues { writes: w }) => assert!(w.is_empty()),
+                (n, c) => panic!("record {n}: {c:?}"),
+            }
+            n += 1;
+        });
+        assert_eq!(n, 2);
+        // A count past the record is refused, not read beyond it.
+        let mut rec = Record::write_values(&writes[..1]);
+        rec.bytes[0] = 2;
+        let mut raw = vec![rec.op as u8, 0, 0, 0];
+        raw.extend_from_slice(&(rec.size() as u32).to_le_bytes());
+        raw.extend_from_slice(&rec.bytes);
+        raw.resize(rec.size(), 0);
+        assert_eq!(decode(&raw), Err(DecodeError::Short(Op::WriteValues)));
     }
 
     #[test]

@@ -6,8 +6,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLLibrary, MTLResource,
     MTLResourceOptions, MTLResourceUsage, MTLSharedEvent, MTLSize,
 };
@@ -347,6 +347,66 @@ impl Server {
             }
         }
         true
+    }
+
+    /// Bottom-of-pipe value writes (`Cmd::WriteValues`, BINDING_SYNC §2.3):
+    /// a blit encoder after the work so far copies each value from a small
+    /// staging buffer into its buffer, in order. Buffers are hazard-tracked
+    /// (unless `VICTORY_METAL_UNTRACKED`), so Metal runs the copies after the
+    /// encoders before that write the same buffers.
+    fn write_values(&mut self, shared: &Shared, writes: victory_metal_proto::ValueWrites<'_>) {
+        if writes.is_empty() {
+            return;
+        }
+        let staging: Vec<u64> = writes.iter().map(|w| w.value).collect();
+        // SAFETY: Metal copies the `8 * n` bytes during the call.
+        let Some(src) = (unsafe {
+            self.device.newBufferWithBytes_length_options(
+                NonNull::new(staging.as_ptr() as *mut std::ffi::c_void)
+                    .expect("a vector's pointer"),
+                8 * staging.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }) else {
+            shared.fail("no staging buffer for value writes");
+            return;
+        };
+        let Some(cb) = self.open_buffer(shared) else {
+            return;
+        };
+        let Some(blit) = cb.blitCommandEncoder() else {
+            shared.fail("no blit encoder for value writes");
+            return;
+        };
+        for (i, w) in writes.iter().enumerate() {
+            let Some(dst) = self.buffers.get(&w.buffer) else {
+                shared.fail(&format!("value write to unknown buffer {}", w.buffer));
+                continue;
+            };
+            if !matches!(w.bytes, 4 | 8)
+                || !w.offset.is_multiple_of(4)
+                || w.offset + u64::from(w.bytes) > dst.length() as u64
+            {
+                shared.fail(&format!(
+                    "value write of {} bytes at {:#x} outside buffer {} or misaligned",
+                    w.bytes, w.offset, w.buffer
+                ));
+                continue;
+            }
+            // SAFETY: both ranges lie inside their buffers (checked above
+            // for the destination; the staging buffer holds `8 * n` bytes)
+            // and are 4-byte aligned, as macOS blits require.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &src,
+                    8 * i,
+                    dst,
+                    w.offset as usize,
+                    w.bytes as usize,
+                )
+            };
+        }
+        blit.endEncoding();
     }
 
     /// Commits the work so far as `fence` (`completed` reaches it when the GPU
@@ -714,6 +774,7 @@ impl Server {
                 };
                 enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
             }
+            Cmd::WriteValues { writes } => self.write_values(shared, writes),
             Cmd::Barrier => match self.barrier {
                 // A new encoder: Metal orders encoders in a command buffer.
                 BarrierKind::Encoder => {
