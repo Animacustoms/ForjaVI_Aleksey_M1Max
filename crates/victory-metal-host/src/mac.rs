@@ -386,6 +386,44 @@ impl Server {
         true
     }
 
+    /// Bridge texture `id`: one the bridge made ([`Cmd::MakeTexture`]), or a
+    /// title texture or view of one that the identity probe kept
+    /// (`VICTORY_METAL_TEXTURES=1`, [`crate::identity`]).
+    fn texture(&self, id: u32) -> Option<crate::pass::Texture> {
+        self.textures.get(&id).cloned().or_else(|| crate::identity::texture(id))
+    }
+
+    /// [`Cmd::UseTextures`]: the textures declared in use by the open
+    /// render pass, or else the compute encoder (opened when there is none,
+    /// as a dispatch right after would). A texture neither table knows is
+    /// skipped: its draw reads whatever the GPU finds, so each is counted
+    /// and the first few named.
+    fn use_textures(&mut self, shared: &Shared, textures: victory_metal_proto::TextureUses<'_>) {
+        static UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let found: Vec<(crate::pass::Texture, bool)> = textures
+            .iter()
+            .filter_map(|u| {
+                let t = self.texture(u.texture);
+                if t.is_none() && UNKNOWN.fetch_add(1, Ordering::Relaxed) < 8 {
+                    eprintln!("victory-metal: a draw or dispatch uses unknown texture {}", u.texture);
+                }
+                t.map(|t| (t, u.write))
+            })
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        if let Some(enc) = &self.render {
+            crate::pass::use_textures(enc, &found);
+        } else if self.open_encoder(shared)
+            && let Some((_, Some(enc))) = &self.open
+        {
+            for (t, write) in &found {
+                enc.useResource_usage(ProtocolObject::from_ref(&**t), crate::pass::usage(*write));
+            }
+        }
+    }
+
     /// Marks the resident buffers in use by every stage of a render pass,
     /// as [`Self::encoder`] does for compute: the argument buffers name
     /// them by GPU address only.
@@ -1230,7 +1268,7 @@ impl Server {
                 slices,
                 reply,
             } => {
-                let id = crate::identity::make_view(&victory_metal_proto::TextureView {
+                let id = crate::identity::make_view(self.texture(texture), &victory_metal_proto::TextureView {
                     view,
                     texture,
                     texture_type,
@@ -1270,6 +1308,7 @@ impl Server {
                     };
                 }
             }
+            Cmd::UseTextures { textures } => self.use_textures(shared, textures),
             Cmd::Resident { id, on } => {
                 self.resident.retain(|&r| r != id);
                 if on {
@@ -1512,7 +1551,7 @@ impl Server {
                 }
             }
             Cmd::BeginPass { colors, depth } => {
-                let d = match crate::pass::descriptor(colors, depth, &self.textures) {
+                let d = match crate::pass::descriptor(colors, depth, |id| self.texture(id)) {
                     Ok(d) => d,
                     Err(e) => {
                         shared.fail(&format!("render pass: {e}"));

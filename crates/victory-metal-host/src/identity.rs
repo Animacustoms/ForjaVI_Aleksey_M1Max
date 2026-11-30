@@ -42,8 +42,7 @@ static KEPT: AtomicU64 = AtomicU64::new(0);
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Bridge texture `id`: the `MTLTexture` D3DMetal made for that host
-/// texture, while the PE side keeps it.
-#[allow(dead_code)] // for render passes and argument buffers (#34, #29 item 2)
+/// texture (or a view of it), while the PE side keeps it.
 pub fn texture(id: u32) -> Option<Texture> {
     TEXTURES
         .lock()
@@ -85,13 +84,14 @@ pub fn slices_of(texture_type: usize, array: usize) -> usize {
     }
 }
 
-/// Makes bridge texture `v.view`, a view of bridge texture `v.texture` in
-/// its own pixel format; its `gpuResourceID`, 0 if refused.
-pub fn make_view(v: &victory_metal_proto::TextureView) -> u64 {
+/// Makes bridge texture `v.view`, a view of `base`, bridge texture
+/// `v.texture` (found by the caller: a kept title texture, or one of the
+/// bridge's own), in its own pixel format; its `gpuResourceID`, 0 if refused.
+pub fn make_view(base: Option<Texture>, v: &victory_metal_proto::TextureView) -> u64 {
     use objc2_foundation::NSRange;
     use objc2_metal::MTLTextureType;
     let made = (|| {
-        let t = texture(v.texture)?;
+        let t = base.clone()?;
         let (from, to) = (t.textureType().0, v.texture_type as usize);
         let (levels, slices) = (t.mipmapLevelCount(), slices_of(from, t.arrayLength()));
         let (first_mip, mips) = (v.first_mip as usize, v.mips as usize);
@@ -119,10 +119,9 @@ pub fn make_view(v: &victory_metal_proto::TextureView) -> u64 {
     })();
     let Some(view) = made else {
         if VIEWS[1].fetch_add(1, Relaxed) < 10 {
-            let t = texture(v.texture);
             eprintln!(
                 "victory-metal: texture view refused: {v:?} of {:?}",
-                t.map(|t| (
+                base.map(|t| (
                     t.textureType().0,
                     t.mipmapLevelCount(),
                     t.arrayLength(),
