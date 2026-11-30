@@ -1011,6 +1011,13 @@ pub(crate) mod textures {
     /// Keys, which are bridge texture ids: below 2^32.
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
+    /// A new bridge texture id: what each key window gets, and what any
+    /// other texture the bridge makes (#34's `MakeTexture`) takes, so one
+    /// table on the Mac side holds them all.
+    pub(crate) fn new_id() -> u32 {
+        NEXT.fetch_add(1, Relaxed) as u32
+    }
+
     /// A host texture's bridge texture (`victory-metal-host`'s `identity`):
     /// its id, and the `gpuResourceID` of D3DMetal's `MTLTexture` for it.
     /// The Mac side keeps that texture until this is dropped (with the host
@@ -1044,7 +1051,7 @@ pub(crate) mod textures {
         // SAFETY: the bridge's shared memory, mapped for the process's life.
         let shared = unsafe { Shared::new(base as *mut u8) };
         let _one = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        let key = NEXT.fetch_add(1, Relaxed);
+        let key = u64::from(new_id());
         shared.open_texture_window(key, &d);
         let made = make();
         let native = shared.texture_resource().map(|resource| Native {
