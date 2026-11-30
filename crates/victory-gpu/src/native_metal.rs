@@ -1943,7 +1943,7 @@ pub(crate) mod recorder {
             Err(why) => {
                 let i = match why {
                     Refused::Record | Refused::Scratch => 3,
-                    Refused::Unlocated => 4,
+                    Refused::Unlocated | Refused::Buffer | Refused::Targets => 4,
                     Refused::Empty => 5,
                 };
                 ENCODED[i].fetch_add(1, Relaxed);
