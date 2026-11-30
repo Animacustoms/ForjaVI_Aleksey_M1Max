@@ -908,6 +908,8 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "thiserror",
+ "victory-metal-host",
+ "victory-metal-proto",
  "windows",
  "windows-sys",
 ]
