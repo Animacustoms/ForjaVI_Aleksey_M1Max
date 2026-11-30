@@ -327,6 +327,8 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+#[cfg(all(test, target_os = "macos"))]
+mod msc_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
@@ -2342,7 +2344,7 @@ mod tests {
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
-    const TRIANGLE: u32 = 1 << 10 | 2 << 20;
+    pub(super) const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
     const EDGE_FLAGS: u32 = 1 << 9 | 1 << 19 | 1 << 29;
     /// The culling bit.
@@ -2353,6 +2355,15 @@ mod tests {
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
     /// covers the whole target.
     fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_threads(prim, 32)
+    }
+
+    /// [`triangle_mesh`] for a group of `threads` lanes (the program is the
+    /// same: its first 32 lanes are the triangle's corners).
+    pub(super) fn triangle_mesh_threads(
+        prim: u32,
+        threads: u32,
+    ) -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
@@ -2383,7 +2394,7 @@ mod tests {
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: vec![],
                 clip_cntl: 0,
-                threads: 32,
+                threads,
                 max_vertices: 32,
                 max_primitives: 32,
                 topology: 2,

@@ -666,6 +666,20 @@ impl Module {
         self.written_call_blocks(name).len()
     }
 
+    /// Binary operations `which` that [`Module::write`] writes.
+    #[cfg(test)]
+    pub fn written_bins(&self, which: Bin) -> usize {
+        let plan = self.plan();
+        plan.layout
+            .iter()
+            .flat_map(|&b| &self.blocks[b].body)
+            .filter(|&&i| {
+                plan.live[i as usize]
+                    && matches!(self.insts[i as usize].op, Op::Bin(op, ..) if op == which)
+            })
+            .count()
+    }
+
     /// Argument `arg` (the opcode is argument 0) of each written call of
     /// functions named `name`, as the 32 bits it holds where it is an
     /// expression over constants: i32 and i1 `bin`, `cmp` and `select`, bit
