@@ -2132,7 +2132,7 @@ pub(crate) mod recorder {
     /// A value write to memory with no answered Mac-side buffer over it:
     /// outside the registry, or in a region Metal refused or has not answered
     /// (the others are `Cmd::WriteValues`, #26; timestamps stay a CPU write
-    /// after the fence).
+    /// after the fence, and so do these with `VICTORY_METAL_CPU_WRITES=1`).
     pub(crate) const WRITE: u32 = 1 << 5;
     /// A UAV clear.
     pub(crate) const CLEAR: u32 = 1 << 6;
@@ -2295,6 +2295,17 @@ pub(crate) mod recorder {
     /// them. Without it every shader with format accesses keeps the reason.
     pub(crate) fn format_per_bind() -> bool {
         on() && super::textures::typed_enabled()
+    }
+
+    /// Whether a value write with no usable Mac-side buffer stays a CPU
+    /// store after the list has run instead of stopping the list
+    /// (`VICTORY_METAL_CPU_WRITES=1`, off by default): the store the host
+    /// does for every list today (`HostList::defer_write`) and for timestamps
+    /// natively. Nothing native can read or write such memory, so a store
+    /// after the list's fence is what the title would see in order.
+    pub(crate) fn cpu_writes() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| on() && crate::switch::on("VICTORY_METAL_CPU_WRITES"))
     }
 
     /// Encodes a whole list's native copy (`exec_on`): its records, counted

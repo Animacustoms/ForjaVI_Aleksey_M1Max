@@ -84,6 +84,16 @@ const BUFFER_NAMES: [&str; 4] = ["answered", "not answered or refused", "lift ha
 /// became of the buffer over it.
 static WRITES: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
 
+/// Value writes with no usable Mac-side buffer that were left to the CPU's
+/// store after the fence, as timestamps are (`VICTORY_METAL_CPU_WRITES=1`).
+static LEFT_TO_CPU: AtomicU64 = AtomicU64::new(0);
+
+/// A value write with no usable Mac-side buffer is left to the CPU's store
+/// after the list has run (the host's own, `HostList::defer_write`).
+pub(crate) fn left_to_cpu() {
+    LEFT_TO_CPU.fetch_add(1, Relaxed);
+}
+
 /// The runs of memory a first unusable write was logged for.
 static LOGGED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 const LOGGED_MAX: usize = 24;
@@ -131,8 +141,9 @@ pub(crate) fn line() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "native Metal immediate writes at record time (value writes by destination memory; by the Mac-side buffer: {}): {by}",
-        BUFFER_NAMES.join(" / ")
+        "native Metal immediate writes at record time (value writes by destination memory; by the Mac-side buffer: {}): {by}; left to the CPU's store after the fence (VICTORY_METAL_CPU_WRITES): {}",
+        BUFFER_NAMES.join(" / "),
+        LEFT_TO_CPU.load(Relaxed)
     )
 }
 
@@ -184,11 +195,13 @@ mod tests {
         });
         assert!(described <= 1);
         assert!(at(dest) >= before + 2);
+        left_to_cpu();
         // A usable write is counted and never described.
         let usable = Dest { memory: Memory::Section, buffer: Buffer::Answered, id: Some(2), run: Some((0x1000, 0x1000)) };
         note(0x1000, 8, usable, || unreachable!("a usable write is not logged"));
         let line = line();
         assert!(line.contains("private regions") && line.contains("outside the registry"), "{line}");
+        assert!(line.contains("left to the CPU"), "{line}");
         let logged = LOGGED.lock().unwrap();
         assert_eq!(logged.iter().filter(|&&r| r == 0x7000_0000).count(), 1);
     }

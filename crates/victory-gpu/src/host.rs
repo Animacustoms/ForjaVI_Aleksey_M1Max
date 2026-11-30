@@ -4266,7 +4266,11 @@ impl HostList {
             && matches!(what, crate::queue::Written::Value(_))
             && !crate::native_metal::write_destination_usable(dst as usize, bytes)
         {
-            self.block_native(crate::native_metal::recorder::WRITE);
+            if crate::native_metal::recorder::cpu_writes() {
+                crate::native_write_dests::left_to_cpu();
+            } else {
+                self.block_native(crate::native_metal::recorder::WRITE);
+            }
         }
         self.deferred().writes.push((dst as usize, what, bytes));
     }
