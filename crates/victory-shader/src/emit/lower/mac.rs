@@ -169,6 +169,9 @@ pub(crate) struct Mac {
     /// it (`notes/uav-size.md`; first seen in its shadow min/max program,
     /// `07f451a14b13fecb`).
     pub uav_level0: bool,
+    /// Typed accesses add the view's gap to their element index
+    /// (`emit::Options::typed_gap`).
+    pub typed_gap: bool,
     /// With [`Mac::exchange`]: a half's answer is also handed over in a
     /// block that a thread group runs together, under branches every
     /// thread of the group takes the same way ([`super::together`]). Set

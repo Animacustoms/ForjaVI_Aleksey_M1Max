@@ -344,6 +344,15 @@ fn whole_wave_lds(value: Option<&str>) -> Option<Vec<String>> {
         .then_some(hashes)
 }
 
+/// Whether typed buffer views whose start is off Metal's 16-byte grid get
+/// native entries, their shaders adding the view's gap to every typed index
+/// (`victory_shader::emit::Options::typed_gap`): `VICTORY_METAL_TYPED_FOLD=1`
+/// with `VICTORY_METAL_TYPED=1`. Off by default.
+pub(crate) fn typed_gap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TYPED") && crate::switch::on("VICTORY_METAL_TYPED_FOLD"))
+}
+
 /// Whether a size query on a writable image asks for level 0 in every
 /// program (`victory_shader::emit::Options::uav_size_level0`): only with
 /// `VICTORY_UAV_SIZE_LEVEL0=1`. D3DMetal answers the undefined level DXC

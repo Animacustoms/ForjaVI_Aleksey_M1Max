@@ -813,7 +813,7 @@ impl HostHeap {
             }
         }
         self.keep(index, buffer.map(|b| (b.clone(), None)));
-        self.write_stride(index, 4);
+        self.write_stride(index, 4, 0);
         self.set_mark(index, None);
         // Not a title view: no entry an earlier table left there stays.
         self.note_address(index, None);
@@ -839,19 +839,21 @@ impl HostHeap {
     /// for slot `index` in the view-stride table, with the integer-format
     /// bits of a typed buffer view ([`view_kind`]).
     fn set_stride(&self, index: u32, view: Option<&View>) {
-        if let Some(mirror) = &self.mirror {
-            mirror.write(index, view);
-        }
-        self.write_stride(index, view.map_or(0, |v| view_stride(v) | view_kind(v)));
+        let gap = self.mirror.as_ref().map_or(0, |m| m.write(index, view));
+        self.write_stride(index, view.map_or(0, |v| view_stride(v) | view_kind(v)), gap);
     }
 
-    fn write_stride(&self, index: u32, stride: u32) {
+    /// Enters `stride` (a [`view_stride`] word) for slot `index`: the
+    /// host's table as it is, the native copy with the typed view's `gap`
+    /// ([`victory_shader::emit::VIEW_GAP_SHIFT`]): the host's views have no
+    /// gap, the native ones the texture buffer views'.
+    fn write_stride(&self, index: u32, stride: u32, gap: u32) {
         let Some((_, data)) = &self.strides else { return };
         if index >= self.count.max(victory_shader::emit::HEAP_VIEWS) {
             return;
         }
         if let Some(t) = &self.native_strides {
-            t.write(index as usize, stride);
+            t.write(index as usize, stride | gap << victory_shader::emit::VIEW_GAP_SHIFT);
         }
         // SAFETY: a dword of the mapped table, which has one per slot below
         // the larger of the title's count and `HEAP_VIEWS`.
@@ -1168,8 +1170,8 @@ impl HostHeap {
         }
         self.keep(index, buffer.map(|b| (b.clone(), None)));
         self.keep(index + 1, buffer.map(|b| (b.clone(), None)));
-        self.write_stride(index, 4);
-        self.write_stride(index + 1, 4);
+        self.write_stride(index, 4, 0);
+        self.write_stride(index + 1, 4, 0);
         // Writes through these are title memory's, marked in its page table.
         self.set_mark(index, None);
         self.set_mark(index + 1, None);

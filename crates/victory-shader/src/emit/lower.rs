@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags};
+use super::shader::{
+    Shader, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
+    flags,
+};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Attribute, Barycentric, Elsewhere, Export, Input, Interp, Io, Target};
@@ -5150,7 +5153,16 @@ impl<'a> Lower<'a> {
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
                 vec![(1, d1), (2, d2), (3, d3), (4, depth)]
             }
-            None => vec![(2, field(self, 0))],
+            None => {
+                let mut n = field(self, 0);
+                // A typed view's native width counts its gap.
+                if props.0 & 0xFFF == 10 {
+                    if let Some(gap) = self.view_gap(h) {
+                        n = self.s.m.bin(c, Bin::Sub, n, gap);
+                    }
+                }
+                vec![(2, n)]
+            }
         };
         for k in 0..count {
             let rel = k.wrapping_sub(u32::from(first));
@@ -5469,6 +5481,31 @@ impl<'a> Lower<'a> {
         let word = self.view_word(index);
         let bits = self.s.m.i32(VIEW_STRIDE_BITS);
         self.s.m.bin(self.cur, Bin::And, word, bits)
+    }
+
+    /// The gap of the typed buffer view a handle names, in elements, from
+    /// the view-stride table; `None` unless the shader is built with
+    /// `Options::typed_gap` and the handle's heap index is known.
+    fn view_gap(&mut self, h: V) -> Option<V> {
+        if !self.x.mac.typed_gap {
+            return None;
+        }
+        let index = *self.s.view_index.get(&h)?;
+        let word = self.view_word(index);
+        let c = self.cur;
+        let shift = self.s.m.i32(VIEW_GAP_SHIFT);
+        let bits = self.s.m.i32(VIEW_GAP_BITS);
+        let moved = self.s.m.bin(c, Bin::LShr, word, shift);
+        Some(self.s.m.bin(c, Bin::And, moved, bits))
+    }
+
+    /// `element` as the native texture buffer view of the typed view `h`
+    /// counts it: its gap further in ([`Lower::view_gap`]).
+    fn gapped(&mut self, h: V, element: V) -> V {
+        match self.view_gap(h) {
+            Some(gap) => self.s.m.bin(self.cur, Bin::Add, element, gap),
+            None => element,
+        }
     }
 
     /// Dword `index` of the view-stride table: the stride and the format

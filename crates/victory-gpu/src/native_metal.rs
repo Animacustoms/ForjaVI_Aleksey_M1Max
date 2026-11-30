@@ -1086,10 +1086,11 @@ pub(crate) mod textures {
 
     /// Whether views that need a fold (a start off Metal's 16-byte grid)
     /// get an entry too (`VICTORY_METAL_TYPED_FOLD=1`): only for shaders that
-    /// add the entry's misalignment to their indices, which none do yet.
+    /// add the view's gap to their typed indices (`Options::typed_gap`,
+    /// built with the same switch; the gap is in the native view-stride
+    /// table, `Mirror::write`).
     pub(crate) fn fold_allowed() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TYPED_FOLD"))
+        crate::mac_switches::typed_gap()
     }
 
     /// Texture buffer views asked of the Mac side by their buffer, offset in
@@ -2302,9 +2303,12 @@ pub(crate) mod mirror {
             entry != [0; 3] && !(entry[2] >> 63 == 1 && entry[1] == 0)
         }
 
-        pub(crate) fn write(&self, index: u32, view: Option<&View>) {
+        /// Writes slot `index`'s entry for `view`; the view's gap in elements
+        /// (a typed view's texture buffer view starts that many before it;
+        /// 0 for the rest), for the native view-stride table.
+        pub(crate) fn write(&self, index: u32, view: Option<&View>) -> u32 {
             if (index as usize + 1) * ENTRY > self.len {
-                return;
+                return 0;
             }
             let entry = view.and_then(entry).unwrap_or([0; 3]);
             WRITTEN[usize::from(entry == [0; 3])].fetch_add(1, Relaxed);
@@ -2313,6 +2317,7 @@ pub(crate) mod mirror {
             unsafe {
                 ((self.base + index as usize * ENTRY) as *mut [u64; 3]).write_volatile(entry)
             };
+            gap_of(&entry)
         }
 
         /// A native-only slot viewing the registry run of title memory that
@@ -2415,6 +2420,16 @@ pub(crate) mod mirror {
             super::private_released(self.base);
             // SAFETY: our allocation, no longer named by the bridge.
             unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The gap a typed entry carries (`texel::entry`: its misalignment, in
+    /// the metadata's bits 32-39, only with a texture buffer view).
+    fn gap_of(entry: &[u64; 3]) -> u32 {
+        if entry[2] & TYPED_BUFFER != 0 && entry[1] != 0 {
+            (entry[2] >> 32) as u32 & 0xff
+        } else {
+            0
         }
     }
 

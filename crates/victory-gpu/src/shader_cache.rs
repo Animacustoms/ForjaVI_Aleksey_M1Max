@@ -423,6 +423,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And typed accesses adding their view's gap (`VICTORY_METAL_TYPED_FOLD=1`);
+    // off, nothing.
+    let key = if options.typed_gap {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"typed gap");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And quad permutations as one quad operation (`VICTORY_QUAD_SWAP=1`);
     // off, nothing.
     let key = if options.quad_swap {
@@ -653,6 +663,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         lds_rounds: crate::mac_switches::lds_rounds(),
@@ -1175,6 +1186,18 @@ mod tests {
         let wide = victory_shader::emit::Options { wide_loads: true, ..off };
         assert_ne!(translation_build(wide), translation_build(victory_shader::emit::Options { f16_host: true, ..wide }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { f16_host: false, ..off }));
+    }
+
+    /// Typed accesses adding their view's gap (`Options::typed_gap`) change
+    /// translations, so the cache keys on them; off, the key is the one
+    /// without.
+    #[test]
+    fn the_cache_keys_on_typed_gap() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { typed_gap: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_ne!(translation_build(on), translation_build(victory_shader::emit::Options { f16_host: true, ..on }));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { typed_gap: false, ..off }));
     }
 
     /// Quad permutations as one quad operation (`Options::quad_swap`)

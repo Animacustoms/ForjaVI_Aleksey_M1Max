@@ -57,6 +57,10 @@ const ROUND_TRIP_WAVE32: &[u32] = &[
 ];
 
 fn lowered() -> lower::Lowered {
+    lowered_with(Default::default())
+}
+
+fn lowered_with(mac: lower::Mac) -> lower::Lowered {
     let range = |kind, slot| UsedResource {
         kind,
         root: RootType::Table,
@@ -116,7 +120,7 @@ fn lowered() -> lower::Lowered {
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         host_wave32: false,
         view_marks: false,
     })
@@ -372,4 +376,39 @@ fn integer_typed_bits_survive_srv_and_uav_round_trips() {
         }
     }
     assert!(ran > 0, "no adapter supports typed buffer loads and stores");
+}
+
+/// With `typed_gap` every typed load and store (and nothing else) takes the
+/// view's gap from the view-stride table: more table reads, the same calls
+/// otherwise; without it the translation is the one it was.
+#[test]
+fn typed_gap_reads_the_gap_of_every_typed_access() {
+    let off = lowered();
+    let on = lowered_with(lower::Mac { typed_gap: true, ..Default::default() });
+    assert_eq!(off.dxil, lowered_with(lower::Mac { typed_gap: false, ..Default::default() }).dxil);
+    assert_ne!(off.dxil, on.dxil, "the gap is added");
+    assert_eq!(on.root_srvs, [VIEW_STRIDES], "the gap comes from the view-stride table");
+    let counts = |l: &lower::Lowered| {
+        let c = &l.typed_buffer_calls;
+        [c.loads[0].len(), c.loads[1].len(), c.stores[0].len(), c.stores[1].len()]
+    };
+    assert_eq!(counts(&off), counts(&on), "no access is added or dropped");
+    // Two loads and a store, each a table read and a shift, a mask and an
+    // add: the translation grows by at least that many bytes of code.
+    assert!(on.dxil.len() > off.dxil.len());
+}
+
+/// A typed view's gap sits in the view-stride dword above the stride and
+/// below the integer and signed bits.
+#[test]
+fn the_gap_field_sits_between_the_stride_and_the_kind_bits() {
+    use super::{VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_STRIDE_BITS};
+    assert_eq!(VIEW_STRIDE_BITS, (1 << VIEW_GAP_SHIFT) - 1);
+    let gap = VIEW_GAP_BITS << VIEW_GAP_SHIFT;
+    assert_eq!(gap & (VIEW_STRIDE_BITS | super::VIEW_INTEGER | super::VIEW_SIGNED), 0);
+    assert_eq!(gap >> VIEW_GAP_SHIFT, 255, "the converter's 8-bit misalignment");
+    // A stride of 16 with a gap of 3 and an integer kind reads back whole.
+    let word = 16 | 3 << VIEW_GAP_SHIFT | super::VIEW_INTEGER;
+    assert_eq!(word & VIEW_STRIDE_BITS, 16);
+    assert_eq!(word >> VIEW_GAP_SHIFT & VIEW_GAP_BITS, 3);
 }

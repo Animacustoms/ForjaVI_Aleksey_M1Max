@@ -360,7 +360,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -808,6 +808,13 @@ pub struct Options {
     /// [`Options::halves_local`] gives the reader's own half's and the
     /// default refuses. The shader cache keys on it.
     pub halves_exchange: bool,
+    /// Typed buffer views read through the native backend's texture buffer
+    /// views, which start up to 255 elements before the title's view
+    /// (`VICTORY_METAL_TYPED_FOLD=1`): the shader adds the view's gap, from
+    /// the view-stride table ([`VIEW_GAP_SHIFT`]), to the element index of
+    /// every typed load and store, and takes it off a typed size query.
+    /// The translation differs, so the shader cache keys on it.
+    pub typed_gap: bool,
     /// A size query on a writable image asks for level 0, where DXC (and
     /// the default here) leaves the level undefined (`lower::Mac`). A
     /// writable view has one level, so it is the same query. The shader
@@ -1548,6 +1555,7 @@ fn emit_form(
             lds_order: options.lds_order,
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
+            typed_gap: options.typed_gap,
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,

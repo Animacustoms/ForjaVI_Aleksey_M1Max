@@ -70,7 +70,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
 /// The bits of a view-stride table dword holding the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
+/// Where, in a view-stride table dword, the gap of a typed buffer view sits
+/// ([`VIEW_GAP_BITS`] wide): the elements the native backend's texture
+/// buffer view starts before the title's view, which a shader built with
+/// `Options::typed_gap` adds to the element index of every typed access
+/// and takes off a typed `GetDimensions`. Zero in the host's own table.
+pub const VIEW_GAP_SHIFT: u32 = 22;
+/// The gap's width in bits: the converter's 8-bit misalignment field.
+pub const VIEW_GAP_BITS: u32 = 0xff;
 /// In a view-stride table dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 32-bit accesses use the `.i32` overloads and whose
 /// 16-bit typed accesses (`_d16`) pass bits.
