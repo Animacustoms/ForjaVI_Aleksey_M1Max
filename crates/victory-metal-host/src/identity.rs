@@ -579,6 +579,91 @@ mod tests {
         assert!(texture(9_001).is_none() && texture(9_003).is_none());
     }
 
+    /// A shader reading a folded texture buffer view as the typed gap says
+    /// (`VICTORY_METAL_TYPED_FOLD=1`: the element index plus the gap, the
+    /// size minus it) gets the elements the title's view names, in 4-, 2-
+    /// and 1-byte formats, at offsets on and off the 16-byte grid; and the
+    /// index alone reads `gap` elements early (what the converter's output
+    /// does without the patch).
+    #[test]
+    fn a_shader_adding_the_gap_reads_the_views_elements() {
+        use objc2_metal::{
+            MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+            MTLComputeCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions,
+            MTLSize,
+        };
+        use std::ptr::NonNull;
+        const SOURCE: &str = "
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void gapped(texture_buffer<uint, access::read> t [[texture(0)]],
+                               device uint* out [[buffer(0)]],
+                               constant uint& gap [[buffer(1)]],
+                               constant uint& n [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+                if (i < n) { out[i] = t.read(i + gap).x; out[n + 1 + i] = t.read(i).x; }
+                if (i == 0) { out[n] = t.get_width() - gap; }
+            }";
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let pipeline = crate::indirect::compile(&device, SOURCE, "gapped").unwrap();
+        let shared = MTLResourceOptions::StorageModeShared;
+        // Bytes 0..=255: the element at byte b holds the bytes from b.
+        let data: Vec<u8> = (0..=255u8).collect();
+        let buffer = unsafe {
+            device.newBufferWithBytes_length_options(NonNull::new(data.as_ptr() as *mut _).unwrap(), 256, shared)
+        }
+        .unwrap();
+        let mut view = 30_000;
+        // (DXGI format, element bytes) of unsigned integer formats.
+        for (dxgi, bytes) in [(42u32, 4usize), (57, 2), (62, 1)] {
+            for first in [0usize, 1, 2, 3, 4, 5, 7, 9, 15, 16, 17, 31, 33] {
+                let n = 12usize;
+                let offset = (first * bytes) as u64;
+                view += 1;
+                let (resource, gap) = make_buffer_view(&device, &buffer, 9, view, dxgi, n as u32, offset);
+                assert_ne!(resource, 0, "format {dxgi} element {first}");
+                assert_eq!(u64::from(gap) * bytes as u64, offset % 16, "format {dxgi} element {first}");
+                let texture = texture(view).unwrap();
+                let out = device.newBufferWithLength_options(4 * (2 * n + 1), shared).unwrap();
+                let (g, count) = (gap, n as u32);
+                let queue = device.newCommandQueue().unwrap();
+                let cb = queue.commandBuffer().unwrap();
+                let enc = cb.computeCommandEncoder().unwrap();
+                enc.setComputePipelineState(&pipeline);
+                // SAFETY: live objects and small plain values.
+                unsafe {
+                    enc.setTexture_atIndex(Some(&texture), 0);
+                    enc.setBuffer_offset_atIndex(Some(&out), 0, 0);
+                    enc.setBytes_length_atIndex(NonNull::from(&g).cast(), 4, 1);
+                    enc.setBytes_length_atIndex(NonNull::from(&count).cast(), 4, 2);
+                }
+                let size = |w| MTLSize { width: w, height: 1, depth: 1 };
+                enc.dispatchThreads_threadsPerThreadgroup(size(n), size(n));
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                // SAFETY: shared memory the GPU is done with.
+                let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const u32, 2 * n + 1) };
+                let want = |k: usize| -> u32 {
+                    let at = (first + k) * bytes;
+                    data[at..at + bytes].iter().rev().fold(0, |a, &b| a << 8 | u32::from(b))
+                };
+                for k in 0..n {
+                    assert_eq!(words[k], want(k), "format {dxgi} element {first}+{k}");
+                }
+                // GetDimensions: the view's elements, not the folded width.
+                assert_eq!(words[n] as usize, n, "format {dxgi} element {first}: size");
+                if gap != 0 {
+                    // Without the add the reads start `gap` elements early.
+                    assert_ne!(words[n + 1], want(0), "format {dxgi} element {first}: unpatched");
+                } else {
+                    assert_eq!(words[n + 1], want(0));
+                }
+            }
+        }
+        forget_buffer_views(9);
+    }
+
     /// The proto table's pixel format numbers are Metal's, and every format
     /// in it has a texture buffer on this device (or is named here as one
     /// Metal refuses).
