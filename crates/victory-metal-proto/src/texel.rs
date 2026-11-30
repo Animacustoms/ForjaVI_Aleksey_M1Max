@@ -151,6 +151,21 @@ pub fn fold(
     })
 }
 
+/// The gap of a view starting at byte `offset` on a grid of `align` bytes,
+/// in elements of `element` bytes: what [`fold`] puts in `misalign`, known
+/// before the Mac side answers. `None` for a start between elements or a gap
+/// past the converter's 8-bit field.
+pub fn gap(offset: u64, element: u32, align: u32) -> Option<u32> {
+    if element == 0 || align == 0 {
+        return None;
+    }
+    let gap = offset % u64::from(align);
+    if gap % u64::from(element) != 0 || gap / u64::from(element) > 0xff {
+        return None;
+    }
+    Some((gap / u64::from(element)) as u32)
+}
+
 /// The metadata word of a typed buffer entry: the view's bytes in the low
 /// 32 bits, the misalignment in bits 32-39 and the typed bit (the
 /// converter's `kIRTypedBufferOffset`).
@@ -217,6 +232,16 @@ mod tests {
         assert_eq!(fold(u64::MAX - 3, 1, 4, 1, 1 << 28, u64::MAX), Err(Refused::Range));
         // More than 255 elements of gap: 1-byte elements with a 1 KiB grid.
         assert_eq!(fold(300, 1, 1, 1024, 1 << 28, 4096), Err(Refused::Misalign));
+    }
+
+    #[test]
+    fn the_gap_is_what_the_fold_makes() {
+        for (offset, element, align) in [(0, 4, 16), (20, 4, 16), (31, 1, 16), (48, 16, 16), (5, 1, 16), (18, 4, 16)] {
+            let by_fold = fold(offset, element, 1, align, 1 << 28, 1 << 20).ok().map(|f| f.misalign);
+            assert_eq!(gap(offset, element, align), by_fold, "{offset} {element}");
+        }
+        assert_eq!(gap(300, 1, 1024), None);
+        assert_eq!(gap(0, 0, 16), None);
     }
 
     #[test]
