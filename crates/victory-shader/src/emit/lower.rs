@@ -146,6 +146,10 @@ pub(crate) struct Lowered {
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
+    /// Written size queries (`getDimensions`) and integer subtractions: a
+    /// typed size query with `Options::typed_gap` takes the view's gap off.
+    #[cfg(test)]
+    pub size_queries: [usize; 2],
     /// What the written module holds, for structural tests.
     #[cfg(test)]
     pub shape: Shape,
@@ -1925,6 +1929,11 @@ impl<'a> Lower<'a> {
                     self.s.m.written_call_blocks("dx.op.bufferStore.i32"),
                 ],
             },
+            #[cfg(test)]
+            size_queries: [
+                self.s.m.written_calls("dx.op.getDimensions"),
+                self.s.m.written_bins(Bin::Sub),
+            ],
             #[cfg(test)]
             shape: {
                 let (blocks, instructions, branches) = self.s.m.written_shape();

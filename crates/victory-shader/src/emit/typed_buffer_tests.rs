@@ -412,3 +412,137 @@ fn the_gap_field_sits_between_the_stride_and_the_kind_bits() {
     assert_eq!(word & VIEW_STRIDE_BITS, 16);
     assert_eq!(word >> VIEW_GAP_SHIFT & VIEW_GAP_BITS, 3);
 }
+
+/// A wave32 program of 32 threads over the table in `s0`: a buffer V# at
+/// dword 0 (`typed`: read with `buffer_load_format_xyzw`, else with
+/// `buffer_load_dword`) and a raw UAV V# at dword 8. Each thread stores what
+/// it loaded to the UAV at byte 32 * lane and, with `size`, the V#'s dword 2
+/// (its record count, read as data) after it.
+fn read_program(typed: bool, size: bool) -> Vec<u32> {
+    let mut w = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0A02,
+        0xFA00_0020, // s_load_dwordx4 s[40:43], s[4:5], 0x20
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    if typed {
+        w.extend([0xE00C_2000, 0x8002_0100]); // buffer_load_format_xyzw v[1:4], v0, s[8:11], 0 idxen
+    } else {
+        w.extend([0xE030_1000, 0x8002_0110]); // buffer_load_dword v1, v16, s[8:11], 0 offen
+    }
+    w.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+    if size {
+        w.push(0x7E0A_020A); // v_mov_b32 v5, s10
+    }
+    w.extend([0xE078_1000, 0x800A_0110]); // buffer_store_dwordx4 v[1:4], v16, s[40:43], 0 offen
+    if size {
+        w.extend([0xE070_1010, 0x800A_0510]); // buffer_store_dword v5, v16, s[40:43], 0 offen offset:16
+    }
+    w.push(0xBF81_0000); // s_endpgm
+    w
+}
+
+/// [`read_program`] lowered with `typed_gap` as given (and the size read as
+/// data allowed).
+pub(super) fn read_lowered(typed: bool, size: bool, typed_gap: bool) -> lower::Lowered {
+    let range = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![range(ResourceType::Srv, 0), range(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: read_program(typed, size)
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac: lower::Mac {
+            typed_gap,
+            descriptor_as_data: true,
+            ..Default::default()
+        },
+        host_wave32: false,
+        view_marks: false,
+    })
+    .unwrap_or_else(|e| panic!("typed {typed}, size {size}, typed_gap {typed_gap}: {e}"))
+}
+
+/// A typed view's native width counts its gap (the texture buffer view the
+/// converter reads starts `gap` elements early): a program that reads the
+/// view's size as data takes the gap off it, with one subtraction after the
+/// size query, and the query stays one.
+#[test]
+fn a_typed_size_query_takes_the_gap_off() {
+    let off = read_lowered(true, true, false);
+    let on = read_lowered(true, true, true);
+    let [queries, subs] = off.size_queries;
+    assert!(queries > 0, "the size is read through a size query");
+    assert_eq!(
+        on.size_queries,
+        [queries, subs + 1],
+        "one subtraction (the gap) after the query"
+    );
+    assert_eq!(on.root_srvs, [VIEW_STRIDES], "the gap comes from the view-stride table");
+}
+
+/// Only a typed size query subtracts the gap: neither a typed read without
+/// a size query nor a raw buffer's size (a raw view has no gap) gets one.
+#[test]
+fn only_a_typed_size_query_subtracts_the_gap() {
+    // A typed read without a size read: the add is the only change.
+    let off = read_lowered(true, false, false);
+    let on = read_lowered(true, false, true);
+    assert_eq!(off.size_queries, on.size_queries, "typed read, no size query");
+    assert_ne!(off.dxil, on.dxil, "the typed read still adds the gap");
+    // A raw view's size, with typed_gap on: the translation is the same.
+    let off = read_lowered(false, true, false);
+    let on = read_lowered(false, true, true);
+    assert!(off.size_queries[0] > 0, "the raw size is read through a query");
+    assert_eq!(off.size_queries, on.size_queries, "raw size query");
+    assert_eq!(off.dxil, on.dxil, "a raw view has no gap: nothing changes");
+}
