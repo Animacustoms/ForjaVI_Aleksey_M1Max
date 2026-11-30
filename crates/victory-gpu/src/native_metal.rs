@@ -1026,20 +1026,6 @@ pub(crate) mod census {
         desc[8] & 1 != 0 || stride != 0
     }
 
-    /// The bytes of its buffer a raw or structured view shows, from its
-    /// description's words: `FirstElement` (words 4-5 for a shader resource
-    /// view, 2-3 for an unordered access view) and `NumElements` (word 6,
-    /// word 4) times the element size (4 bytes raw, else the stride).
-    /// Returns (offset, bytes), `None` if they overflow.
-    pub(super) fn view_range(desc: &[u32], unordered: bool) -> Option<(u64, u64)> {
-        // The first element's index, the element count and the stride.
-        let at = if unordered { 2 } else { 4 };
-        let first = u64::from(desc[at]) | u64::from(desc[at + 1]) << 32;
-        let (count, stride) = (u64::from(desc[at + 2]), u64::from(desc[at + 3]));
-        let size = if desc[8] & 1 != 0 { 4 } else { stride };
-        Some((first.checked_mul(size)?, count.checked_mul(size)?))
-    }
-
     #[cfg(test)]
     mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
@@ -1091,22 +1077,6 @@ pub(crate) mod census {
             assert!(super::raw_or_structured(&srv(DXGI_FORMAT_UNKNOWN, 1000, 16, none), false));
             let raw = D3D12_BUFFER_SRV_FLAG_RAW;
             assert!(super::raw_or_structured(&srv(DXGI_FORMAT_R32_TYPELESS, 1000, 0, raw), false));
-        }
-
-        /// A view's bytes start at `FirstElement` (3 here) elements into its
-        /// buffer and run for `NumElements`: 4-byte elements raw, the stride
-        /// structured.
-        #[test]
-        fn views_show_their_own_range_of_the_buffer() {
-            let raw_srv = srv(DXGI_FORMAT_R32_TYPELESS, 360, 0, D3D12_BUFFER_SRV_FLAG_RAW);
-            assert_eq!(super::view_range(&raw_srv, false), Some((12, 1440)));
-            let structured_srv = srv(DXGI_FORMAT_UNKNOWN, 10, 48, D3D12_BUFFER_SRV_FLAG_NONE);
-            assert_eq!(super::view_range(&structured_srv, false), Some((144, 480)));
-            let raw_uav = uav(DXGI_FORMAT_R32_TYPELESS, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW);
-            assert_eq!(super::view_range(&raw_uav, true), Some((12, 4000)));
-            // A counter offset changes nothing about the range.
-            let structured_uav = uav(DXGI_FORMAT_UNKNOWN, 16, 4096, D3D12_BUFFER_UAV_FLAG_NONE);
-            assert_eq!(super::view_range(&structured_uav, true), Some((48, 16_000)));
         }
 
         #[test]
@@ -1628,9 +1598,9 @@ pub(crate) mod census {
                 st[2],
                 st[3]
             );
-            let (with, zero, part, past) = super::mirror::counts();
+            let (with, zero, part, past, typed) = super::mirror::counts();
             tracing::info!(
-                "native Metal mirror heaps: {with} entries written with a buffer address ({part} of views showing part of their buffer), {zero} as zero ({past} views running past their buffer)"
+                "native Metal mirror heaps: {with} entries written with a buffer address ({part} of views showing part of their buffer, {typed} of typed views), {zero} as zero ({past} views running past their buffer)"
             );
             let (n, by) = super::render_counts();
             tracing::info!(
@@ -2192,19 +2162,30 @@ pub(crate) mod mirror {
             let (_, gpu) = super::resolve(at as usize, len.max(1) as usize)?;
             Some([gpu, 0, len])
         };
-        // A raw or structured view of the buffer at `at` (`len` bytes): the
-        // part it shows, from `FirstElement` for `NumElements`, as the host
-        // descriptor's (`descriptor::host`); none past the buffer's end.
-        let part = |at: u64, len: u64, desc: &[u32], unordered: bool| {
-            let (offset, bytes) = super::census::view_range(desc, unordered)?;
-            if offset.checked_add(bytes)? > len {
+        // A view of the buffer at `at` (`len` bytes): the part it shows,
+        // the title range the host's views read too
+        // (`descriptor::host::buffer_range`: from `FirstElement` for
+        // `NumElements`, elements of the format's size for a typed view);
+        // none past the buffer's end. Metal Shader Converter's entry for a
+        // buffer view, `{gpuVA, textureViewID, metadata}`, serves raw and
+        // structured reads through the address: typed views get it too,
+        // since shaders read heap buffers raw unless they use a format
+        // (`victory_shader::emit`, "Buffer views in the heap"); a texture
+        // buffer view for format reads is not made yet.
+        let part = |at: u64, len: u64, typed: bool| {
+            let (start, bytes) = crate::descriptor::host::buffer_range(view)?;
+            if start < at || start.checked_add(bytes)? > at + len {
                 VIEWS_PAST_END.fetch_add(1, Relaxed);
                 return None;
             }
-            if offset != 0 || bytes != len {
+            if start != at || bytes != len {
                 VIEWS_PART.fetch_add(1, Relaxed);
             }
-            buffer(at + offset, bytes)
+            let entry = buffer(start, bytes)?;
+            if typed {
+                VIEWS_TYPED.fetch_add(1, Relaxed);
+            }
+            Some(entry)
         };
         match view {
             &View::Constant(at, size) => buffer(at, u64::from(size)),
@@ -2215,16 +2196,14 @@ pub(crate) mod mirror {
                     return None;
                 }
                 let (data, len) = crate::resource::buffer_bytes(this)?;
-                super::census::raw_or_structured(d, unordered)
-                    .then(|| part(data as u64, len, d, unordered))?
+                part(data as u64, len, !super::census::raw_or_structured(d, unordered))
             }
             View::Placed(unordered, resource, desc) if resource[0] == 1 => {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 // The plain view description comes first, as for `Shader` and
                 // `Unordered` (`descriptor::host` reads it the same way).
-                super::census::raw_or_structured(desc, *unordered)
-                    .then(|| part(at, len, desc, *unordered))?
+                part(at, len, !super::census::raw_or_structured(desc, *unordered))
             }
             _ => None,
         }
@@ -2234,16 +2213,19 @@ pub(crate) mod mirror {
     /// and those that show only part of it (a start or length of their own).
     static VIEWS_PAST_END: AtomicU64 = AtomicU64::new(0);
     static VIEWS_PART: AtomicU64 = AtomicU64::new(0);
+    /// Typed buffer views given a buffer entry (read raw by shaders).
+    static VIEWS_TYPED: AtomicU64 = AtomicU64::new(0);
 
     /// Entries written with an address and as zero, views showing part of
     /// their buffer, and views past their buffer's end (among the zero
     /// ones), for the census line.
-    pub(crate) fn counts() -> (u64, u64, u64, u64) {
+    pub(crate) fn counts() -> (u64, u64, u64, u64, u64) {
         (
             WRITTEN[0].load(Relaxed),
             WRITTEN[1].load(Relaxed),
             VIEWS_PART.load(Relaxed),
             VIEWS_PAST_END.load(Relaxed),
+            VIEWS_TYPED.load(Relaxed),
         )
     }
 
