@@ -232,3 +232,26 @@ A buffer made after the remap sees the new pages. There was no error, crash or G
 | Own command buffer, then the long one | 0.2 ms | **0.25 ms** | 37–39 ms |
 
 These are Rosetta numbers; arm64 is the same within noise. A GPU-written bottom-of-pipe value is visible to a polling CPU without a completion handler. Inside a running command buffer it arrives a few ms late, though (a cache writeback, not ordering). When the title waits on the value, ending the command buffer right after the store makes it visible in ~0.25 ms.
+
+---
+
+## 9. Measured: NoCopy over write-watched private pages (28 Nov 2026, M4 16 GB)
+
+The open item from PROGRESS.md: Metal refuses NoCopy for private regions whose pages are read-only (VIctory's write watches). Measured with `tools/metal/nocopy-probe` (`run.sh watch`), x86_64 under Rosetta, where Wine's 4 KiB protections exist. Natively the 4 KiB `mprotect`s don't apply on 16 KiB pages, so only the Rosetta numbers count. 256 KiB region; the watch makes pages 2 and later read-only. **[V measured]**
+
+| Way | NoCopy | GPU reads | GPU writes seen at the title VA | CPU write to a watched page |
+|---|---|---|---|---|
+| Made over the watched pages | **refused** (as in N25) | | | |
+| Made while RW, watch applied after | made | 65536/65536 | 65536/65536 | faults (watch intact) |
+| `mach_vm_remap` alias taken *after* the watch, made RW | **refused** | | | |
+| `mach_vm_remap` alias taken *before* the watch (all RW), buffer made later | made | 65536/65536 | 65536/65536 | faults (watch intact) |
+| Memory entry (`mach_make_memory_entry_64`) of the watched range, mapped RW | entry or map refused | | | |
+
+- Metal checks protections only when it creates the buffer. After that, read-only title pages don't stop GPU reads or writes.
+- An alias taken after the watch inherits the 4 KiB-split map entries (the alias's first entry is 4 KiB long even after `mach_vm_protect` RW). Metal refuses that. When the watch boundary is 16 KiB-aligned, the late alias works.
+- An alias taken **while the region is still all RW** stays one RW entry whatever the title's protections do later. A buffer can be made over it at any time: no unprotect window, no race, and the title's watch still catches CPU writes. GPU writes through the alias land in the same pages (seen at the title VA), and title writes after a watch fired are seen by the GPU.
+- Cost: `mach_vm_remap` of a 563 MB region (0x23300000, the largest refused one) takes 0.01 ms, and NoCopy over the alias 0.02–0.04 ms.
+- Recommendation: when a private region is registered (or first committed), and before VIctory arms its watches, take a `mach_vm_remap` (copy = false, `VM_INHERIT_SHARE`) RW alias on the Mac side and make the canonical buffer over the alias. Two caveats:
+  - The §6 rule still applies: on decommit or remap, drop the alias and the buffer together.
+  - Watches never see GPU writes, by nature, so anything that depends on them for GPU-written pages needs its own signal (the same as today's copy-back).
+- If the alias can't be taken early, "make the buffer while RW" works too. The writes the title makes in that window then have to be counted as dirty, for example by marking the whole region written after the creation.

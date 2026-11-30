@@ -28,6 +28,9 @@
 #include <errno.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <mach/mach_vm.h>
 
 static double now_ms(void) {
     struct timespec t;
@@ -409,6 +412,191 @@ static void probe_poll(void) {
     munmap(mem, SZ);
 }
 
+// ---------------------------------------------------------------- watch
+// Write watches: VIctory keeps private title pages read-only to see CPU
+// writes (VICTORY_FAULT_TRACKING), and Metal refuses NoCopy over read-only
+// pages. Two ways round it, checked here.
+static sigjmp_buf fault_jmp;
+static volatile sig_atomic_t faulting;
+static void on_fault(int sig) { if (faulting) siglongjmp(fault_jmp, 1); signal(sig, SIG_DFL); raise(sig); }
+
+// Does a CPU write to p fault? (The write is undone if it went through.)
+static BOOL cpu_write_faults(volatile uint32_t *p) {
+    uint32_t old = *p;
+    faulting = 1;
+    if (sigsetjmp(fault_jmp, 1)) { faulting = 0; return YES; }
+    *p = 0x77777777u;
+    faulting = 0;
+    *p = old;
+    return NO;
+}
+
+static void watch_report(const char *what, id<MTLBuffer> buf, uint8_t *title, size_t sz) {
+    uint32_t n = (uint32_t)(sz / 4);
+    id<MTLBuffer> r = gpu_read(buf, 0, n);
+    uint32_t rd = r ? matching(r.contents, 0xA0000000u, n) : 0;
+    BOOL wr = gpu_fill(buf, 0, 0xD0000000u, n);
+    printf("   %s\n      GPU read %u/%u right; GPU write %s, seen at the title VA %u/%u; CPU write to a watched page %s\n",
+           what, rd, n, wr ? "done" : "failed", matching((uint32_t *)title, 0xD0000000u, n), n,
+           cpu_write_faults((uint32_t *)(title + 8192)) ? "faults (watch intact)" : "goes through (watch lost)");
+}
+
+static void probe_watch(void) {
+    printf("\n== watch: NoCopy over write-watched (read-only) private pages\n");
+    struct sigaction sa = {0};
+    sa.sa_handler = on_fault;
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+    const size_t SZ = 256 << 10, PG = 4096;
+    MTLResourceOptions opt = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+
+    // 0. The refusal: pages from the second on read-only at creation.
+    uint8_t *va = aligned_region(SZ, 1 << 16, -1);
+    pattern((uint32_t *)va, 0xA0000000u, SZ / 4);
+    mprotect(va + PG, SZ - PG, PROT_READ);
+    id<MTLBuffer> b0 = [dev newBufferWithBytesNoCopy:va length:SZ options:opt deallocator:nil];
+    printf(" case 0: NoCopy over pages that are read-only from the second page on: %s\n", b0 ? "made" : "refused (nil)");
+    b0 = nil;
+    munmap(va, SZ);
+
+    // 1. Made while RW, then the watch comes back (mprotect read-only).
+    va = aligned_region(SZ, 1 << 16, -1);
+    pattern((uint32_t *)va, 0xA0000000u, SZ / 4);
+    id<MTLBuffer> b1 = [dev newBufferWithBytesNoCopy:va length:SZ options:opt deallocator:nil];
+    mprotect(va + PG, SZ - PG, PROT_READ);
+    printf(" case 1: made while RW, then pages 2.. made read-only\n");
+    watch_report("after the protect", b1, va, SZ);
+    b1 = nil;
+    munmap(va, SZ);
+
+    // 2. Alias: the title VA keeps its watch; the buffer is made over a
+    //    second, RW mapping of the same pages.
+    va = aligned_region(SZ, 1 << 16, -1);
+    pattern((uint32_t *)va, 0xA0000000u, SZ / 4);
+    mprotect(va + PG, SZ - PG, PROT_READ);
+    mach_vm_address_t alias = 0;
+    vm_prot_t cur = 0, max = 0;
+    kern_return_t kr = mach_vm_remap(mach_task_self(), &alias, SZ, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                     (mach_vm_address_t)va, FALSE, &cur, &max, VM_INHERIT_SHARE);
+    printf(" case 2: alias by mach_vm_remap (copy = false): %s, cur prot %d, max prot %d\n",
+           kr == KERN_SUCCESS ? "ok" : mach_error_string(kr), cur, max);
+    if (kr == KERN_SUCCESS) {
+        kr = mach_vm_protect(mach_task_self(), alias, SZ, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        printf("      alias made RW: %s; title VA still watched: %s\n", kr == KERN_SUCCESS ? "ok" : mach_error_string(kr),
+               cpu_write_faults((uint32_t *)(va + 8192)) ? "yes" : "no");
+        id<MTLBuffer> b2 = [dev newBufferWithBytesNoCopy:(void *)alias length:SZ options:opt deallocator:nil];
+        printf("      NoCopy over the alias: %s\n", b2 ? "made" : "refused (nil)");
+        if (b2) {
+            watch_report("through the alias", b2, va, SZ);
+            // A title write after the watch fired (unprotect, write, as the handler does) is seen by the GPU.
+            mprotect(va + PG, SZ - PG, PROT_READ | PROT_WRITE);
+            pattern((uint32_t *)va, 0xA0000000u, SZ / 4);
+            mprotect(va + PG, SZ - PG, PROT_READ);
+            id<MTLBuffer> r = gpu_read(b2, 0, SZ / 4);
+            printf("      title writes after the watch fired, read by the GPU through the alias: %u/%zu right\n",
+                   r ? matching(r.contents, 0xA0000000u, SZ / 4) : 0, SZ / 4);
+            b2 = nil;
+        }
+        mach_vm_deallocate(mach_task_self(), alias, SZ);
+    }
+    munmap(va, SZ);
+
+
+    // Why the alias is refused: variants.
+    for (int v = 0; v < 4; v++) {
+        uint8_t *a = aligned_region(SZ, 1 << 16, -1);
+        pattern((uint32_t *)a, 0xA0000000u, SZ / 4);
+        if (v == 1) mprotect(a + PG, SZ - PG, PROT_READ);
+        if (v == 2) mprotect(a + 16384, SZ - 16384, PROT_READ);
+        mach_vm_address_t al = 0;
+        vm_prot_t c = 0, m = 0;
+        kern_return_t k = mach_vm_remap(mach_task_self(), &al, SZ, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (mach_vm_address_t)a,
+                                        v == 3, &c, &m, VM_INHERIT_SHARE);
+        if (k == KERN_SUCCESS) mach_vm_protect(mach_task_self(), al, SZ, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        mach_vm_address_t ra = al; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        id<MTLBuffer> b = k == KERN_SUCCESS ? [dev newBufferWithBytesNoCopy:(void *)al length:SZ options:opt deallocator:nil] : nil;
+        const char *names[] = {"alias of an all-RW region", "alias, title pages 2.. RO (4 KiB)", "alias, title RO from 16 KiB on", "copy = true (a COW copy, not an alias)"};
+        printf("   %-40s remap %s, alias region prot %d max %d (first %llu KiB), NoCopy %s\n", names[v], k == KERN_SUCCESS ? "ok" : "fail",
+               info.protection, info.max_protection, (unsigned long long)rs >> 10, b ? "made" : "refused");
+        b = nil;
+        if (k == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), al, SZ);
+        munmap(a, SZ);
+    }
+
+
+    // Alias through a memory entry: one fresh RW mapping of the same pages.
+    {
+        uint8_t *a = aligned_region(SZ, 1 << 16, -1);
+        pattern((uint32_t *)a, 0xA0000000u, SZ / 4);
+        mprotect(a + PG, SZ - PG, PROT_READ);
+        int flags_try[2] = {VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, VM_PROT_READ | MAP_MEM_VM_SHARE};
+        for (int f = 0; f < 2; f++) {
+            memory_object_size_t size = SZ;
+            mach_port_t port = MACH_PORT_NULL;
+            kern_return_t k = mach_make_memory_entry_64(mach_task_self(), &size, (memory_object_offset_t)(uintptr_t)a,
+                                                        flags_try[f], &port, MACH_PORT_NULL);
+            mach_vm_address_t al = 0;
+            kern_return_t k2 = k == KERN_SUCCESS ? mach_vm_map(mach_task_self(), &al, SZ, 0, VM_FLAGS_ANYWHERE, port, 0, FALSE,
+                                                               VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_SHARE)
+                                                 : k;
+            id<MTLBuffer> b = k2 == KERN_SUCCESS ? [dev newBufferWithBytesNoCopy:(void *)al length:SZ options:opt deallocator:nil] : nil;
+            printf("   memory entry (%s), mapped RW: entry %s, map %s, NoCopy %s\n", f ? "read" : "read|write",
+                   mach_error_string(k), mach_error_string(k2), b ? "made" : "refused");
+            if (b) {
+                watch_report("through the memory-entry alias", b, a, SZ);
+                pattern((uint32_t *)al, 0xA0000000u, SZ / 4);
+            }
+            b = nil;
+            if (k2 == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), al, SZ);
+            if (port) mach_port_deallocate(mach_task_self(), port);
+        }
+        munmap(a, SZ);
+    }
+
+
+    // Alias made while the region is all RW (at registration), watch applied
+    // to the title VA afterwards, buffer made over the alias later.
+    {
+        uint8_t *a = aligned_region(SZ, 1 << 16, -1);
+        pattern((uint32_t *)a, 0xA0000000u, SZ / 4);
+        mach_vm_address_t al = 0;
+        vm_prot_t c = 0, m = 0;
+        kern_return_t k = mach_vm_remap(mach_task_self(), &al, SZ, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (mach_vm_address_t)a,
+                                        FALSE, &c, &m, VM_INHERIT_SHARE);
+        mprotect(a + PG, SZ - PG, PROT_READ);
+        mach_vm_address_t ra = al; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        id<MTLBuffer> b = k == KERN_SUCCESS ? [dev newBufferWithBytesNoCopy:(void *)al length:SZ options:opt deallocator:nil] : nil;
+        printf("   alias made while RW, title watched afterwards: alias prot %d (first %llu KiB), NoCopy %s\n", info.protection,
+               (unsigned long long)rs >> 10, b ? "made" : "refused");
+        if (b) watch_report("through the early alias", b, a, SZ);
+        b = nil;
+        if (k == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), al, SZ);
+        munmap(a, SZ);
+    }
+
+    // Cost at the size of the largest refused region (0x23300000 bytes).
+    size_t BIG = 0x23300000;
+    uint8_t *big = mmap(NULL, BIG, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    for (size_t o = 0; o < BIG; o += 16384) big[o] = 1;
+    mprotect(big + PG, BIG - PG, PROT_READ);
+    double t0 = now_ms();
+    alias = 0;
+    kr = mach_vm_remap(mach_task_self(), &alias, BIG, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (mach_vm_address_t)big,
+                       FALSE, &cur, &max, VM_INHERIT_SHARE);
+    double t1 = now_ms();
+    if (kr == KERN_SUCCESS) mach_vm_protect(mach_task_self(), alias, BIG, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+    double t2 = now_ms();
+    id<MTLBuffer> bb = kr == KERN_SUCCESS ? [dev newBufferWithBytesNoCopy:(void *)alias length:BIG options:opt deallocator:nil] : nil;
+    double t3 = now_ms();
+    printf(" cost, %zu MB region (touched): remap %.2f ms, protect %.2f ms, NoCopy %.2f ms (%s)\n", BIG >> 20, t1 - t0,
+           t2 - t1, t3 - t2, bb ? "made" : "refused");
+    bb = nil;
+    if (kr == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), alias, BIG);
+    munmap(big, BIG);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
@@ -432,6 +620,7 @@ int main(int argc, char **argv) {
             if (all || !strcmp(w, "align")) probe_align();
             if (all || !strcmp(w, "remap")) probe_remap();
             if (all || !strcmp(w, "poll")) probe_poll();
+            if (all || !strcmp(w, "watch")) probe_watch();
             if (all) break;
         }
     }
