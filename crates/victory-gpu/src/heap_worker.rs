@@ -272,27 +272,6 @@ pub(crate) fn has_ready() -> bool {
     READY_COUNT.load(Relaxed) > 0
 }
 
-/// Number of batches, budget charge, and native buffer widths waiting for a submission.
-#[cfg(test)]
-pub(crate) fn ready_widths_for_test() -> (usize, u64, u64) {
-    let ready = lock(&READY);
-    let width = |buffer: &ID3D12Resource| {
-        // SAFETY: this queue owns the live staging buffer.
-        unsafe { buffer.GetDesc() }.Width
-    };
-    let native = ready
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .chunks
-                .iter()
-                .map(|(buffer, _)| width(buffer))
-                .chain(batch.oversize.iter().map(|(_, buffer, _)| width(buffer)))
-        })
-        .sum();
-    (ready.len(), READY_BYTES.load(Relaxed), native)
-}
-
 /// Drains all pre-staged batches ready for the submission about to run.
 /// Called by `bindless::uploads` under `Host::submitted`.
 pub(crate) fn take_ready() -> ReadyDrain {
