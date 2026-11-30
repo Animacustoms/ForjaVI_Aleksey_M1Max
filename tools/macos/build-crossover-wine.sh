@@ -14,6 +14,11 @@ set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
 PATCHES=("${0:A:h}"/patches/*.patch(N))
+# Off by default: VICTORY_WINE_XBOX_BLE=1 adds winebus's Xbox One S / Elite 2
+# Bluetooth LE product IDs (0x0b20, 0x0b22), for a pad that connects but gives
+# the game no input. It changes the stamp, so setup.sh rebuilds winebus; a Wine
+# source tree already patched with it needs `rm -rf target/crossover` to drop it.
+[[ ${VICTORY_WINE_XBOX_BLE:-0} == 1 ]] && PATCHES+=("${0:A:h}"/patches-optional/winebus-xbox-ble.patch)
 # Include SDL2 so setup.sh upgrades Wine installs built without it.
 stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
@@ -86,7 +91,7 @@ fi
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
-  outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | grep -v -e '^server/' -e '^dlls/ntdll/unix/' || true))
+  outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/winebus.sys/unixlib.h$' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
