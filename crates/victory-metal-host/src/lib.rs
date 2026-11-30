@@ -6,6 +6,8 @@
 //! systems the crate is empty.
 
 #[cfg(target_os = "macos")]
+mod cache;
+#[cfg(target_os = "macos")]
 pub mod depth;
 #[cfg(target_os = "macos")]
 pub mod indirect;

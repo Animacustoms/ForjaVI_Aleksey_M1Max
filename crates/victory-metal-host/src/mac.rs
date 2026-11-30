@@ -1380,15 +1380,26 @@ kernel void victory_copy_bytes(device const uchar *src [[buffer(0)]],
 
 /// Converts `job`'s DXIL and makes its compute pipeline.
 fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Made, String> {
-    let converted = crate::msc::convert(
-        &job.dxil,
-        job.stage,
-        job.flags,
-        root_params(&job.params),
-        &job.samplers,
-        &job.inputs,
-        job.emulation,
-    )?;
+    let request = crate::cache::Request {
+        dxil: &job.dxil,
+        stage: job.stage,
+        flags: job.flags,
+        params: &job.params,
+        samplers: &job.samplers,
+        inputs: &job.inputs,
+        emulation: job.emulation,
+    };
+    let converted = crate::cache::convert(&request, || {
+        crate::msc::convert(
+            &job.dxil,
+            job.stage,
+            job.flags,
+            root_params(&job.params),
+            &job.samplers,
+            &job.inputs,
+            job.emulation,
+        )
+    })?;
     let lib = device
         .newLibraryWithData_error(&DispatchData::from_bytes(&converted.metallib))
         .map_err(|e| format!("converted metallib: {}", e.localizedDescription()))?;

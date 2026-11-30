@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 victory-metal-proto = { path = "../victory-metal-proto" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+blake3.workspace = true
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
