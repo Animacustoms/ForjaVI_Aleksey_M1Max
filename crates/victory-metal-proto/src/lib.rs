@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -88,6 +88,7 @@ pub enum Op {
     BeforeD3D = 11,
     MakeRender = 12,
     WriteValues = 13,
+    CopyBuffers = 14,
 }
 
 impl Op {
@@ -107,6 +108,7 @@ impl Op {
             11 => Op::BeforeD3D,
             12 => Op::MakeRender,
             13 => Op::WriteValues,
+            14 => Op::CopyBuffers,
             _ => return None,
         })
     }
@@ -297,6 +299,49 @@ pub enum Cmd<'a> {
     WriteValues {
         writes: ValueWrites<'a>,
     },
+    /// Title copies (D3D12.X's buffer copies on title memory, BINDING_SYNC
+    /// §2.3): each `len` bytes copied by the GPU from one buffer range to
+    /// another, after the work recorded before this in the same command
+    /// buffer, in list order. `overlapping` copies (the title's moves) go
+    /// through a staging buffer. Offsets and lengths are 4-byte multiples.
+    CopyBuffers {
+        copies: BufferCopies<'a>,
+    },
+}
+
+/// One copy of a [`Cmd::CopyBuffers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferCopy {
+    pub src: u32,
+    pub dst: u32,
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub len: u64,
+    /// The ranges may overlap (`memmove`).
+    pub overlapping: bool,
+}
+
+/// The copies of a [`Cmd::CopyBuffers`], as stored: 40 bytes each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferCopies<'a>(&'a [u8]);
+
+impl<'a> BufferCopies<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len() / 40
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = BufferCopy> + 'a {
+        self.0.as_chunks::<40>().0.iter().map(|c| BufferCopy {
+            src: u32_at(c, 0),
+            dst: u32_at(c, 4),
+            src_offset: u64_at(c, 8),
+            dst_offset: u64_at(c, 16),
+            len: u64_at(c, 24),
+            overlapping: u32_at(c, 32) & 1 != 0,
+        })
+    }
 }
 
 /// One value a [`Cmd::WriteValues`] stores: `bytes` (4 or 8) of `value`
@@ -679,6 +724,21 @@ impl Record {
     pub fn barrier() -> Record {
         Record::new(Op::Barrier)
     }
+    /// [`Cmd::CopyBuffers`] of `copies`, in order.
+    pub fn copy_buffers(copies: &[BufferCopy]) -> Record {
+        let mut r = Record::new(Op::CopyBuffers).u32(copies.len() as u32).u32(0);
+        for c in copies {
+            r = r
+                .u32(c.src)
+                .u32(c.dst)
+                .u64(c.src_offset)
+                .u64(c.dst_offset)
+                .u64(c.len)
+                .u32(c.overlapping as u32)
+                .u32(0);
+        }
+        r
+    }
     /// [`Cmd::WriteValues`] of `writes`, in order.
     pub fn write_values(writes: &[ValueWrite]) -> Record {
         let mut r = Record::new(Op::WriteValues).u32(writes.len() as u32).u32(0);
@@ -805,6 +865,14 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 },
                 dxil: &p[d..d + nd],
                 reply: u64_at(p, 24),
+            })
+        }
+        Op::CopyBuffers => {
+            need(8)?;
+            let n = u32_at(p, 0) as usize;
+            need(8 + 40 * n)?;
+            Some(Cmd::CopyBuffers {
+                copies: BufferCopies(&p[8..8 + 40 * n]),
             })
         }
         Op::WriteValues => {
@@ -1315,6 +1383,42 @@ mod tests {
         raw.extend_from_slice(&rec.bytes);
         raw.resize(rec.size(), 0);
         assert_eq!(decode(&raw), Err(DecodeError::Short(Op::WriteValues)));
+    }
+
+    #[test]
+    fn buffer_copies_round_trip_in_order() {
+        let (_mem, base) = shared(1 << 16);
+        let s = view(base);
+        let copies = [
+            BufferCopy {
+                src: 1,
+                dst: 2,
+                src_offset: 0x40,
+                dst_offset: 0x1000,
+                len: 64,
+                overlapping: false,
+            },
+            BufferCopy {
+                src: 3,
+                dst: 3,
+                src_offset: 0,
+                dst_offset: 4,
+                len: 1 << 20,
+                overlapping: true,
+            },
+        ];
+        s.push(&Record::copy_buffers(&copies), || {});
+        let mut n = 0;
+        drain(&s, |c| {
+            match c {
+                Cmd::CopyBuffers { copies: got } => {
+                    assert_eq!(got.iter().collect::<Vec<_>>(), copies);
+                }
+                c => panic!("{c:?}"),
+            }
+            n += 1;
+        });
+        assert_eq!(n, 1);
     }
 
     #[test]

@@ -409,6 +409,100 @@ impl Server {
         blit.endEncoding();
     }
 
+    /// Title copies (`Cmd::CopyBuffers`, BINDING_SYNC §2.3): a blit encoder
+    /// after the work so far copies each range, in order. Overlapping ranges
+    /// (the title's moves) go through a private staging buffer, as Metal
+    /// does not define overlapping copies. Hazard tracking orders the
+    /// copies after the encoders before them, as for value writes.
+    fn copy_buffers(&mut self, shared: &Shared, copies: victory_metal_proto::BufferCopies<'_>) {
+        if copies.is_empty() {
+            return;
+        }
+        // Staging for the overlapping ones, one buffer for the whole record.
+        let staging_len = copies
+            .iter()
+            .filter(|c| c.overlapping)
+            .map(|c| c.len)
+            .max()
+            .unwrap_or(0);
+        let staging = if staging_len > 0 {
+            let Some(b) = self.device.newBufferWithLength_options(
+                staging_len as usize,
+                MTLResourceOptions::StorageModePrivate,
+            ) else {
+                shared.fail("no staging buffer for overlapping copies");
+                return;
+            };
+            Some(b)
+        } else {
+            None
+        };
+        let Some(cb) = self.open_buffer(shared) else {
+            return;
+        };
+        let Some(blit) = cb.blitCommandEncoder() else {
+            shared.fail("no blit encoder for title copies");
+            return;
+        };
+        for c in copies.iter() {
+            let (Some(src), Some(dst)) = (self.buffers.get(&c.src), self.buffers.get(&c.dst))
+            else {
+                shared.fail(&format!(
+                    "title copy between unknown buffers {} and {}",
+                    c.src, c.dst
+                ));
+                continue;
+            };
+            let aligned = [c.src_offset, c.dst_offset, c.len]
+                .iter()
+                .all(|v| v.is_multiple_of(4));
+            if !aligned
+                || c.src_offset + c.len > src.length() as u64
+                || c.dst_offset + c.len > dst.length() as u64
+            {
+                shared.fail(&format!(
+                    "title copy of {} bytes {:#x} -> {:#x} outside its buffers or misaligned",
+                    c.len, c.src_offset, c.dst_offset
+                ));
+                continue;
+            }
+            if c.len == 0 {
+                continue;
+            }
+            // SAFETY: every range lies inside its buffer (checked above, and
+            // the staging buffer holds the longest overlapping copy) and is
+            // 4-byte aligned, as macOS blits require.
+            unsafe {
+                match (&staging, c.overlapping) {
+                    (Some(st), true) => {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            src,
+                            c.src_offset as usize,
+                            st,
+                            0,
+                            c.len as usize,
+                        );
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            st,
+                            0,
+                            dst,
+                            c.dst_offset as usize,
+                            c.len as usize,
+                        );
+                    }
+                    _ => blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        src,
+                        c.src_offset as usize,
+                        dst,
+                        c.dst_offset as usize,
+                        c.len as usize,
+                    ),
+                }
+            }
+        }
+        blit.endEncoding();
+    }
+
     /// Commits the work so far as `fence` (`completed` reaches it when the GPU
     /// is done); with `signal`, our event reaches it too.
     fn commit(&mut self, shared: &Shared, fence: u64, signal: bool) {
@@ -775,6 +869,7 @@ impl Server {
                 enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
             }
             Cmd::WriteValues { writes } => self.write_values(shared, writes),
+            Cmd::CopyBuffers { copies } => self.copy_buffers(shared, copies),
             Cmd::Barrier => match self.barrier {
                 // A new encoder: Metal orders encoders in a command buffer.
                 BarrierKind::Encoder => {
