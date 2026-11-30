@@ -10,8 +10,9 @@
 //! is not aligned is folded: the Metal view starts at the aligned offset
 //! below, and its width is the misalignment plus the elements, in elements;
 //! a shader has to add the misalignment to every index and take it off
-//! `GetDimensions` (a patch of the DXIL or of the emitter's typed access,
-//! not made yet). Until then only views that need no fold are served.
+//! `GetDimensions` (the emitter's typed accesses do, `Options::typed_gap`,
+//! from the view-stride table's gap bits). Without
+//! `VICTORY_METAL_TYPED_FOLD=1` only views that need no fold are served.
 
 /// A D3D12 typed buffer format as Metal has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
