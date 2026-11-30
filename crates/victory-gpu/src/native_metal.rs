@@ -622,15 +622,79 @@ pub(crate) mod census {
     static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-    /// A buffer description's raw flag and structure stride, from its words
-    /// (D3D12's layout): shader resource or unordered access.
-    fn raw_or_structured(desc: &[u32; 10], unordered: bool) -> bool {
-        let (stride, flags) = if unordered {
-            (desc[5], desc[8])
-        } else {
-            (desc[6], desc[7])
-        };
-        flags & 1 != 0 || stride != 0
+    /// Whether a buffer view is raw or structured, from its description's
+    /// words (D3D12's layout). Both kinds keep the flags in word 8; the
+    /// structure stride is word 7 for a shader resource view (after
+    /// `NumElements` in word 6) and word 5 for an unordered access view
+    /// (before `CounterOffsetInBytes` in words 6 and 7).
+    pub(super) fn raw_or_structured(desc: &[u32], unordered: bool) -> bool {
+        let stride = if unordered { desc[5] } else { desc[7] };
+        desc[8] & 1 != 0 || stride != 0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        fn words<T>(desc: &T) -> [u32; 10] {
+            assert_eq!(size_of::<T>(), 40);
+            // SAFETY: 40 bytes of a plain description.
+            unsafe { std::ptr::from_ref(desc).cast::<[u32; 10]>().read_unaligned() }
+        }
+
+        fn srv(format: DXGI_FORMAT, elements: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS) -> [u32; 10] {
+            words(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 3,
+                        NumElements: elements,
+                        StructureByteStride: stride,
+                        Flags: flags,
+                    },
+                },
+            })
+        }
+
+        fn uav(format: DXGI_FORMAT, stride: u32, counter: u64, flags: D3D12_BUFFER_UAV_FLAGS) -> [u32; 10] {
+            words(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 3,
+                        NumElements: 1000,
+                        StructureByteStride: stride,
+                        CounterOffsetInBytes: counter,
+                        Flags: flags,
+                    },
+                },
+            })
+        }
+
+        #[test]
+        fn shader_resource_views() {
+            let none = D3D12_BUFFER_SRV_FLAG_NONE;
+            // A typed view with any element count stays typed.
+            assert!(!super::raw_or_structured(&srv(DXGI_FORMAT_R32_FLOAT, 1000, 0, none), false));
+            assert!(super::raw_or_structured(&srv(DXGI_FORMAT_UNKNOWN, 1000, 16, none), false));
+            let raw = D3D12_BUFFER_SRV_FLAG_RAW;
+            assert!(super::raw_or_structured(&srv(DXGI_FORMAT_R32_TYPELESS, 1000, 0, raw), false));
+        }
+
+        #[test]
+        fn unordered_access_views() {
+            let none = D3D12_BUFFER_UAV_FLAG_NONE;
+            assert!(!super::raw_or_structured(&uav(DXGI_FORMAT_R32_UINT, 0, 0, none), true));
+            // A counter offset is not a stride.
+            assert!(!super::raw_or_structured(&uav(DXGI_FORMAT_R32_UINT, 0, 4096, none), true));
+            assert!(super::raw_or_structured(&uav(DXGI_FORMAT_UNKNOWN, 12, 0, none), true));
+            let raw = D3D12_BUFFER_UAV_FLAG_RAW;
+            assert!(super::raw_or_structured(&uav(DXGI_FORMAT_R32_TYPELESS, 0, 0, raw), true));
+        }
     }
 
     fn buffer(at: u64, len: u64) -> C {
@@ -932,22 +996,14 @@ pub(crate) mod mirror {
                     return None;
                 }
                 let (data, len) = crate::resource::buffer_bytes(this)?;
-                let (stride, flags) = if unordered {
-                    (d[5], d[8])
-                } else {
-                    (d[6], d[7])
-                };
-                (flags & 1 != 0 || stride != 0).then(|| buffer(data as u64, len))?
+                super::census::raw_or_structured(d, unordered).then(|| buffer(data as u64, len))?
             }
             View::Placed(unordered, resource, desc) if resource[0] == 1 => {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let (stride, flags) = if *unordered {
-                    (desc[5], desc[8])
-                } else {
-                    (desc[6], desc[7])
-                };
-                (flags & 1 != 0 || stride != 0).then(|| buffer(at, len))?
+                // The plain view description comes first, as for `Shader` and
+                // `Unordered` (`descriptor::host` reads it the same way).
+                super::census::raw_or_structured(desc, *unordered).then(|| buffer(at, len))?
             }
             _ => None,
         }
