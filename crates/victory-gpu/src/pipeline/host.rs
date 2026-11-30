@@ -758,7 +758,7 @@ impl HostPipeline {
             // The native Metal backend's copy, made on the Mac side from the
             // same DXIL and root signature (`VICTORY_METAL=1`, M2).
             if let Some(t) = stages.first().and_then(|(s, _)| s.translated()) {
-                crate::native_metal::compute_pipeline(&params, &samplers, &t.host.dxil);
+                crate::native_metal::compute_pipeline(pso.as_raw() as usize, &params, &samplers, &t.host.dxil);
             }
             return Some(HostPipeline {
                 compute: true,
@@ -840,6 +840,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let ids = native_stages(&stages, &params, &samplers);
             crate::native_metal::render_pipeline(
+                pso.as_raw() as usize,
                 true,
                 ids.0,
                 ids.1,
@@ -971,6 +972,7 @@ impl HostPipeline {
         // The native Metal backend's copy of the pipeline (M3; counted only).
         let ids = native_stages(&stages, &params, &samplers);
         crate::native_metal::render_pipeline(
+            pso.as_raw() as usize,
             false,
             ids.0,
             ids.1,

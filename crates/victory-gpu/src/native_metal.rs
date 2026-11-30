@@ -219,6 +219,7 @@ static PIPELINES: Mutex<Vec<Box<u64>>> = Mutex::new(Vec::new());
 /// Has the Mac side convert and make compute pipeline `dxil` with the host
 /// root signature (`pipeline::host`), when the bridge is on.
 pub(crate) fn compute_pipeline(
+    key: usize,
     params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
     dxil: &[u8],
@@ -244,10 +245,32 @@ pub(crate) fn compute_pipeline(
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, &*answer as *const u64 as usize);
     PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(answer);
+}
+
+/// Where each host pipeline's native copy answers, by the host pipeline's
+/// address (the boxes stay in `PIPELINES` and `RENDERS` for the run).
+static ANSWERS: Mutex<std::collections::BTreeMap<usize, usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// What became of host pipeline `key`'s native copy: 1 made, 2 or more
+/// refused (`Cmd::MakeRender`'s reasons), 0 not answered yet; `None` if no
+/// copy was sent (copies off, or left out with the ring full).
+fn pipeline_answer(key: usize) -> Option<u64> {
+    let at = *ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)?;
+    // SAFETY: the address of a boxed answer that lives for the run; the Mac
+    // side writes it once.
+    Some(unsafe { std::ptr::read_volatile(at as *const u64) })
 }
 
 /// Graphics stages sent to the Mac side, by `IRShaderStage`, with their
@@ -311,6 +334,7 @@ static RENDERS: Mutex<Vec<Box<u64>>> = Mutex::new(Vec::new());
 /// pipeline's state (M3; counted only).
 #[allow(clippy::too_many_arguments)] // the D3D12 state, as `pipeline::host` holds it
 pub(crate) fn render_pipeline(
+    key: usize,
     mesh: bool,
     first: Option<u32>,
     fragment: Option<u32>,
@@ -366,6 +390,10 @@ pub(crate) fn render_pipeline(
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, &*answer as *const u64 as usize);
     RENDERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -561,6 +589,23 @@ pub(crate) mod census {
         }
     }
 
+    /// Draws (0) and dispatches (1) by what became of their host pipeline's
+    /// native copy: made, refused, no copy.
+    static BY_PIPELINE: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+    /// Counts a draw or dispatch (`compute`) of host pipeline `key`.
+    pub(crate) fn draw(key: usize, compute: bool) {
+        if !on() {
+            return;
+        }
+        let kind = match super::pipeline_answer(key) {
+            Some(1) => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        BY_PIPELINE[usize::from(compute)][kind].fetch_add(1, Relaxed);
+    }
+
     static SUBMISSIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static WORK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -629,6 +674,18 @@ pub(crate) mod census {
                 PASSES[0].load(Relaxed),
                 PASSES[1].load(Relaxed),
                 PASSES[2].load(Relaxed)
+            );
+            let by =
+                |k: usize| std::array::from_fn::<u64, 3, _>(|i| BY_PIPELINE[k][i].load(Relaxed));
+            let (d, c) = (by(0), by(1));
+            tracing::info!(
+                "native Metal census of binds by native copy of the pipeline (made, refused, none): draws {}/{}/{}, dispatches {}/{}/{}",
+                d[0],
+                d[1],
+                d[2],
+                c[0],
+                c[1],
+                c[2]
             );
             let (sent, made, refused) = super::pipeline_counts();
             tracing::info!(

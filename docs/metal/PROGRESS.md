@@ -159,6 +159,16 @@
   - So the world is rendered but arrives black in plane 1. Not found yet: the title's own upscaler on Series S (type 6) is the next suspect.
   - Series S needs its own investigation (with frame capture); not now. Series X stays the default, and `VICTORY_RAY_SKIP=1` can be set there.
 
+- **Bind census (N22, Series X, ray skip on, prison cell, 178 ms, 5.61 fps):** how many draws and dispatches use a host pipeline whose native copy was made.
+
+  | | Made | Refused | No copy |
+  |---|---:|---:|---:|
+  | Draws | 3,973,509 (76 %) | 1,231,093 (24 %) | 0 |
+  | Dispatches | 4,324,066 (99.8 %) | 8,823 | 0 |
+
+  - Compute is covered. The 24 % of draws need what workstreams A and B build (327 geometry-shader pipelines, 70 input layouts), plus the one with an unknown format.
+  - The two worktrees (`native/stagein`, `native/geometry`) and `native/textures` hold unfinished agent work; the weekly limit stopped them. They continue after 1 Dec.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.

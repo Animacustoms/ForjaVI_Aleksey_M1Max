@@ -852,6 +852,7 @@ impl State {
         if uses_memory {
             list.note_memory_program(&p.name);
         }
+        crate::native_metal::census::draw(p.pso.as_raw() as usize, compute);
         let l = &list.list;
         // A depth copy of ours (`crate::twin`) since the last one ran a
         // compute pipeline.
