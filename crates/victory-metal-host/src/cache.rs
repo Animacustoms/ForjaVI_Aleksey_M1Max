@@ -13,7 +13,9 @@
 //! repository (the files hold metallibs made from the title's shaders). It
 //! has no size bound (about 250-350 MB after two sessions of GTA VI);
 //! deleting it is safe at any time the game is not running, and costs only
-//! the conversions again.
+//! the conversions again. Entries of another file format, which no key of
+//! this build can name, are deleted once a run, in the background
+//! ([`sweep`]), as are writes a crash left half done.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -57,6 +59,18 @@ fn dir() -> Option<&'static Path> {
             dir.display(),
             crate::msc::library_path().unwrap_or_else(|| "not loaded".into())
         );
+        let swept = dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("victory-metal cache sweep".into())
+            .spawn(move || {
+                let (entries, bytes) = sweep(&swept, std::time::Duration::from_secs(3600));
+                if entries > 0 {
+                    eprintln!(
+                        "victory-metal: conversion cache: {entries} entries of another format deleted ({} MB)",
+                        bytes >> 20
+                    );
+                }
+            });
         Some(dir)
     })
     .as_deref()
@@ -184,7 +198,9 @@ fn decode(data: &[u8]) -> Option<Result<Converted, String>> {
                 metallib,
                 stage_in: (head[17] != 0).then_some(stage_in),
                 threads: (head[18] != 0).then(|| {
-                    std::array::from_fn(|k| u32::from_le_bytes(head[19 + 4 * k..23 + 4 * k].try_into().unwrap()))
+                    std::array::from_fn(|k| {
+                        u32::from_le_bytes(head[19 + 4 * k..23 + 4 * k].try_into().unwrap())
+                    })
                 }),
                 emulation: Emulation {
                     vertex_output_bytes: word(0),
@@ -244,6 +260,46 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// Deletes the entries under `dir` whose file format is not [`FORMAT`]
+/// (their keys hashed another format, so no lookup meets them again), and
+/// half-written `.tmp` files older than `stale`; returns how many files and
+/// bytes went. Only each file's first 8 bytes are read.
+fn sweep(dir: &Path, stale: std::time::Duration) -> (u64, u64) {
+    use std::io::Read;
+    let (mut files, mut bytes) = (0, 0);
+    let Ok(subdirs) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for sub in subdirs.flatten() {
+        let Ok(entries) = std::fs::read_dir(sub.path()) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            let gone = match path.extension().and_then(|x| x.to_str()) {
+                Some("msc") => {
+                    let mut head = [0u8; 8];
+                    std::fs::File::open(&path)
+                        .and_then(|mut f| f.read_exact(&mut head))
+                        .is_ok_and(|()| head[..4] != MAGIC[..] || head[4..] != FORMAT.to_le_bytes())
+                }
+                Some("tmp") => meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > stale),
+                _ => false,
+            };
+            if gone && std::fs::remove_file(&path).is_ok() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
 /// Every 250 lookups, a line in the log: how many were read, how many made.
 fn report(dir: &Path) {
     let (read, converted) = (READ.load(Relaxed), CONVERTED.load(Relaxed));
@@ -276,11 +332,43 @@ mod tests {
     fn same(a: &Result<Converted, String>, b: &Result<Converted, String>) -> bool {
         match (a, b) {
             (Ok(a), Ok(b)) => {
-                (&a.metallib, &a.stage_in, a.emulation, a.threads) == (&b.metallib, &b.stage_in, b.emulation, b.threads)
+                (&a.metallib, &a.stage_in, a.emulation, a.threads)
+                    == (&b.metallib, &b.stage_in, b.emulation, b.threads)
             }
             (Err(a), Err(b)) => a == b,
             _ => false,
         }
+    }
+
+    /// The sweep deletes entries of another format and stale half-written
+    /// files, and keeps this format's entries and anything else.
+    #[test]
+    fn the_sweep_deletes_other_formats_and_stale_temps() {
+        let dir = std::env::temp_dir().join(format!("victory-msc-sweep-{}", std::process::id()));
+        let sub = dir.join("ab");
+        std::fs::create_dir_all(&sub).unwrap();
+        let current = encode(&Ok(converted(None)));
+        let mut old = current.clone();
+        old[4..8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(sub.join("keep.msc"), &current).unwrap();
+        std::fs::write(sub.join("old.msc"), &old).unwrap();
+        std::fs::write(sub.join("short.msc"), b"VM").unwrap();
+        std::fs::write(sub.join("half.msc.1-0.tmp"), b"x").unwrap();
+        std::fs::write(sub.join("notes.txt"), b"x").unwrap();
+        // Temps younger than the limit stay (another run may be writing them).
+        assert_eq!(
+            sweep(&dir, std::time::Duration::from_secs(3600)),
+            (1, old.len() as u64)
+        );
+        assert!(sub.join("half.msc.1-0.tmp").exists());
+        assert_eq!(sweep(&dir, std::time::Duration::ZERO), (1, 1));
+        let mut left: Vec<_> = std::fs::read_dir(&sub)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["keep.msc", "notes.txt", "short.msc"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
