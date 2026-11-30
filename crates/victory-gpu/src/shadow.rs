@@ -2092,6 +2092,26 @@ pub(crate) fn take_copies(copies: [usize; 2]) {
     TAKE_COPIES.with(|c| c.set(copies));
 }
 
+/// The GPU address of the native backend's copy of [`bitmap`] (same layout:
+/// written pages, read marks, atomic lock words; all zero), for native
+/// argument buffers (`VICTORY_METAL_ARGS=1`). Native work writes its marks
+/// and takes its locks there; reading them back after a native submission
+/// belongs to the native submission itself (`VICTORY_METAL_SUBMIT`), which
+/// does not exist yet.
+pub(crate) fn native_view_writes(memory: bool) -> Option<u64> {
+    static NATIVE: [std::sync::OnceLock<Option<crate::native_metal::args::Table>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    NATIVE[usize::from(memory)]
+        .get_or_init(|| {
+            crate::native_metal::args::Table::new(
+                victory_shader::emit::VIEW_WRITES_BYTES as usize,
+                0,
+            )
+        })
+        .as_ref()
+        .map(|t| t.gpu())
+}
+
 /// Frees the lock words of emulated 64-bit atomics (`victory_shader::emit`,
 /// "Atomic locks") in the bitmaps made so far, after a submission the host
 /// GPU ended: a lane that held a lock when its shader was cut short never

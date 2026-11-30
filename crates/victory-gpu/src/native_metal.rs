@@ -1037,8 +1037,8 @@ pub(crate) mod args {
         Memory = 6,
         /// Static samplers: the table pointer needs native sampler states.
         Samplers = 7,
-        /// VIctory's written-pages bitmap of views (`VIEW_WRITES`), which the
-        /// copy-back reads on the CPU: no native copy yet.
+        /// VIctory's written-pages bitmap of views (`VIEW_WRITES`), with no
+        /// native copy (`shadow::native_view_writes` could not make one).
         WriteBitmap = 8,
     }
     const KINDS: usize = 9;

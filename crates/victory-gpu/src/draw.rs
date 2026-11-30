@@ -909,7 +909,7 @@ impl State {
             if let Some(a) = &mut native_args {
                 use crate::native_metal::args::Missing;
                 a.table(table_param, heap.and_then(|h| h.native_tables().1), Missing::Marks);
-                a.missing(Missing::WriteBitmap);
+                a.table(bitmap_param, crate::shadow::native_view_writes(memory), Missing::WriteBitmap);
             }
             let (Some(table), Some(bitmap)) = (heap.and_then(|h| h.marks()), crate::shadow::view_writes(memory)) else {
                 once!("a shader marking its writes without a view heap: dropped");
