@@ -32,7 +32,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
