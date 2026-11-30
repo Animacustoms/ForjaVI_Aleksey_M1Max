@@ -904,6 +904,13 @@ impl State {
         let per_slot = reads_textures && crate::native_metal::recorder::draws_mode() == 1;
         let mut texture_block = None;
         let mut declared: Vec<victory_metal_proto::TextureUse> = Vec::new();
+        // mac (`VICTORY_METAL_TYPED=1`): the `format reads` reason per bind,
+        // from the typed views the tables of the stages with format accesses
+        // hold (`native_format_reads`): the views served, or what stopped it.
+        let per_format = recording
+            && crate::native_metal::recorder::format_per_bind()
+            && p.stages.iter().any(|s| s.translated().format);
+        let mut format_found = Ok(0);
         if recording {
             {
                 use crate::native_metal::recorder::*;
@@ -1067,6 +1074,9 @@ impl State {
             }
             if per_slot && texture_block.is_none() {
                 texture_block = self.native_texture_slots(compute, &t.used, &made, &mut declared).err();
+            }
+            if per_format && t.format && let Ok(served) = format_found {
+                format_found = self.native_format_slots(compute, &t.used, &made).map(|n| served + n);
             }
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
@@ -1346,7 +1356,7 @@ impl State {
             list.block_native(crate::native_metal::recorder::ROOT_ARGS);
         }
         if recording {
-            self.record_bind(list, p, compute, reads_textures, texture_block, declared);
+            self.record_bind(list, p, compute, reads_textures, texture_block, declared, per_format.then_some(format_found));
             if crate::native_metal::recorder::draws_on() {
                 self.native_heap_op(list, memory_heap);
             }
@@ -1393,9 +1403,20 @@ impl State {
         reads_textures: bool,
         block: Option<crate::native_metal::recorder::TextureBlock>,
         declared: Vec<victory_metal_proto::TextureUse>,
+        format_found: Option<Result<usize, crate::native_format_reads::FormatBlock>>,
     ) {
         use crate::native_metal::recorder;
-        let format = p.stages.iter().any(|s| s.translated().format);
+        // `format reads`: per bind from the typed views the tables hold
+        // (`format_found`, with `VICTORY_METAL_TYPED=1`), else the static
+        // flag of the shaders.
+        let format = match format_found {
+            Some(found) => {
+                let bindless = p.stages.iter().any(|s| s.translated().format && s.translated().host.heap);
+                crate::native_format_reads::format_bind(found, bindless);
+                found.is_err()
+            }
+            None => p.stages.iter().any(|s| s.translated().format),
+        };
         // Draws into targets with a bridge texture each are native when
         // draw lists are (`VICTORY_METAL_NATIVE_DRAWS`).
         let targets = !compute
@@ -1481,6 +1502,62 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// The buffer views `used` reads through tables, for a stage whose console
+    /// code has format accesses (`VICTORY_METAL_TYPED=1`), against the mirrors
+    /// of the heaps the tables lie in: how many typed views the Mac side
+    /// served, or why the bind keeps the `format reads` reason
+    /// (`native_format_reads`). Raw, structured and constant buffers are
+    /// served through their address and decide nothing. `made`: the stage's
+    /// tables made afresh, whose descriptors are in dynamic slots.
+    fn native_format_slots(
+        &self,
+        compute: bool,
+        used: &[UsedResource],
+        made: &[(u8, u32)],
+    ) -> Result<usize, crate::native_format_reads::FormatBlock> {
+        use crate::native_format_reads::{FormatBlock::*, Slot, slot};
+        let mut served = 0;
+        for u in used {
+            if u.root != RootType::Table
+                || !matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+                || u.dwords != 4
+            {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                return Err(NoTable);
+            };
+            let title = table + u64::from(u.table_offset_dwords) * 4;
+            let (heap, index) = match made.iter().find(|m| m.0 == u.slot) {
+                // Dynamic slots are the view heaps' (32-byte descriptors).
+                Some(&(_, at)) => (self.heap_of(table), Some(at / 32 + u.table_offset_dwords / 8)),
+                None => {
+                    let heap = self.heap_of(title);
+                    (heap, heap.and_then(|h| h.index(title)))
+                }
+            };
+            let (Some(host), Some(index)) = (heap.and_then(|h| h.host()), index) else {
+                return Err(NoHeap);
+            };
+            let Some(entry) = host.native_entry(index) else {
+                return Err(NoMirror);
+            };
+            match slot(&entry) {
+                Slot::Served => served += 1,
+                Slot::Plain => {}
+                Slot::Unserved => return Err(NotServed),
+                // Nothing written: a null view reads nothing, a typed view of
+                // memory with no buffer address has nothing to read.
+                Slot::Empty => {
+                    if crate::descriptor::view(title).as_deref().is_some_and(crate::native_metal::census::is_typed) {
+                        return Err(NoBuffer);
+                    }
+                }
+            }
+        }
+        Ok(served)
     }
 
     /// The heap index of a raw view (`uav`: unordered access) of the host
@@ -3354,6 +3431,42 @@ mod tests {
             mesh_indirect_geometry(0x5040),
             Geometry::MeshIndirect { record: 0x5040, object: [0; 3], mesh: [0; 3] }
         );
+    }
+
+    /// The per-bind format check (`VICTORY_METAL_TYPED`) looks at the buffer
+    /// views of tables only, and names what it cannot find
+    /// (`native_format_reads`).
+    #[test]
+    fn the_format_check_reads_buffer_tables_and_names_what_stops_a_bind() {
+        use crate::native_format_reads::FormatBlock;
+        let used = |kind, root, dwords| UsedResource {
+            kind,
+            root,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords,
+            user_data: 0,
+            slot: 0,
+        };
+        let mut state = State::default();
+        assert_eq!(state.native_format_slots(true, &[], &[]), Ok(0));
+        // Textures, constant buffers, root views and samplers decide nothing.
+        let others = [
+            used(ResourceType::Srv, RootType::Table, 8),
+            used(ResourceType::Cbv, RootType::Table, 4),
+            used(ResourceType::Srv, RootType::Descriptor, 4),
+            used(ResourceType::Sampler, RootType::Table, 4),
+        ];
+        assert_eq!(state.native_format_slots(true, &others, &[]), Ok(0));
+        // A buffer in a root table the title did not set; one set to an
+        // address outside every bound heap (none are bound here).
+        let buffer = [used(ResourceType::Srv, RootType::Table, 4)];
+        assert_eq!(state.native_format_slots(true, &buffer, &[]), Err(FormatBlock::NoTable));
+        state.set_table(true, 0, 0x1234_5000);
+        assert_eq!(state.native_format_slots(true, &buffer, &[]), Err(FormatBlock::NoHeap));
+        // The graphics roots are another set.
+        assert_eq!(state.native_format_slots(false, &buffer, &[]), Err(FormatBlock::NoTable));
     }
 
     /// A root signature that indexes the heaps directly needs one of each

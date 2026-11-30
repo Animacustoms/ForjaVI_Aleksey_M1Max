@@ -108,6 +108,10 @@ mod list_bench;
 mod memory;
 #[cfg(windows)]
 mod native_metal;
+// mac: the recorder's `format reads` reason, worked out per bind
+// (`VICTORY_METAL_TYPED`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod native_format_reads;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

@@ -1493,6 +1493,12 @@ pub(crate) mod census {
         }
     }
 
+    /// Whether `view` is a typed buffer view (the census's `typed buffers`
+    /// class), for the per-bind format check (`native_format_reads`).
+    pub(crate) fn is_typed(view: &View) -> bool {
+        matches!(classify(view), C::Typed)
+    }
+
     /// Render target changes the host list really made (after the bind
     /// cache), and clears: each change ends a Metal render pass, a clear
     /// before a pass's first draw becomes its load action (docs/metal/RENDER_PATH.md).
@@ -2207,6 +2213,14 @@ pub(crate) mod recorder {
         draws_mode() > 0
     }
 
+    /// Whether the `format reads` reason is worked out per bind, from the
+    /// typed views the mirror holds for the buffers a shader reads
+    /// (`native_format_reads`): with `VICTORY_METAL_TYPED=1`, which serves
+    /// them. Without it every shader with format accesses keeps the reason.
+    pub(crate) fn format_per_bind() -> bool {
+        on() && super::textures::typed_enabled()
+    }
+
     /// Encodes a whole list's native copy (`exec_on`): its records, counted
     /// when `count`.
     pub(crate) fn encode(
@@ -2451,6 +2465,9 @@ pub(crate) mod recorder {
             format!("{} of {} clear ({by})", b[1], b[0])
         };
         tracing::info!("native Metal recorder, per bind: draws {}; dispatches {}", line(0), line(1));
+        if format_per_bind() {
+            tracing::info!("{}", crate::native_format_reads::line());
+        }
         if draws_mode() == 1 {
             let n = load(&TEXTURE_BINDS);
             let by = TEXTURE_BLOCK_NAMES
@@ -2778,6 +2795,19 @@ pub(crate) mod mirror {
                 ((self.base + index as usize * ENTRY) as *const [u64; 3]).read_volatile()
             };
             entry != [0; 3] && !(entry[2] >> 63 == 1 && entry[1] == 0)
+        }
+
+        /// Slot `index`'s entry as the GPU reads it (`{gpuVA, textureViewID,
+        /// metadata}`), once the typed asks pending have their answers
+        /// ([`Mirror::settle`]); `None` past the mirror. For the recorder's
+        /// per-bind format check (`native_format_reads::slot`).
+        pub(crate) fn entry_words(&self, index: u32) -> Option<[u64; 3]> {
+            if (index as usize + 1) * ENTRY > self.len {
+                return None;
+            }
+            self.settle();
+            // SAFETY: the slot is inside our committed memory; a plain read.
+            Some(unsafe { ((self.base + index as usize * ENTRY) as *const [u64; 3]).read_volatile() })
         }
 
         /// The bridge texture slot `index`'s entry names, and whether shaders

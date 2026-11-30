@@ -986,6 +986,13 @@ impl HostHeap {
         self.mirror.as_ref().map(|m| m.written(index))
     }
 
+    /// Slot `index`'s mirror entry (`{gpuVA, textureViewID, metadata}`): `None`
+    /// without a mirror or past it. For the recorder's per-bind format check
+    /// (`crate::native_format_reads`).
+    pub(crate) fn native_entry(&self, index: u32) -> Option<[u64; 3]> {
+        self.mirror.as_ref().and_then(|m| m.entry_words(index))
+    }
+
     /// The bridge texture slot `index`'s mirror entry names, and whether
     /// shaders write it, for a native pass to declare in use: `None` without
     /// a mirror, `Some(None)` for an entry that names no texture.
