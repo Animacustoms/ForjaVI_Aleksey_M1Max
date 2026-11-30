@@ -21,6 +21,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+pub mod native;
 pub mod registry;
 
 #[cfg(windows)]
@@ -671,6 +672,16 @@ impl Record {
     /// The record's full size, header and padding included.
     pub fn size(&self) -> usize {
         8 + align8(self.bytes.len())
+    }
+    /// The record as the ring holds it (header and padding), for tests.
+    #[cfg(test)]
+    pub(crate) fn encoded(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.size());
+        v.extend_from_slice(&self.op.to_le_bytes());
+        v.extend_from_slice(&(self.size() as u32).to_le_bytes());
+        v.extend_from_slice(&self.bytes);
+        v.resize(self.size(), 0);
+        v
     }
 
     pub fn make_buffer(id: u32, addr: u64, len: u64) -> Record {

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds victory-metal-host (x86_64 Mac dylib) and the bridge's write_values,
-# copy_buffers and indirect tests (PE), and runs them under VIctory's Wine with the
+# copy_buffers, indirect and native_list tests (PE), and runs them under VIctory's Wine with the
 # dylib injected, in a Wine prefix of its own (it never touches the game's).
 # No metallib needed. Arguments name the tests to run (default: all three).
 set -eu
@@ -10,6 +10,12 @@ export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 OUT=${WRITES_OUT:-$ROOT/target/metal-writes}; mkdir -p "$OUT"
 cargo build -q --release -p victory-metal-host --target x86_64-apple-darwin
 TESTS=${*:-write_values copy_buffers indirect}
+# native_list runs the smoke shader's DXIL, which tools/metal/msc-smoke's
+# Mac-side tool makes.
+SMOKE=$ROOT/target/msc-smoke/out
+case " $TESTS " in *" native_list "*)
+    [ -f "$SMOKE/smoke.dxil" ] || CARGO_TARGET_DIR="$ROOT/target/msc-smoke" cargo run -q --release --manifest-path tools/metal/msc-smoke/Cargo.toml -- "$SMOKE" >/dev/null
+esac
 for t in $TESTS; do
     cargo build -q --release -p victory-metal-proto --example "$t" --target x86_64-pc-windows-gnullvm
 done
@@ -24,6 +30,8 @@ export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d"
 status=0
 for t in $TESTS; do
     export VICTORY_METAL_BOX="$OUT/box.txt"; rm -f "$OUT"/box.*
-    /usr/bin/env DYLD_INSERT_LIBRARIES="$HOST" "$WINE" "$TD/x86_64-pc-windows-gnullvm/release/examples/$t.exe" || status=1
+    ARGS=()
+    [ "$t" = native_list ] && ARGS=("Z:${SMOKE//\//\\}\\smoke.dxil")
+    /usr/bin/env DYLD_INSERT_LIBRARIES="$HOST" "$WINE" "$TD/x86_64-pc-windows-gnullvm/release/examples/$t.exe" ${ARGS[@]+"${ARGS[@]}"} || status=1
 done
 exit $status

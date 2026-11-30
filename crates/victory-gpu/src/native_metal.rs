@@ -1530,6 +1530,55 @@ pub(crate) mod recorder {
         COPIES[5].fetch_add(no_args, Relaxed);
     }
 
+    /// Native execution (#35 step 3, `VICTORY_METAL_NATIVE_EXEC=1`, with
+    /// the recorder): whole lists' copies are encoded as ring records
+    /// (`victory_metal_proto::native`) and counted. Nothing is pushed yet:
+    /// D3D12 still runs every list until memory coherence (step 2) is
+    /// settled.
+    pub(crate) fn exec_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| on() && crate::switch::on("VICTORY_METAL_NATIVE_EXEC"))
+    }
+
+    /// Whole lists encoded, their records and record bytes; lists refused
+    /// for an indirect dispatch, an argument buffer outside the ring, no
+    /// dispatch, a dispatch with no pipeline or argument buffer.
+    static ENCODED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+    /// Encodes a whole list's native copy (`exec_on`).
+    pub(crate) fn encode(ops: &[NativeOp]) {
+        use victory_metal_proto::native::{Heaps, ListOp, Refused, records};
+        let mut list = Vec::with_capacity(ops.len());
+        for op in ops {
+            list.push(match *op {
+                NativeOp::Dispatch { pipeline: Some(pipeline), groups, args: Some(args) } => {
+                    ListOp::Dispatch { pipeline, groups, args }
+                }
+                NativeOp::Dispatch { .. } => {
+                    ENCODED[6].fetch_add(1, Relaxed);
+                    return;
+                }
+                NativeOp::DispatchIndirect { .. } => ListOp::DispatchIndirect,
+                NativeOp::Barrier => ListOp::Barrier,
+            });
+        }
+        match records(&list, Heaps::default(), super::args::locate) {
+            Ok(r) => {
+                ENCODED[0].fetch_add(1, Relaxed);
+                ENCODED[1].fetch_add(r.len() as u64, Relaxed);
+                ENCODED[2].fetch_add(r.iter().map(|r| r.size() as u64).sum(), Relaxed);
+            }
+            Err(why) => {
+                let i = match why {
+                    Refused::Indirect => 3,
+                    Refused::Unlocated => 4,
+                    Refused::Empty => 5,
+                };
+                ENCODED[i].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     /// Whether it runs (`VICTORY_METAL_RECORD=1`, bridge on). The switch
     /// is read first, so lists never connect to the bridge through it.
     pub(crate) fn on() -> bool {
@@ -1640,6 +1689,13 @@ pub(crate) mod recorder {
             "native Metal list copies: {} whole lists, {} with every dispatch copied, {} with every dispatch's pipeline and arguments; {} native ops; dispatches without a pipeline id {}, without an argument buffer {}",
             c[0], c[1], c[2], c[3], c[4], c[5]
         );
+        if exec_on() {
+            let e = load(&ENCODED);
+            tracing::info!(
+                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect, {} argument buffer outside the ring, {} no dispatch, {} a dispatch with no pipeline or arguments",
+                e[0], e[1], e[2], e[3], e[4], e[5], e[6]
+            );
+        }
     }
 }
 
@@ -2566,7 +2622,19 @@ pub(crate) mod args {
     struct Ring {
         base: usize,
         gpu: u64,
+        /// The registry buffer holding the ring, and the ring's offset in it.
+        buffer: u32,
+        offset: u64,
         next: AtomicUsize,
+    }
+
+    /// The buffer id and offset of an argument buffer at GPU address `gpu`
+    /// ([`Args::finish`]'s result), for a dispatch record to bind.
+    pub(crate) fn locate(gpu: u64) -> Option<(u32, u64)> {
+        let r = Ring::get()?;
+        (r.gpu..r.gpu + RING_BYTES as u64)
+            .contains(&gpu)
+            .then(|| (r.buffer, r.offset + (gpu - r.gpu)))
     }
 
     const RING_BYTES: usize = 16 << 20;
@@ -2592,7 +2660,7 @@ pub(crate) mod args {
                     return None;
                 }
                 super::private_committed(base, RING_BYTES);
-                let Some((_, gpu)) = super::resolve(base, RING_BYTES) else {
+                let Some((at, gpu)) = super::resolve(base, RING_BYTES) else {
                     tracing::warn!("native Metal: argument ring has no buffer");
                     super::private_released(base);
                     return None;
@@ -2601,6 +2669,8 @@ pub(crate) mod args {
                 Some(Ring {
                     base,
                     gpu,
+                    buffer: at.buffer,
+                    offset: at.offset,
                     next: AtomicUsize::new(0),
                 })
             })

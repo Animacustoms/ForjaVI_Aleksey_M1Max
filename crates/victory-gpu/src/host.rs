@@ -4492,6 +4492,9 @@ impl HostList {
         if crate::native_metal::recorder::on() && self.native_blockers() == 0 {
             let ops = self.native_ops.lock().unwrap_or_else(|e| e.into_inner());
             crate::native_metal::recorder::copy_of(&ops, self.work_counts().1);
+            if crate::native_metal::recorder::exec_on() {
+                crate::native_metal::recorder::encode(&ops);
+            }
         }
     }
 
