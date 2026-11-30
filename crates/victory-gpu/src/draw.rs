@@ -1897,11 +1897,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     DRAWN.fetch_add(1, Ordering::Relaxed);
-                    // The native draw needs the pipeline's object and mesh
-                    // threadgroup sizes, which the Mac side doesn't have yet.
-                    if crate::native_metal::recorder::draws_on() {
-                        list.block_native(crate::native_metal::recorder::PASSES);
-                    }
+                    self.native_draw(list, mesh_geometry(x), false);
                     true
                 }
                 Err(_) => false,
@@ -2447,7 +2443,10 @@ impl State {
         // `D3D_PRIMITIVE_TOPOLOGY`: points, lines, line strip, triangles,
         // triangle strip; Metal's primitive types 0 to 4. The rest (adjacency,
         // patches, the console's) are not native.
+        // A mesh pipeline has no input topology (its mesh shader's output is
+        // the primitive type).
         let primitive = match self.topology {
+            _ if p.mesh => 0,
             t @ 1..=5 => t - 1,
             _ => return None,
         };
@@ -2847,8 +2846,8 @@ impl State {
                 record: arguments,
             };
             self.native_draw(list, geometry, !matches!(self.index.format, 57 | 42));
-        } else if kind == MESH && crate::native_metal::recorder::draws_on() {
-            list.block_native(crate::native_metal::recorder::PASSES);
+        } else if kind == MESH {
+            self.native_draw(list, mesh_indirect_geometry(arguments), false);
         }
         // A listed frame, or any frame for a traced shader: what the records
         // held (after the clamp).
@@ -3086,6 +3085,18 @@ fn has_root_views(t: &victory_shader::emit::HostShader) -> bool {
 }
 
 /// The console's own primitive topologies.
+/// A mesh dispatch of `x` groups as the native side takes it: the object and
+/// mesh threads a group are 0, the bound converted pipeline's (reflection of
+/// its mesh stage, `victory_metal_host::mesh_sizes`).
+fn mesh_geometry(x: u32) -> victory_metal_proto::native::Geometry {
+    victory_metal_proto::native::Geometry::Mesh { groups: [x, 1, 1], object: [0; 3], mesh: [0; 3] }
+}
+
+/// The same of one indirect mesh dispatch record at title address `record`.
+fn mesh_indirect_geometry(record: u64) -> victory_metal_proto::native::Geometry {
+    victory_metal_proto::native::Geometry::MeshIndirect { record, object: [0; 3], mesh: [0; 3] }
+}
+
 /// `DispatchX`'s flag that the counts are threads, not groups: the console's
 /// dispatch initiator bit `USE_THREAD_DIMENSIONS` (DexNom/VIctory bc3cd4b0,
 /// VIctory-macOS #527, LakshanSivakumar/Native-Victory-macOS 0ae6cfcd,
@@ -3153,6 +3164,18 @@ mod tests {
     mod tracked_rows;
 
     use super::*;
+
+    /// Mesh draws are recorded with zero object and mesh threads (the Mac
+    /// side runs the bound pipeline's from its reflection).
+    #[test]
+    fn mesh_draws_ask_for_the_pipelines_threads() {
+        use victory_metal_proto::native::Geometry;
+        assert_eq!(mesh_geometry(7), Geometry::Mesh { groups: [7, 1, 1], object: [0; 3], mesh: [0; 3] });
+        assert_eq!(
+            mesh_indirect_geometry(0x5040),
+            Geometry::MeshIndirect { record: 0x5040, object: [0; 3], mesh: [0; 3] }
+        );
+    }
 
     /// A root signature that indexes the heaps directly needs one of each
     /// kind bound before it is set: our sampler heap stands in for a title

@@ -1830,7 +1830,10 @@ pub(crate) mod recorder {
     /// Render state or a clear the native pass encoder can't take: a draw
     /// without a viewport, scissor, depth state or rasterizer settings of
     /// its own, an adjacency or patch topology, rectangles, a partial clear
-    /// (`VICTORY_METAL_NATIVE_DRAWS`).
+    /// (`VICTORY_METAL_NATIVE_DRAWS`). Mesh draws are no longer one: they are
+    /// recorded with zero object and mesh threads, the Mac side's pipeline's
+    /// own (reflection of the converted mesh stage). A mesh pipeline with an
+    /// amplification stage does not reach here: no host pipeline is made.
     pub(crate) const PASSES: u32 = 1 << 9;
     const REASONS: usize = 10;
     const NAMES: [&str; REASONS] = [
