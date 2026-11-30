@@ -131,8 +131,8 @@ fn the_converter_takes_the_typed_gap_programs() {
 
 /// With `VICTORY_DXIL_OUT=<folder>`: writes the emitter's one-triangle mesh
 /// program (32 threads) as `emitted_ms.dxil`, for
-/// `tools/metal/writes/run.sh native_mesh`, which draws it through the native
-/// path with the pixel stage of `hlsl/ps_flat.hlsl`. The triangle covers the
+/// `tools/metal/msc-smoke/run-mesh.sh`, which draws it through the native
+/// path with the pixel stage of `tools/metal/msc-probes/hlsl/ps_flat.hlsl`. The triangle covers the
 /// whole target. Without the variable the test checks nothing and passes.
 #[test]
 fn writes_the_emitters_mesh_program_for_the_wine_test() {

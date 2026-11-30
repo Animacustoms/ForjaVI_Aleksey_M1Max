@@ -8,4 +8,9 @@ description = "Emits one GFX10 compute program as DXIL with victory-shader, conv
 [dependencies]
 victory-shader = { path = "../../../crates/victory-shader" }
 
+# The Wine side of run-mesh.sh (examples/native_mesh.rs, built for x86_64-pc-windows-gnullvm).
+[target.'cfg(windows)'.dev-dependencies]
+victory-metal-proto = { path = "../../../crates/victory-metal-proto" }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_Foundation"] }
+
 [workspace]
