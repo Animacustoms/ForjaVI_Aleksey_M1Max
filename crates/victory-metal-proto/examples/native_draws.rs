@@ -7,7 +7,8 @@
 //! draws, state set once per pass, a pixel stage reading the top-level
 //! buffer, vertex buffers at the converter's bind point, indexed and
 //! indirect draws, mesh dispatches (direct and indirect), a dispatch between
-//! passes.
+//! passes, a pixel stage sampling a texture through a heap entry (declared in
+//! use for the pass, `Cmd::UseTextures`) that an earlier pass of the list drew.
 //!   native_draws.exe
 //! Built and run by tools/metal/writes/run.sh (`native_draws`).
 
@@ -25,7 +26,7 @@ fn main() {
 mod win {
     use std::time::Duration;
     use victory_metal_proto::native::{Draw, Env, Geometry, Heaps, ListOp, Scratch, records, scratch_needed};
-    use victory_metal_proto::{Client, Raster, Record, RenderState};
+    use victory_metal_proto::{Client, Raster, Record, RenderState, TextureUse, TextureView};
     use windows_sys::Win32::System::Memory::*;
 
     const T: Duration = Duration::from_secs(20);
@@ -42,8 +43,17 @@ mod win {
     const PIXEL: usize = 0x600;
     const PIXELS: usize = 0x10000;
     const NOTHING: usize = 0x700;
+    /// The heap's first entry, a texture's (`IRDescriptorTableEntry`); the
+    /// rest of the memory the heap names is not read.
+    const HEAP: usize = NOTHING;
+    /// A triangle covering the whole target.
+    const FULL: usize = 0x800;
     const COLOR: u32 = 1;
     const OTHER: u32 = 2;
+    /// A texture the textured pipeline samples, and the view of it whose
+    /// `gpuResourceID` the heap entry holds.
+    const SAMPLED: u32 = 3;
+    const SAMPLED_VIEW: u32 = 4;
     const BUF: u32 = 1;
     const ALIAS: u32 = 2;
     const RGBA8: u32 = 28;
@@ -53,6 +63,8 @@ mod win {
     const FROM_VERTEX: u32 = 2;
     /// A mesh pipeline (no vertex slots; its pixel stage returns the vertex color).
     const MESH: u32 = 3;
+    /// The pixel stage samples the texture of heap entry 0.
+    const TEXTURED: u32 = 4;
     const BLUE: [u8; 4] = [64, 128, 191, 255];
     const LOWER_LEFT: usize = (SIDE as usize - 4) * SIDE as usize + 4;
     const UPPER_RIGHT: usize = 4 * SIDE as usize + (SIDE as usize - 4);
@@ -84,6 +96,13 @@ using Tri = metal::mesh<V, void, 3, 1, metal::topology::triangle>;
     }
 }
 struct Top { device const float4 *pixel; };
+// What Metal Shader Converter's descriptor heap holds for a texture: its
+// gpuResourceID in the second word.
+struct Entry { ulong va; texture2d<float> tex; ulong meta; };
+fragment float4 victory_test_fs_tex(V in [[stage_in]], device const Entry *heap [[buffer(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    return heap[0].tex.sample(s, in.pos.xy / 64.0);
+}
 fragment float4 victory_test_fs_top(V in [[stage_in]], device const Top &top [[buffer(2)]]) { return top.pixel[0]; }
 fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
 "#;
@@ -159,6 +178,14 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         fn direct(&self, pipeline: u32, vertices: usize) -> ListOp {
             self.draw(pipeline, vertices, Geometry::Direct { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
         }
+        /// A draw whose pixel stage reads `textures` through the heap.
+        fn textured(&self, vertices: usize, textures: &[TextureUse]) -> ListOp {
+            let mut op = self.direct(TEXTURED, vertices);
+            if let ListOp::Draw(d) = &mut op {
+                d.textures = textures.to_vec();
+            }
+            op
+        }
         fn targets() -> ListOp {
             ListOp::Targets { colors: vec![COLOR], depth: None }
         }
@@ -219,6 +246,7 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         r.c.push(&Record::make_render_source(FROM_TOP, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs_top"));
         r.c.push(&Record::make_render_source(FROM_VERTEX, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs"));
         r.c.push(&Record::make_render_source_as(MESH, 1, true, &[RGBA8], 0, "victory_test_mesh", "victory_test_fs"));
+        r.c.push(&Record::make_render_source(TEXTURED, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs_tex"));
         // SAFETY: inside the committed memory, aligned.
         unsafe {
             (mem.add(TOP) as *mut u64).write(r.gpu_at(PIXEL));
@@ -321,6 +349,62 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         let ops = [Run::targets(), Run::blue(), mesh(&r, indirect)];
         let (n, p) = r.run(&ops, COLOR)?;
         r.check("an indirect mesh dispatch, clamped by the list's clamp run", p[LOWER_LEFT] == cyan && p[UPPER_RIGHT] == cyan, format!("{n} records, {:?} and {:?}", p[LOWER_LEFT], p[UPPER_RIGHT]));
+
+        // 9. A pixel stage samples a texture only through a heap entry's
+        //    gpuResourceID, as converted shaders reach theirs. Pass one draws
+        //    into SAMPLED, pass two draws it back into COLOR with a triangle
+        //    that covers the target; the pass names the texture's view in use
+        //    (`UseTextures`) before the draw.
+        r.c.push(&Record::make_texture(SAMPLED, RGBA8, SIDE, SIDE));
+        let answer = Box::new(0u64);
+        let view = TextureView { view: SAMPLED_VIEW, texture: SAMPLED, texture_type: 2, first_mip: 0, mips: 1, first_slice: 0, slices: 1 };
+        r.c.push(&Record::make_texture_view(&view, &*answer as *const u64 as u64));
+        let f = r.c.commit();
+        r.c.wait(f, T)?;
+        // SAFETY: the Mac side wrote the answer before the wait ended.
+        let resource = unsafe { (&*answer as *const u64).read_volatile() };
+        if resource == 0 {
+            return Err("no texture view of the sampled texture".into());
+        }
+        // SAFETY: inside the committed memory, 8-byte aligned.
+        unsafe { (mem.add(HEAP) as *mut [u64; 3]).write([0, resource, 0]) };
+        let big = [[-1.0, -1.0, 0.5, 1.0], [0.0; 4], [3.0, -1.0, 0.5, 1.0], [0.0; 4], [-1.0, 3.0, 0.5, 1.0], [0.0; 4]];
+        // SAFETY: inside the committed memory.
+        unsafe { std::slice::from_raw_parts_mut(mem.add(FULL) as *mut [f32; 4], 6) }.copy_from_slice(&big);
+        let magenta = [255, 0, 255, 255];
+        r.triangle(VERTS_A, 1.0, [1.0, 0.0, 1.0, 1.0], false);
+        let read = [TextureUse { texture: SAMPLED_VIEW, write: false }];
+        let into_sampled = |r: &Run| {
+            [
+                ListOp::Targets { colors: vec![SAMPLED], depth: None },
+                ListOp::ClearColor { texture: SAMPLED, color: [0.25, 0.5, 0.75, 1.0] },
+                r.direct(FROM_VERTEX, VERTS_A),
+                r.direct(FROM_VERTEX, VERTS_B),
+            ]
+        };
+        let mut ops = into_sampled(&r).to_vec();
+        ops.extend([Run::targets(), r.textured(FULL, &read)]);
+        let (n, p) = r.run(&ops, COLOR)?;
+        r.check("a pixel stage samples a texture an earlier pass drew", p[LOWER_LEFT] == magenta && p[UPPER_RIGHT] == green, format!("{n} records, {:?} and {:?}", p[LOWER_LEFT], p[UPPER_RIGHT]));
+
+        // 10. The same texture read by two draws of one pass and again by a
+        //     later pass, with the texture drawn over in between: each pass
+        //     names it once, and a draw reads the texture as the passes before
+        //     it left it (the last read sees the blue and green drawn over the
+        //     magenta of the first, a stale one would show magenta).
+        let mut ops = into_sampled(&r).to_vec();
+        ops.extend([
+            Run::targets(),
+            r.textured(FULL, &read),
+            r.textured(FULL, &read),
+            ListOp::Targets { colors: vec![SAMPLED], depth: None },
+            ListOp::ClearColor { texture: SAMPLED, color: [0.25, 0.5, 0.75, 1.0] },
+            r.direct(FROM_VERTEX, VERTS_B),
+            Run::targets(),
+            r.textured(FULL, &read),
+        ]);
+        let (n, p) = r.run(&ops, COLOR)?;
+        r.check("a texture read in two passes is the texture as the passes before them left it", p[LOWER_LEFT] == BLUE && p[UPPER_RIGHT] == green, format!("{n} records, {:?} and {:?}", p[LOWER_LEFT], p[UPPER_RIGHT]));
         Ok(r.failures)
     }
 }
