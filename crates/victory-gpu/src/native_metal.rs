@@ -1132,68 +1132,154 @@ pub(crate) mod textures {
 
     /// Whether views that need a fold (a start off Metal's 16-byte grid)
     /// get an entry too (`VICTORY_METAL_TYPED_FOLD=1`): only for shaders that
-    /// add the entry's misalignment to their indices, which none do yet.
+    /// add the view's gap to their typed indices (`Options::typed_gap`,
+    /// built with the same switch; the gap is in the native view-stride
+    /// table, `Mirror::write`).
     pub(crate) fn fold_allowed() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TYPED_FOLD"))
+        crate::mac_switches::typed_gap()
     }
 
-    /// Texture buffer views asked of the Mac side by their buffer, offset in
-    /// it, format and elements: its bridge texture id, `gpuResourceID` and
-    /// gap (resource 0: refused).
-    type BufferViews = HashMap<(u32, u64, u32, u32), (u32, u64, u32)>;
+    /// Texture buffer views asked of the Mac side, by their buffer, offset
+    /// in it, format and elements.
+    type BufferViews = HashMap<(u32, u64, u32, u32), BufferView>;
     static BUFFER_VIEWS: Mutex<Option<BufferViews>> = Mutex::new(None);
+
+    /// What became of a texture buffer view asked for.
+    enum BufferView {
+        /// Pushed, not yet answered: the Mac side writes its `gpuResourceID`
+        /// and gap here (kept while the Mac side may still write).
+        Asked(Box<[u64; 2]>),
+        /// Answered: its `gpuResourceID` and gap (resource 0: refused).
+        Done(u64, u32),
+    }
+
     /// Typed views by what became of them: asked, served, left alone for
-    /// needing a fold that is not allowed, refused (Metal).
-    pub(crate) static BUFFER_VIEW_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// needing a fold that is not allowed, refused (Metal), and the round
+    /// trips the asks took ([`settle`]).
+    pub(crate) static BUFFER_VIEW_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     /// Metal's offset alignment for texture buffers on Apple GPUs; the Mac
     /// side's answer has the gap it really made.
     const TEXEL_ALIGN: u64 = 16;
 
+    /// A texture buffer view asked for: what its entry waits on.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct Ask {
+        key: (u32, u64, u32, u32),
+        /// The gap the answer should have (`texel::gap`): known without it,
+        /// for the native view-stride table.
+        pub(crate) gap: u32,
+    }
+
+    /// What asking for the texture buffer view of a typed view came to.
+    pub(crate) enum Asked {
+        /// Not served: the switch is off, the view has no registry buffer
+        /// or format, or it needs a fold that is not allowed.
+        No,
+        /// Served: the `gpuResourceID` and the gap.
+        Served(u64, u32),
+        /// Metal refused it.
+        Refused,
+        /// Pushed to the Mac side, to be answered at the next [`settle`].
+        Pending(Ask),
+    }
+
     /// The texture buffer view of a typed buffer view of title memory
-    /// `[start, start + bytes)` in `DXGI_FORMAT` `format`: its
-    /// `gpuResourceID` and gap, made on the Mac side the first time (waiting
-    /// for it there, once per distinct view). `None` when the switch is off,
-    /// the view has no registry buffer or format, or Metal refused it.
-    /// shortcut: one wait per distinct view; batch the asks if a title makes
-    /// many (the census line counts them).
-    pub(crate) fn buffer_view(start: u64, bytes: u64, format: u32) -> Option<(u64, u32)> {
+    /// `[start, start + bytes)` in `DXGI_FORMAT` `format`. A view not asked
+    /// before is pushed to the Mac side without waiting ([`Asked::Pending`]):
+    /// the asks of a heap's slots, made one by one, take one round trip
+    /// together ([`settle`], when the heap is next read).
+    pub(crate) fn ask_buffer_view(start: u64, bytes: u64, format: u32) -> Asked {
         if !typed_enabled() {
-            return None;
+            return Asked::No;
         }
-        let f = victory_metal_proto::texel::format(format)?;
-        let elements = u32::try_from(bytes / u64::from(f.bytes)).ok()?;
-        let (buffer, offset) = super::resolve_buffer(start as usize, bytes as usize)?;
+        let Some(f) = victory_metal_proto::texel::format(format) else {
+            return Asked::No;
+        };
+        let Ok(elements) = u32::try_from(bytes / u64::from(f.bytes)) else {
+            return Asked::No;
+        };
+        let Some((buffer, offset)) = super::resolve_buffer(start as usize, bytes as usize) else {
+            return Asked::No;
+        };
         if elements == 0 || (offset % TEXEL_ALIGN != 0 && !fold_allowed()) {
             BUFFER_VIEW_COUNTS[2].fetch_add(1, Relaxed);
-            return None;
+            return Asked::No;
         }
-        let key = (buffer, offset, format, elements);
+        let Some(gap) = victory_metal_proto::texel::gap(offset, f.bytes, TEXEL_ALIGN as u32) else {
+            BUFFER_VIEW_COUNTS[3].fetch_add(1, Relaxed);
+            return Asked::Refused;
+        };
+        let ask = Ask { key: (buffer, offset, format, elements), gap };
         let mut views = BUFFER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        let views = views.get_or_insert_default();
-        let &mut (_, resource, misalign) = match views.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        match views.get_or_insert_default().entry(ask.key) {
+            std::collections::hash_map::Entry::Occupied(e) => match e.get() {
+                BufferView::Done(0, _) => Asked::Refused,
+                &BufferView::Done(resource, misalign) => Asked::Served(resource, misalign),
+                BufferView::Asked(_) => Asked::Pending(ask),
+            },
             std::collections::hash_map::Entry::Vacant(e) => {
                 BUFFER_VIEW_COUNTS[0].fetch_add(1, Relaxed);
-                let id = new_id();
                 let reply = Box::new([0u64; 2]);
                 let at = std::ptr::from_ref(&*reply) as u64;
-                let in_time = super::push_and_wait(&victory_metal_proto::Record::make_buffer_view(
-                    id, buffer, format, elements, offset, at,
-                ));
-                if !in_time {
-                    // The Mac side may still write the answer: keep its memory.
-                    Box::leak(reply);
-                    return None;
+                let id = new_id();
+                let pushed = super::with_client(|c| {
+                    c.push(&victory_metal_proto::Record::make_buffer_view(
+                        id, buffer, format, elements, offset, at,
+                    ));
+                });
+                if pushed.is_none() {
+                    return Asked::No;
                 }
-                // SAFETY: the Mac side wrote the answer before the wait
-                // ended (or never: zeros).
-                let [resource, misalign] = unsafe { std::ptr::read_volatile(&*reply) };
-                BUFFER_VIEW_COUNTS[if resource == 0 { 3 } else { 1 }].fetch_add(1, Relaxed);
-                e.insert((id, resource, misalign as u32))
+                e.insert(BufferView::Asked(reply));
+                Asked::Pending(ask)
             }
-        };
-        (resource != 0).then_some((resource, misalign))
+        }
+    }
+
+    /// The answer to `ask`, once [`settle`] has had it: its `gpuResourceID`
+    /// and gap; `None` while unanswered, refused, or answered with another
+    /// gap than the one its entry's table has.
+    pub(crate) fn answer(ask: Ask) -> Option<(u64, u32)> {
+        let views = BUFFER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        match views.as_ref()?.get(&ask.key)? {
+            &BufferView::Done(resource, misalign) if resource != 0 && misalign == ask.gap => {
+                Some((resource, misalign))
+            }
+            _ => None,
+        }
+    }
+
+    /// Waits once for every ask pushed and not yet answered (the Mac side
+    /// does its records in order, so one fence covers them all) and takes
+    /// the answers. Whether there was anything to wait for.
+    pub(crate) fn settle() -> bool {
+        let mut views = BUFFER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(views) = views.as_mut() else { return false };
+        if !views.values().any(|v| matches!(v, BufferView::Asked(_))) {
+            return false;
+        }
+        let waited = super::with_client(|c| {
+            let fence = c.commit();
+            c.wait(fence, super::WAIT).is_ok()
+        })
+        .unwrap_or(false);
+        BUFFER_VIEW_COUNTS[4].fetch_add(1, Relaxed);
+        for v in views.values_mut() {
+            let BufferView::Asked(reply) = v else { continue };
+            if !waited {
+                // Refused, not asked again; the Mac side may still write,
+                // so the memory stays.
+                BUFFER_VIEW_COUNTS[3].fetch_add(1, Relaxed);
+                std::mem::forget(std::mem::replace(v, BufferView::Done(0, 0)));
+                continue;
+            }
+            // SAFETY: the Mac side wrote the answer before the wait ended
+            // (or never: zeros).
+            let [resource, misalign] = unsafe { std::ptr::read_volatile(&**reply) };
+            BUFFER_VIEW_COUNTS[if resource == 0 { 3 } else { 1 }].fetch_add(1, Relaxed);
+            *v = BufferView::Done(resource, misalign as u32);
+        }
+        true
     }
 
     impl Drop for Native {
@@ -1875,11 +1961,12 @@ pub(crate) mod census {
             if super::textures::typed_enabled() {
                 let c = &super::textures::BUFFER_VIEW_COUNTS;
                 tracing::info!(
-                    "native Metal typed buffer views (asked of the Mac side, served, left alone for needing a fold, refused): {}, {}, {}, {}",
+                    "native Metal typed buffer views (asked of the Mac side, served, left alone for needing a fold, refused; round trips for the asks): {}, {}, {}, {}; {}",
                     c[0].load(Relaxed),
                     c[1].load(Relaxed),
                     c[2].load(Relaxed),
-                    c[3].load(Relaxed)
+                    c[3].load(Relaxed),
+                    c[4].load(Relaxed)
                 );
             }
             let t = super::mirror::texture_counts();
@@ -2382,6 +2469,9 @@ pub(crate) mod mirror {
         base: usize,
         len: usize,
         native: std::sync::Mutex<NativeSlots>,
+        /// Typed entries waiting for their texture buffer view's answer
+        /// ([`Mirror::settle`]): slot, the ask, the entry written meanwhile.
+        pending: std::sync::Mutex<Vec<(u32, super::textures::Ask, [u64; 3])>>,
         /// The GPU address of entry 0.
         #[allow(dead_code)] // read by the native recorder (M3)
         pub(crate) gpu: u64,
@@ -2426,7 +2516,39 @@ pub(crate) mod mirror {
                 gpu,
                 buffer: (r.buffer, r.offset),
                 native: Default::default(),
+                pending: Default::default(),
             })
+        }
+
+        /// Completes the typed entries still waiting for their texture
+        /// buffer views: one round trip for all the asks since the last
+        /// ([`super::textures::settle`]), then each slot not rewritten
+        /// meanwhile gets its entry. Before the GPU reads the heap.
+        pub(crate) fn settle(&self) {
+            let pending = {
+                let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if p.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *p)
+            };
+            super::textures::settle();
+            for (index, ask, waiting) in pending {
+                let Some((resource, misalign)) = super::textures::answer(ask) else {
+                    continue;
+                };
+                let slot = (self.base + index as usize * ENTRY) as *mut [u64; 3];
+                // SAFETY: the slot is inside our committed memory (checked
+                // when it was written); a plain read and write.
+                unsafe {
+                    if slot.read_volatile() == waiting {
+                        let bytes = waiting[2] & 0xffff_ffff;
+                        slot.write_volatile(victory_metal_proto::texel::entry(
+                            waiting[0], resource, misalign, bytes, true,
+                        ));
+                    }
+                }
+            }
         }
 
         /// The buffer and offset to bind at Metal Shader Converter's
@@ -2436,6 +2558,7 @@ pub(crate) mod mirror {
         /// translated shaders reach every view through it, not through the
         /// top-level argument buffer.
         pub(crate) fn native_buffer(&self) -> (u32, u64) {
+            self.settle();
             self.buffer
         }
 
@@ -2449,6 +2572,7 @@ pub(crate) mod mirror {
             if (index as usize + 1) * ENTRY > self.len {
                 return false;
             }
+            self.settle();
             // SAFETY: the slot is inside our committed memory; a plain read.
             let entry = unsafe {
                 ((self.base + index as usize * ENTRY) as *const [u64; 3]).read_volatile()
@@ -2456,17 +2580,25 @@ pub(crate) mod mirror {
             entry != [0; 3] && !(entry[2] >> 63 == 1 && entry[1] == 0)
         }
 
-        pub(crate) fn write(&self, index: u32, view: Option<&View>) {
+        /// Writes slot `index`'s entry for `view`; the view's gap in elements
+        /// (a typed view's texture buffer view starts that many before it;
+        /// 0 for the rest), for the native view-stride table.
+        pub(crate) fn write(&self, index: u32, view: Option<&View>) -> u32 {
             if (index as usize + 1) * ENTRY > self.len {
-                return;
+                return 0;
             }
-            let entry = view.and_then(entry).unwrap_or([0; 3]);
+            let mut ask = None;
+            let entry = view.and_then(|v| entry(v, &mut ask)).unwrap_or([0; 3]);
             WRITTEN[usize::from(entry == [0; 3])].fetch_add(1, Relaxed);
+            if let Some(ask) = ask {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((index, ask, entry));
+            }
             // SAFETY: the slot is inside our committed memory; entries are
             // plain words the GPU reads between submissions.
             unsafe {
                 ((self.base + index as usize * ENTRY) as *mut [u64; 3]).write_volatile(entry)
             };
+            ask.map_or_else(|| gap_of(&entry), |a| a.gap)
         }
 
         /// A native-only slot viewing the registry run of title memory that
@@ -2572,9 +2704,19 @@ pub(crate) mod mirror {
         }
     }
 
+    /// The gap a typed entry carries (`texel::entry`: its misalignment, in
+    /// the metadata's bits 32-39, only with a texture buffer view).
+    fn gap_of(entry: &[u64; 3]) -> u32 {
+        if entry[2] & TYPED_BUFFER != 0 && entry[1] != 0 {
+            (entry[2] >> 32) as u32 & 0xff
+        } else {
+            0
+        }
+    }
+
     /// The `{gpuVA, 0, byte length}` entry of a raw or structured buffer
     /// view the registry resolves; `None` for anything else.
-    fn entry(view: &View) -> Option<[u64; 3]> {
+    fn entry(view: &View, asked: &mut Option<super::textures::Ask>) -> Option<[u64; 3]> {
         let unordered_view = matches!(view, View::Unordered(..) | View::Placed(true, ..));
         let buffer = |at: u64, len: u64| match super::resolve(at as usize, len.max(1) as usize) {
             Some((_, gpu)) => {
@@ -2599,7 +2741,7 @@ pub(crate) mod mirror {
         // for now; their texture buffer view, for shaders that read them
         // with a format (typed views stay typed on the host:
         // `descriptor::host`), is not made yet.
-        let part = |at: u64, len: u64, typed: Option<u32>| {
+        let mut part = |at: u64, len: u64, typed: Option<u32>| {
             let (start, bytes) = crate::descriptor::host::buffer_range(view)?;
             if start < at || start.checked_add(bytes)? > at.saturating_add(len) {
                 VIEWS_PAST_END.fetch_add(1, Relaxed);
@@ -2618,16 +2760,19 @@ pub(crate) mod mirror {
                 // slot is not done.
                 entry[2] |= TYPED_BUFFER;
                 VIEWS_TYPED.fetch_add(1, Relaxed);
-                if let Some((resource, misalign)) =
-                    super::textures::buffer_view(start, bytes, format)
-                {
-                    entry = victory_metal_proto::texel::entry(
-                        entry[0],
-                        resource,
-                        misalign,
-                        bytes,
-                        super::textures::fold_allowed(),
-                    );
+                match super::textures::ask_buffer_view(start, bytes, format) {
+                    super::textures::Asked::Served(resource, misalign) => {
+                        entry = victory_metal_proto::texel::entry(
+                            entry[0],
+                            resource,
+                            misalign,
+                            bytes,
+                            super::textures::fold_allowed(),
+                        );
+                    }
+                    // Unfinished until the answer: `Mirror::settle`.
+                    super::textures::Asked::Pending(ask) => *asked = Some(ask),
+                    super::textures::Asked::No | super::textures::Asked::Refused => {}
                 }
             }
             Some(entry)

@@ -24,6 +24,7 @@ const ORDER: Mac = Mac {
     lds_order: true,
     exchange: false,
     uav_level0: false,
+    typed_gap: false,
     walk: false,
     across: false,
     wide_loads: false,

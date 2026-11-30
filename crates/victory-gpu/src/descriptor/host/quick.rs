@@ -267,7 +267,7 @@ impl HostHeap {
             return true;
         }
         self.ready[index as usize].store(0, Ordering::Relaxed);
-        self.write_stride(index, from.stride);
+        self.write_stride(index, from.stride, 0);
         self.note_address(index, Some(view));
         made.set(index, key);
         crate::descriptor::slots::made();

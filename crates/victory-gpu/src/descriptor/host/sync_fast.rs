@@ -1204,7 +1204,7 @@ impl HostHeap {
             return true;
         }
         self.ready[index as usize].store(0, Ordering::Relaxed);
-        self.write_stride(index, cached.stride);
+        self.write_stride(index, cached.stride, 0);
         if let Some(data) = self.address_data()
             && index < self.address_slots()
         {
@@ -1269,7 +1269,7 @@ impl HostHeap {
             return true;
         }
         self.ready[index as usize].store(0, Ordering::Relaxed);
-        self.write_stride(index, entry.stride);
+        self.write_stride(index, entry.stride, 0);
         if let Some(data) = self.address_data()
             && index < self.address_slots()
         {
@@ -1354,7 +1354,7 @@ impl HostHeap {
             )
         };
         self.keep_fast(index, None, retired_local);
-        self.write_stride(index, 0);
+        self.write_stride(index, 0, 0);
         self.set_mark(index, None);
         if let Some(data) = self.address_data()
             && index < self.address_slots()

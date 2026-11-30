@@ -2307,6 +2307,39 @@ mod tests {
         assert_eq!(got, [true]);
     }
 
+    /// Texture buffer view asks pushed one after another, then one commit
+    /// (the PE side's batch, `native_metal::textures::settle`): the Mac side
+    /// sees them in order with the commit after the last, so waiting for
+    /// its fence covers every ask before it, however many.
+    #[test]
+    fn buffer_view_asks_come_before_the_commit_that_waits_for_them() {
+        let (_mem, base) = shared(1 << 12);
+        let (pe, mac) = (view(base), view(base));
+        // More records than the ring holds at once: the consumer runs
+        // between rounds as the real Mac side does.
+        let mut seen = Vec::new();
+        for round in 0..4u32 {
+            for k in 0..20u32 {
+                let id = round * 20 + k;
+                pe.push(&Record::make_buffer_view(id, 5, 41, 8, u64::from(id) * 4, 0), || {});
+            }
+            drain(&mac, |c| {
+                if let Cmd::MakeBufferView { view, .. } = c {
+                    seen.push(view);
+                }
+            });
+        }
+        pe.push(&Record::commit(9), || {});
+        let mut commit = None;
+        drain(&mac, |c| {
+            if let Cmd::Commit { fence } = c {
+                commit = Some((fence, seen.len()));
+            }
+        });
+        assert_eq!(seen, (0..80).collect::<Vec<_>>(), "in order");
+        assert_eq!(commit, Some((9, 80)), "after every ask");
+    }
+
     #[test]
     fn every_command_round_trips() {
         let (_mem, base) = shared(1 << 16);

@@ -547,6 +547,9 @@ impl Lower<'_> {
                 }
                 let h = typed_h.ok_or("a typed buffer store")?;
                 let element = index.unwrap_or(self.s.m.i32(0));
+                // The marks count from the title's view; the access, from
+                // the native one's start.
+                let at_element = self.gapped(h, element);
                 let (byte, bytes) = if self.write_marks() {
                     let at = self
                         .s
@@ -578,7 +581,7 @@ impl Lower<'_> {
                     let iu = self.s.m.undef(self.s.t.i32);
                     let mask = self.s.m.i8(0xF);
                     self.cur = integer_block;
-                    let mut args = vec![integer_h, element, iu];
+                    let mut args = vec![integer_h, at_element, iu];
                     args.extend_from_slice(&vals);
                     args.push(mask);
                     self.s.op(
@@ -591,7 +594,7 @@ impl Lower<'_> {
                     );
                     self.s.m.terminate(integer_block, Term::Br(join));
                     self.cur = float_block;
-                    let mut args = vec![h, element, iu];
+                    let mut args = vec![h, at_element, iu];
                     args.extend(vals.iter().map(|&x| self.as_float(x)));
                     args.push(mask);
                     self.s.op(
@@ -636,7 +639,8 @@ impl Lower<'_> {
                 let h = typed_h.ok_or("a typed buffer store")?;
                 let element = index.unwrap_or(self.s.m.i32(0));
                 args.push(h);
-                args.extend([element, iu]);
+                let at_element = self.gapped(h, element);
+                args.extend([at_element, iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
@@ -745,6 +749,7 @@ impl Lower<'_> {
             }
             let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
             let index = index.unwrap_or(self.s.m.i32(0));
+            let index = self.gapped(h, index);
             let xs = if let Some((integer, _)) = self.integer_view(h) {
                 let integer_h = self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?;
                 self.typed_buffer_load(h, integer_h, index, integer, count)
@@ -783,6 +788,7 @@ impl Lower<'_> {
             let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
             typed_h = Some(h);
             let index = index.unwrap_or(self.s.m.i32(0));
+            let index = self.gapped(h, index);
             self.s.op(
                 c,
                 "bufferLoad.f32",
