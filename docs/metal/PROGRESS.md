@@ -193,9 +193,9 @@
 - **A mistake of mine, recorded:** I read `info[2]` (inheritance) of `vm_region_submap_info_64` as the protection (it is `info[0]`) and "restored" every segment to read-only after the creation. The title then faulted in a loop and hung for 8 minutes (run N26, stopped by hand). Removed.
 - **Textures, hybrid path (probe, `VICTORY_METAL_SPY=1`):** D3DMetal makes every texture with `newTextureWithDescriptor:` on the Metal device, on several threads, never through heaps or buffers (RGBA16F 960×540, RG11B10 and so on). Native draws can use these `MTLTexture`s directly if each is matched to its title resource. Candidates: PE-side key window around the creation, or the texture's label if D3DMetal sets one from `SetName`.
 
-## Native Metal: ring protocol VERSION 16 (30 Nov 2026)
+## Native Metal: ring protocol VERSION 17 (30 Nov 2026)
 
-`victory_metal_proto::VERSION` is 16. VERSION 15 moved the render pass commands up to make room for `ForgetTexture`; the two sides must agree on the number, or the Mac side refuses the ring.
+`victory_metal_proto::VERSION` is 17. VERSION 15 moved the render pass commands up to make room for `ForgetTexture`; the two sides must agree on the number, or the Mac side refuses the ring.
 
 | Op | Number | What it does |
 |---|---:|---|
@@ -209,8 +209,9 @@
 | `DrawMesh`, `DrawMeshIndirect` | 32, 33 | Mesh draws |
 | `MakeTextureView` | 34 | A view of a bridge texture in its own pixel format, type, mips and slices, for views of part of a texture; its `gpuResourceID` (0 if Metal refused) goes to a reply word in PE memory, and `ForgetTexture` lets go of it |
 | `MakeBufferView` | 35 | A texture buffer view of a bridge buffer in a texel format (`VICTORY_METAL_TYPED=1`); answers the `gpuResourceID` and the alignment gap; VERSION 16 |
+| `UseTextures` | 36 | Declares bridge textures (title textures, their views, `MakeTexture`'s) in use by the open render pass or compute encoder with `useResource` (Read, or Read and Write): shaders reach a texture only by the `gpuResourceID` in a heap entry; 8 bytes each (id, usage); VERSION 17 |
 
-VERSION 16 added op 35 (`MakeBufferView`) after 34, so nothing moved. Ops 0 to 20 are unchanged (see `Op` in `crates/victory-metal-proto/src/lib.rs`). Render passes are described in [RENDER_PATH.md](RENDER_PATH.md).
+VERSION 16 added op 35 (`MakeBufferView`) after 34, VERSION 17 op 36 (`UseTextures`) after 35, so nothing moved. Ops 0 to 20 are unchanged (see `Op` in `crates/victory-metal-proto/src/lib.rs`). Render passes are described in [RENDER_PATH.md](RENDER_PATH.md).
 
 - **`MakeBuffer` carries a `lift` flag** (bit 0 of its second word; old Mac sides ignore it, so VERSION stays 15). With `VICTORY_METAL_LIFT=1` (off by default) the PE side waits for the buffer of a fresh private commit and the Mac side lifts Wine's write watch for a moment to make the NoCopy buffer, then puts every entry's protection back (`victory-metal-host/src/lift.rs`). The reply word holds `LIFT_WAITING`, then `LIFT_TAKEN`, so a late answer cannot lift once the title has the range.
 - **`VICTORY_METAL_CACHE`** (Mac side, off when unset): a disk cache of Metal Shader Converter's results (`victory-metal-host/src/cache.rs`). `1` uses `~/Library/Caches/victory-metal/msc`, any other value is the folder. A key is the BLAKE3 hash of the converter library, this crate's conversion settings, and the job's stage, flags, root signature, input layout and DXIL. The folder holds metallibs made from the game's shaders, so it stays outside the repository; it has no size bound (about 250 to 350 MB after two sessions) and may be deleted when the game is not running. Entries of another file format are swept once a run.
@@ -244,3 +245,14 @@ VERSION 16 added op 35 (`MakeBufferView`) after 34, so nothing moved. Ops 0 to 2
 - **Fixed on the Mac side:** draws bound heap, sampler and top-level buffers to the vertex stage only, and render encoders never made resident buffers resident. Test: `render_pass` case 15 (a pixel stage reading a resident buffer through the top-level buffer).
 - **Fixed in the recorder:** an indirect dispatch that was not one record (`max > 1` or a count buffer) left no op in a list that still counted as whole; it now stops the list (`INDIRECT`).
 - **Blockers found for whole draw lists, in order of size:** mesh threadgroup sizes on the Mac side, texture and sampler slots per bind (#29), render targets without a bridge texture. Not run on real game lists yet (no game in this session).
+
+## 30 Nov 2026 (native-draw-textures)
+- **Native draw lists can sample textures** (RENDER_PATH.md, "Textures in lists"; behind `VICTORY_METAL_NATIVE_DRAWS=1`, off by default; nothing pushed to the GPU by the game yet, and no game list has run).
+  - The `TEXTURES` blocker is a per-bind check of the slots a draw or dispatch reads (`State::native_texture_slots`) against the heap mirrors: a texture slot with a bridge texture identity is fine, anything unmapped still refuses, each reason counted (`native Metal texture binds (per-bind check)`).
+  - Sampler heaps are mirrored (`{sampler gpuResourceID, 0, LOD bias}`, entries made through the static-sampler path), and placed textures get a mirror entry once their host texture is made.
+  - `Cmd::UseTextures` (op 36, VERSION 17): the encoder names the textures a draw reads in use for the pass (once a pass) or a dispatch (each), the Mac side makes them resident on the render or compute encoder. `ListOp::Heaps` binds the heaps' mirrors at the converter's bind points: the game-side encode bound none before.
+  - Render targets and depth views of one mip or slice are attached through texture views (`target_view`, `RtvRecord::subresources`); layered, multisampled and 3D targets are refused with counted reasons.
+  - Mac side: `BeginPass` finds title textures and views (it only knew the bridge's own textures before) and `MakeTextureView` can view them.
+  - Tests: encoder tests (host), `pass::tests` on a real device (sampling through an argument buffer after `UseTextures`; mip and slice views as render targets), Wine `native_draws` cases 12 and 13 (a pixel stage samples a texture an earlier pass drew), game-crate unit tests.
+  - **Not done / not verified:** no game list has run with textures (no DXIL draw has run on the Mac side, the Wine tests use Metal source); `useResource` cost per pass unmeasured; the title's own D3D12-written textures need the whole-submission ordering rules (step 2); bindless texture reads are not declared; whether D3DMetal's textures need `PixelFormatView` or other usage for the views is untested on real titles' textures (the render pass test uses a texture made with it).
+

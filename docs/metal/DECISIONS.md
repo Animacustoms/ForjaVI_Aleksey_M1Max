@@ -69,5 +69,10 @@ The spy shows D3DMetal commits on Metal 4 queues and signals Metal events after 
 
 This depends on D3DMetal internals (the queue class, signals inside `ExecuteCommandLists`), so it is checked at start-up and falls back to the D3D12 path.
 
+## D11: textures are declared in use per pass, not made resident for good (30 Nov 2026)
+A shader reaches a texture only by the `gpuResourceID` in a heap entry, which Metal does not follow, so each texture a native draw or dispatch reads must be in use on its encoder (`useResource`). The title has thousands of textures, mostly not read by a given pass, and D3DMetal owns them, so a residency set holding all of them (or `Resident` for every one, as the section buffers have it) would make the kernel keep what a frame does not touch (see the plan in RESIDENCY_16GB.md: textures stay out of the residency set).
+
+So the PE side finds the bridge texture of each slot a bind reads (the mirror keeps it per slot) and the list names them: `Cmd::UseTextures` (ring VERSION 17) before the dispatch that reads them, and once a pass for draws (usage lasts until the encoder ends; a texture read, then written by another draw of the pass, is named again for writing). The cost is a record and a `useResource` call per distinct texture per pass: not measured yet. A render pass's targets need none: the attachment itself makes them resident.
+
 ## D4: shaders through Metal Shader Converter first
 Our DXIL SM 6.6 feeds MSC without a new emitter. A direct MSL/AIR emitter only if MSC's wave64 refusals (Native-Victory's dark world) block the cell.
