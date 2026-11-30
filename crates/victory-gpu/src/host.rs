@@ -6695,13 +6695,9 @@ impl Host {
             Some((o, s, f))
         });
         let native = (desc.Width as u32, desc.Height);
-        let size = crate::composite::output_size(native.0, native.1);
         let can_sample = desc.SampleDesc.Count == 1
             && desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE == D3D12_RESOURCE_FLAG_NONE
             && (desc.Format == picture_format || crate::resource::family(desc.Format.0 as u32) == desc.Format.0 as u32);
-        let use_pass = overlay.is_some() || (size != native && can_sample);
-        let (width, height) = if use_pass { size } else { native };
-        let format = if use_pass { crate::composite::result_format(picture_format) } else { picture_format };
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         // A swap chain presents on the queue it was made with. Once that
@@ -6719,16 +6715,21 @@ impl Host {
         }
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || {
-                self.presenter(&queue, shown, width, height, format)
+                self.presenter(&queue, shown, native.0, native.1, picture_format)
             })? {
                 Ok(p) => Some(p),
                 Err((step, e)) => {
-                    tracing::warn!(error = %e, step, width, height, format = format.0, "no swap chain");
+                    tracing::warn!(error = %e, step, width = native.0, height = native.1, format = picture_format.0, "no swap chain");
                     return None;
                 }
             };
         }
         let p = presenter.as_mut()?;
+        let target = client_size(p.hwnd).unwrap_or(native);
+        let size = crate::composite::output_size_for_target(native, target);
+        let use_pass = overlay.is_some() || (size != native && can_sample);
+        let (width, height) = if use_pass { size } else { native };
+        let format = if use_pass { crate::composite::result_format(picture_format) } else { picture_format };
         // The blend pass and the texture it writes, made on first use.
         let mut blended = None;
         if use_pass {
@@ -7013,6 +7014,17 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
+}
+
+/// The visible client area, which can differ from the title's render size
+/// after a fullscreen transition or a user resize.
+fn client_size(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a live output rectangle and `hwnd` is our presenter.
+    unsafe { GetClientRect(hwnd, &mut rect).ok()? };
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// `state` without the bits the host texture's flags forbid: the console

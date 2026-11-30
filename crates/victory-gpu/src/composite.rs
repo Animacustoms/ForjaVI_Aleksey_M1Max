@@ -55,6 +55,27 @@ pub(crate) fn output_size(width: u32, height: u32) -> (u32, u32) {
     limit.map_or((width, height), |limit| fit_output(width, height, limit))
 }
 
+/// Choose a back-buffer size that fits both the title's render size and the
+/// actual client area, while matching the client area's aspect ratio. The
+/// compositor places the title image inside this canvas with black bars when
+/// the monitor and title have different proportions.
+pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let source_output = output_size(source.0, source.1);
+    let source_ratio = u64::from(source.0) * u64::from(target.1);
+    let target_ratio = u64::from(target.0) * u64::from(source.1);
+    let difference = source_ratio.abs_diff(target_ratio);
+    // Border and DPI rounding can shift a window's client ratio slightly.
+    // Keep those ordinary 16:9 windows on the direct-copy path.
+    if difference.saturating_mul(100) <= source_ratio.max(target_ratio) {
+        return source_output;
+    }
+    let limit = (
+        source_output.0.min(target.0),
+        source_output.1.min(target.1),
+    );
+    fit_output(target.0, target.1, limit)
+}
+
 const SOURCE: &str = r#"
 cbuffer C : register(b0) { uint width; uint height; uint overWidth; uint overHeight; uint outWidth; uint outHeight; };
 Texture2D<float4> picture : register(t0);
@@ -63,9 +84,22 @@ RWTexture2D<float4> result : register(u0);
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= outWidth || id.y >= outHeight) return;
-    uint2 pixel = id.xy;
-    if (width != outWidth || height != outHeight)
-        pixel = (2 * id.xy + 1) * uint2(width, height) / (2 * uint2(outWidth, outHeight));
+    uint fitWidth;
+    uint fitHeight;
+    if (outWidth * height <= outHeight * width) {
+        fitWidth = outWidth;
+        fitHeight = max(1, height * outWidth / width);
+    } else {
+        fitHeight = outHeight;
+        fitWidth = max(1, width * outHeight / height);
+    }
+    uint2 origin = (uint2(outWidth, outHeight) - uint2(fitWidth, fitHeight)) / 2;
+    if (id.x < origin.x || id.y < origin.y || id.x >= origin.x + fitWidth || id.y >= origin.y + fitHeight) {
+        result[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    uint2 local = id.xy - origin;
+    uint2 pixel = min((2 * local + 1) * uint2(width, height) / (2 * uint2(fitWidth, fitHeight)), uint2(width - 1, height - 1));
     float4 p = picture.Load(int3(pixel, 0));
     if (overWidth == 0) {
         result[id.xy] = p;
