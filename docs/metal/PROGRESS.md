@@ -145,6 +145,20 @@
   - It corrects D7: the section buffers are wired after first use.
   - It shows the residency-set remedy (see DECISIONS, D7 corrected).
 
+- **Xbox Series S mode (`VICTORY_SERIES_S=1`): the title shows a loading screen, then a black screen. Dropped for now.**
+  - Variants tried; none showed a picture after the loading screen:
+
+    | Run | Setting | Frame | Picture |
+    |---|---|---:|---|
+    | N18 | Series S, ray skip, output 1080p, render scale 0.5 | 174 ms | black after loading |
+    | N19 | + title's own upscaler untouched (`VICTORY_UPSCALER_PATCH=0`) | 248 ms | black after loading |
+    | N20 | plane 0 shown (`VICTORY_PRESENT_PLANE=0`) | not finished | nothing, not even the loading screen |
+    | N21 | ray skip off | not finished | black after loading |
+
+  - What the logs show: the draws run (1,000–2,700 a frame, normal GPU time), and Series S has two presented planes: a 1920×1080 overlay (plane 0, empty) and the 3840×2160 picture (plane 1, which is shown).
+  - So the world is rendered but arrives black in plane 1. Not found yet: the title's own upscaler on Series S (type 6) is the next suspect.
+  - Series S needs its own investigation (with frame capture); not now. Series X stays the default, and `VICTORY_RAY_SKIP=1` can be set there.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.
