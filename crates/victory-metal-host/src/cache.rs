@@ -10,7 +10,10 @@
 //! signature, input layout and DXIL. A later run reads it back instead.
 //!
 //! The default folder is `~/Library/Caches/victory-metal/msc`, outside the
-//! repository (the files hold metallibs made from the title's shaders).
+//! repository (the files hold metallibs made from the title's shaders). It
+//! has no size bound (about 250-350 MB after two sessions of GTA VI);
+//! deleting it is safe at any time the game is not running, and costs only
+//! the conversions again.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -25,9 +28,6 @@ const FORMAT: u32 = 1;
 /// family, entry point, stage-in mode, emulation): old entries then stop
 /// matching.
 const SETTINGS: u32 = 1;
-/// Where `libmetalirconverter.dylib` is looked for last (`msc`): its size
-/// and modification time go into the key, so a new converter converts again.
-const CONVERTER: &str = "/usr/local/lib/libmetalirconverter.dylib";
 
 /// What a conversion reads, besides the converter itself.
 pub struct Request<'a> {
@@ -52,7 +52,11 @@ fn dir() -> Option<&'static Path> {
             std::env::var("VICTORY_METAL_CACHE").ok().as_deref(),
             std::env::var_os("HOME").map(PathBuf::from),
         )?;
-        eprintln!("victory-metal: conversion cache in {}", dir.display());
+        eprintln!(
+            "victory-metal: conversion cache in {} (converter {})",
+            dir.display(),
+            crate::msc::library_path().unwrap_or_else(|| "not loaded".into())
+        );
         Some(dir)
     })
     .as_deref()
@@ -67,19 +71,25 @@ fn folder(setting: Option<&str>, home: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
-/// The converter library's identity: its size and modification time.
+/// The identity of the converter library in use (`msc::library_path`: in
+/// the game, D3DMetal's own copy): its path, size and modification time, so
+/// a CrossOver or D3DMetal update converts again.
 fn converter() -> &'static [u8] {
     static ID: OnceLock<Vec<u8>> = OnceLock::new();
     ID.get_or_init(|| {
-        let Ok(m) = std::fs::metadata(CONVERTER) else {
+        let Some(path) = crate::msc::library_path() else {
             return b"?".to_vec();
+        };
+        let Ok(m) = std::fs::metadata(&path) else {
+            return path.into_bytes();
         };
         let modified = m
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
-        let mut id = m.len().to_le_bytes().to_vec();
+        let mut id = path.into_bytes();
+        id.extend_from_slice(&m.len().to_le_bytes());
         id.extend_from_slice(&modified.to_le_bytes());
         id
     })
@@ -391,6 +401,20 @@ mod tests {
             folder(Some("/tmp/msc"), home),
             Some(PathBuf::from("/tmp/msc"))
         );
+    }
+
+    /// The identity names the library the conversions go through: here
+    /// (no D3DMetal loaded) the standalone one, by its path, size and time.
+    #[test]
+    fn the_converter_identity_is_the_loaded_library() {
+        let Some(path) = crate::msc::library_path() else {
+            eprintln!("Metal Shader Converter not installed: not checked");
+            return;
+        };
+        assert!(path.ends_with("libmetalirconverter.dylib"), "{path}");
+        let id = converter();
+        assert!(id.starts_with(path.as_bytes()));
+        assert_eq!(id.len(), path.len() + 8 + 16);
     }
 
     #[test]

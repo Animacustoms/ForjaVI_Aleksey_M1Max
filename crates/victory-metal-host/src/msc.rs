@@ -172,9 +172,19 @@ pub struct Emulation {
 const _: () = assert!(std::mem::size_of::<InputElement>() == 24);
 const STAGE_IN_SEPARATE: u32 = 1; // IRStageInCodeGenerationModeUseSeparateStageInFunction
 
+/// `Dl_info`.
+#[repr(C)]
+struct DlInfo {
+    fname: *const c_char,
+    fbase: P,
+    sname: *const c_char,
+    saddr: P,
+}
+
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: i32) -> P;
     fn dlsym(handle: P, name: *const c_char) -> P;
+    fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
 }
 
 #[allow(clippy::missing_transmute_annotations)] // each field names its signature
@@ -245,6 +255,21 @@ fn api() -> Result<&'static Api, String> {
     })
     .as_ref()
     .map_err(Clone::clone)
+}
+
+/// The file of the converter library in use: in the game process, the copy
+/// D3DMetal loaded (its install name matches the leaf `dlopen`), else the
+/// standalone one in `/usr/local/lib`. `None` when none is loaded.
+pub fn library_path() -> Option<String> {
+    let api = api().ok()?;
+    // SAFETY: `dladdr` on the address of a function of the loaded library;
+    // the name it returns lives while the library is loaded, which is for
+    // good (it is never closed).
+    unsafe {
+        let mut info: DlInfo = std::mem::zeroed();
+        (dladdr(api.compile as *const c_void, &mut info) != 0 && !info.fname.is_null())
+            .then(|| CStr::from_ptr(info.fname).to_string_lossy().into_owned())
+    }
 }
 
 /// A converted shader: its metallib, and for a vertex stage with an input
