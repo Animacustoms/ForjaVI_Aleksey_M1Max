@@ -37,4 +37,10 @@ if [ "$2" = warmup ]; then
     . "$env_file"; rm -f "$env_file"
     exec "$root/tools/macos/victory.sh" translate --cache --pipelines "$wine_game"
 fi
+# VICTORY_SERIES_S=1: the title sees an Xbox Series S (its lighter settings), with
+# the ray-traced passes left out unless VICTORY_RAY_SKIP says otherwise.
+if [ "${VICTORY_SERIES_S:-0}" = 1 ]; then
+    export VICTORY_RAY_SKIP="${VICTORY_RAY_SKIP:-1}"
+    exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\game_scarlett_master.exe" --console series-s
+fi
 exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\game_scarlett_master.exe"

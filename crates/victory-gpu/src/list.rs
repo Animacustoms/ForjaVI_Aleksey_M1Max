@@ -1271,6 +1271,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            crate::native_metal::census::pass(1);
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -1311,6 +1312,7 @@ extern "system" fn clear_dsv(
         let dsv = host.dsv(&texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
+            crate::native_metal::census::pass(2);
             list.list.ClearDepthStencilView(
                 dsv,
                 D3D12_CLEAR_FLAGS(flags as i32 & 3),

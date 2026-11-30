@@ -549,6 +549,18 @@ pub(crate) mod census {
         }
     }
 
+    /// Render target changes the host list really made (after the bind
+    /// cache), and clears: each change ends a Metal render pass, a clear
+    /// before a pass's first draw becomes its load action (docs/metal/RENDER_PATH.md).
+    static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Counts a target change (`kind` 0) or a clear (1 color, 2 depth).
+    pub(crate) fn pass(kind: usize) {
+        if on() {
+            PASSES[kind].fetch_add(1, Relaxed);
+        }
+    }
+
     static SUBMISSIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static WORK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -611,6 +623,12 @@ pub(crate) mod census {
                 s[2],
                 s[3],
                 w[3]
+            );
+            tracing::info!(
+                "native Metal census of passes: {} render target changes, {} color clears, {} depth clears",
+                PASSES[0].load(Relaxed),
+                PASSES[1].load(Relaxed),
+                PASSES[2].load(Relaxed)
             );
             let (sent, made, refused) = super::pipeline_counts();
             tracing::info!(

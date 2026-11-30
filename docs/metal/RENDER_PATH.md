@@ -1,0 +1,57 @@
+# Render path: whole submissions on the native queue (M3)
+
+Status: design. The measurements it rests on are in PROGRESS.md and PERFORMANCE.md. This file says what the native backend records for a title list, and where VIctory has that state today.
+
+## Why whole submissions
+Every GTA VI submission mixes draws and dispatches: 22,468 of them in the prison cell, about 148 dispatches each, and none compute-only (N5).
+
+D3DMetal's results reach title memory only through VIctory's CPU copy-back. So native work can't consume D3D12 results inside a submission, and the reverse is the same.
+
+A submission therefore runs **all native or all D3D12**, chosen per submission, behind `VICTORY_METAL_SUBMIT=1`. D3D12 remains the fallback for anything the native side refuses: a pipeline not made, a texture not supported, an unknown command. Ordering between the two queues uses D10: `BeforeD3D`/`AfterD3D` at submission boundaries only.
+
+## Measured: passes and clears (N17, prison cell, 69 frame lines of 5 s)
+- 159,696 render target changes that reach the host list (after the bind cache).
+- 40,367 colour clears and 8,661 depth clears.
+- Submissions: 7,763 empty, 3 compute only (6 dispatches), 2,632 draws only, 24,724 with both (3,542,121 dispatches).
+
+Each target change is a Metal render pass. Clears that come before a pass's first draw become load actions, so they cost no pass of their own.
+
+## Recording: where VIctory has the state
+| What | Where VIctory has it | Native |
+|---|---|---|
+| Pipeline | `draw::State::bind` → `pipeline::host_pipeline` (`HostPipeline`) | Compute pipeline or render pipeline id from `native_metal` (made alongside the host PSO) |
+| Root arguments (user data, root CBV/SRV/UAV, view marks) | `draw.rs` `bind`, the values passed to `Set*Root*` | Written into a bump-allocated top-level argument buffer in shared memory, laid out as MSC reflects it: constants, then 8 bytes per root view (BINDING_SYNC §5). Bound at index 2. |
+| Descriptor heap | `descriptor::host` slots (`make_marked`) | A mirror heap of 24-byte MSC entries in shared memory, written in `make_marked`. Buffers `{gpuVA, 0, length}` from the registry (71 % of slots today); textures after M3 textures. Bound at index 0; samplers at 1. |
+| Render targets and depth | `draw::State::set_targets` (title resources → host textures) | Native textures (M3 textures). A target change ends the render encoder and starts a pass. |
+| Clears | `list.rs` `ClearRenderTargetView`/`ClearDepthStencilView` | When it comes before a pass's first draw: the pass's load action (clear colour, depth). Otherwise a pass of its own. |
+| Viewport, scissor, stencil ref, blend factor | `draw.rs` (`RSSetViewports`, …) | `setViewport`, `setScissorRect`, `setStencilReferenceValue`, `setBlendColor` on the render encoder |
+| Depth and stencil state | in the host PSO (`GraphicsState.depth`) | `MTLDepthStencilState`, made once per distinct description |
+| Rasterizer (cull, fill, depth bias) | `GraphicsState.rasterizer` | encoder state (`setCullMode`, `setFrontFacingWinding`, `setDepthBias`, `setTriangleFillMode`) |
+| Index buffer | `draw::State::set_index_buffer` (a title GPU address) | Registry → (canonical buffer, offset), `drawIndexedPrimitives` |
+| Vertex buffers (input layout) | `set_vertex_buffers` | Registry → `setVertexBuffer` at the stage-in slots (workstream A) |
+| Draws | `draw`, `draw_indexed`, `dispatch_mesh` | `drawPrimitives`, `drawIndexedPrimitives`, `drawMeshThreadgroups`, through MSC's runtime draw parameters (index 4/5) |
+| Indirect (`ExecuteIndirect`) | `list.rs`, `indirect.rs` | A compute pass that turns the arguments into Metal indirect arguments, or `IRRuntime` helpers |
+| Barriers (UAV, global) | `list.rs` (one global UAV barrier) | Compute: `memoryBarrierWithScope`. Render: `memoryBarrierWithScope:afterStages:beforeStages:`, or a pass break |
+| Title copies on title memory | today CPU steps (`Step::Copy`, …) | Blit or compute on the canonical buffers, with no CPU work |
+| Bottom-of-pipe writes, fences | `Host::finish` (CPU) | A small dispatch storing into the canonical buffer; then the ring fence |
+
+## What the native path removes
+Per native submission:
+- shadow refresh;
+- guard faults;
+- copy-back;
+- heap upload;
+- D3DMetal's commit.
+
+Measured today, those cost about 150 ms of a 186 ms frame (ARCHITECTURE.md).
+
+What remains:
+- recording into the ring: about 0.1 µs a command;
+- the Mac thread's encoding: about 2 µs a command under Rosetta (bridge benchmark);
+- the GPU's own time.
+
+## Order of work
+1. Textures (workstream C) and the two missing pipeline kinds (A, B).
+2. The mirror heap and the top-level argument buffer, filled beside the D3D12 path, checked against what the D3D12 path binds (census: entries per draw that resolve).
+3. A recorder: `draw.rs` calls feed a native command list as well as the host list (`VICTORY_METAL_RECORD=1`). It counts how many submissions could go native whole, and why the others can't.
+4. `VICTORY_METAL_SUBMIT=1`: such submissions execute natively and skip the D3D12 list. Correctness is checked by frame capture against the D3D12 path in the prison cell and the opening. Then frame time, pacing and loading are benchmarked.

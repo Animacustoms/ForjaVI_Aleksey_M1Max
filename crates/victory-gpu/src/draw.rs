@@ -618,6 +618,7 @@ impl State {
         let dsv = dsv_view
             .as_ref()
             .map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        crate::native_metal::census::pass(0);
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
