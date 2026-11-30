@@ -3,7 +3,7 @@
 //! settled (step 2). The game encodes and counts (`VICTORY_METAL_NATIVE_EXEC`);
 //! `examples/native_list.rs` runs the records under Wine.
 
-use crate::{Binding, IndirectCall, Record};
+use crate::{Binding, BufferCopy, IndirectCall, Record, ValueWrite};
 
 /// `kIRDescriptorHeapBindPoint`, `kIRSamplerHeapBindPoint`,
 /// `kIRArgumentBufferBindPoint` (metal_irconverter_runtime.h).
@@ -22,6 +22,9 @@ pub enum ListOp {
     /// run of them up to the next barrier is clamped by one kernel
     /// (`Cmd::ClampIndirectRun`, #32) at the run's start, into `Env::scratch`.
     DispatchIndirect { pipeline: u32, record: u64, args: u64 },
+    /// A title buffer copy or move, in the list's order (`Cmd::CopyBuffers`,
+    /// #28; consecutive ones go in one record).
+    Copy(BufferCopy),
     /// A UAV barrier.
     Barrier,
 }
@@ -33,7 +36,7 @@ pub enum Refused {
     Record = 0,
     /// An argument buffer in no buffer `locate` knows.
     Unlocated = 1,
-    /// A list with no dispatch.
+    /// A list with no dispatch, copy or value write.
     Empty = 2,
     /// More indirect dispatches than the scratch room holds (or none).
     Scratch = 3,
@@ -69,13 +72,15 @@ pub struct Heaps {
     pub samplers: Option<(u32, u64)>,
 }
 
-/// The records of `ops`, in order. `args` maps an argument buffer's GPU
+/// The records of `ops`, in order, then the list's bottom-of-pipe value
+/// `writes` (`Cmd::WriteValues`, #26) after a barrier. `args` maps an argument buffer's GPU
 /// address, `title` an indirect record's title address, to a buffer id and
 /// offset. Barriers at the start, at the end and doubled are dropped (a
 /// commit orders the work around the list); each run of indirect dispatches
 /// between barriers is clamped at the run's start.
 pub fn records(
     ops: &[ListOp],
+    writes: &[ValueWrite],
     env: Env,
     args: impl Fn(u64) -> Option<(u32, u64)>,
     title: impl Fn(u64) -> Option<(u32, u64)>,
@@ -109,11 +114,21 @@ pub fn records(
             out.push(Record::clamp_indirect_run(env.widest, &calls));
         }
         let mut dests = dests.into_iter();
+        let mut copies = Vec::new();
         for op in segment {
             let (pipeline, at) = match *op {
                 ListOp::Dispatch { pipeline, args: a, .. } | ListOp::DispatchIndirect { pipeline, args: a, .. } => (pipeline, a),
+                ListOp::Copy(c) => {
+                    copies.push(c);
+                    dispatched = true;
+                    continue;
+                }
                 ListOp::Barrier => continue,
             };
+            if !copies.is_empty() {
+                out.push(Record::copy_buffers(&copies));
+                copies.clear();
+            }
             let (buffer, offset) = args(at).ok_or(Refused::Unlocated)?;
             let mut binds = Vec::with_capacity(3);
             for (index, h) in [(HEAP_INDEX, env.heaps.resources), (SAMPLER_INDEX, env.heaps.samplers)] {
@@ -131,6 +146,16 @@ pub fn records(
             });
             dispatched = true;
         }
+        if !copies.is_empty() {
+            out.push(Record::copy_buffers(&copies));
+        }
+    }
+    if !writes.is_empty() {
+        if dispatched {
+            out.push(Record::barrier());
+        }
+        out.push(Record::write_values(writes));
+        dispatched = true;
     }
     if !dispatched {
         return Err(Refused::Empty);
@@ -172,7 +197,7 @@ mod tests {
     #[test]
     fn dispatches_bind_the_top_level_buffer_and_keep_inner_barriers() {
         let ops = [ListOp::Barrier, dispatch(BASE + 64), ListOp::Barrier, ListOp::Barrier, dispatch(BASE + 128), ListOp::Barrier];
-        let r = records(&ops, env(), locate, title).unwrap();
+        let r = records(&ops, &[], env(), locate, title).unwrap();
         let bytes = decoded(&r);
         let cmds: Vec<_> = bytes.iter().map(|b| decode(b).unwrap().0.unwrap()).collect();
         assert_eq!(cmds.len(), 3);
@@ -199,7 +224,7 @@ mod tests {
         let ops = [dispatch(BASE), ind(0x5010), ind(0x5020), ListOp::Barrier, ind(0x5100)];
         let mut e = env();
         e.scratch = Some(Scratch { buffer: 5, offset: 256, len: 48 });
-        let r = records(&ops, e, locate, title).unwrap();
+        let r = records(&ops, &[], e, locate, title).unwrap();
         let bytes = decoded(&r);
         let cmds: Vec<_> = bytes.iter().map(|b| decode(b).unwrap().0.unwrap()).collect();
         let kinds: Vec<_> = cmds
@@ -225,11 +250,34 @@ mod tests {
     }
 
     #[test]
+    fn copies_keep_their_place_and_writes_come_last() {
+        let copy = |len| ListOp::Copy(BufferCopy { src: 1, dst: 2, src_offset: 0, dst_offset: 64, len, overlapping: false });
+        let w = ValueWrite { buffer: 2, bytes: 4, offset: 8, value: 9 };
+        let ops = [copy(4), copy(8), dispatch(BASE), copy(12), ListOp::Barrier, copy(16)];
+        let r = records(&ops, &[w], env(), locate, title).unwrap();
+        let bytes = decoded(&r);
+        let kinds: Vec<_> = bytes
+            .iter()
+            .map(|b| match decode(b).unwrap().0.unwrap() {
+                Cmd::CopyBuffers { copies } => format!("c{}", copies.len()),
+                Cmd::Dispatch { .. } => "d".into(),
+                Cmd::Barrier => "b".into(),
+                Cmd::WriteValues { writes } => format!("w{}", writes.len()),
+                c => format!("{c:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["c2", "d", "c1", "b", "c1", "b", "w1"]);
+        // Copies or writes alone make a list.
+        assert_eq!(records(&[copy(4)], &[], env(), locate, title).unwrap().len(), 1);
+        assert_eq!(records(&[ListOp::Barrier], &[w], env(), locate, title).unwrap().len(), 1);
+    }
+
+    #[test]
     fn unlocated_overfull_and_empty_lists_are_refused() {
         let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE };
-        assert_eq!(records(&[ind(0x10)], env(), locate, title).err(), Some(Refused::Record));
-        assert_eq!(records(&[ind(0x5000), ind(0x5000), ind(0x5000)], env(), locate, title).err(), Some(Refused::Scratch));
-        assert_eq!(records(&[dispatch(0x10)], env(), locate, title).err(), Some(Refused::Unlocated));
-        assert_eq!(records(&[ListOp::Barrier], env(), locate, title).err(), Some(Refused::Empty));
+        assert_eq!(records(&[ind(0x10)], &[], env(), locate, title).err(), Some(Refused::Record));
+        assert_eq!(records(&[ind(0x5000), ind(0x5000), ind(0x5000)], &[], env(), locate, title).err(), Some(Refused::Scratch));
+        assert_eq!(records(&[dispatch(0x10)], &[], env(), locate, title).err(), Some(Refused::Unlocated));
+        assert_eq!(records(&[ListOp::Barrier], &[], env(), locate, title).err(), Some(Refused::Empty));
     }
 }

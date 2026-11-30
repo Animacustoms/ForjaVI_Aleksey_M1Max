@@ -1315,6 +1315,9 @@ pub(crate) struct HostList {
     /// Why the list can't run on the native queue as it stands
     /// (`crate::native_metal::recorder` bits), since the last reset.
     native_blockers: std::sync::atomic::AtomicU32,
+    /// How its native-copied programs write (`recorder::WRITES_*`), for the
+    /// shadow compare.
+    native_kinds: std::sync::atomic::AtomicU32,
     /// The list's native copy since the last reset, while the recorder
     /// runs (#35 step 1).
     native_ops: Mutex<Vec<crate::native_metal::recorder::NativeOp>>,
@@ -1779,6 +1782,7 @@ impl Host {
                 orders: Default::default(),
                 dispatches: Default::default(),
                 native_blockers: Default::default(),
+                native_kinds: Default::default(),
                 native_ops: Default::default(),
                 hoisted: Mutex::default(),
                 clamp_batch: Mutex::new(None),
@@ -2003,6 +2007,21 @@ impl Host {
         } else {
             (self.submissions(by, if title.is_some() { runs } else { &[] }), None)
         };
+        // #35 step 2 (`VICTORY_METAL_SHADOW=1`): a sampled whole submission
+        // saves what it may write, for the native copy to run from after it
+        // (`native_metal::compare`). The one before still to finish is
+        // finished first, and the sampled one takes the waited path
+        // (below), so the title waits for it.
+        let shadow_due = crate::native_metal::compare::on()
+            && runs.iter().all(|l| l.native_blockers() == 0)
+            && runs.iter().any(|l| l.work_counts() != (0, 0) || l.has_native_ops())
+            && crate::native_metal::compare::due();
+        if shadow_due {
+            self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Write);
+        }
+        let mut sample = (shadow_due && !beside.as_ref().is_some_and(unwaited::flights::Beside::running))
+            .then(|| crate::native_metal::compare::take(runs.iter().map(|l| l.shadow_part()).collect()))
+            .flatten();
         let _holding = Holding::enter();
         let mut split_owed = false;
         // mac (`relay`, `VICTORY_LANDER=2`): flights stay in the air while
@@ -2357,6 +2376,7 @@ impl Host {
         // (VIctory-macOS #417, `VICTORY_HEAP_WORKER=1`): their staging space
         // goes back to the worker when the submission has run.
         if let Some(title) = title
+            && sample.is_none()
             && native_boundaries.is_empty()
             && !uploads.as_ref().is_some_and(crate::bindless::Uploads::has_worker)
             && unwaited::may(groups.len(), traced)
@@ -2527,6 +2547,9 @@ impl Host {
         // (The holder's mark back before `finish` gives the lock up.)
         drop(holder);
         self.finish(Some(submitted), runs, Ran { gpu, removed_in, batch, heaps, traced });
+        if let Some(sample) = sample.take() {
+            sample.compare();
+        }
         false
     }
 
@@ -3381,6 +3404,7 @@ impl HostList {
         self.orders.store(0, Ordering::Relaxed);
         self.dispatches.store(0, Ordering::Relaxed);
         self.native_blockers.store(0, Ordering::Relaxed);
+        self.native_kinds.store(0, Ordering::Relaxed);
         self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.own_budget();
         {
@@ -3979,6 +4003,19 @@ impl HostList {
                 || crate::native_metal::resolve_buffer(dst, len).is_none())
         {
             self.block_native(crate::native_metal::recorder::COPY);
+        } else if crate::native_metal::recorder::on()
+            && let Step::Copy(dst, src, len) | Step::Move(dst, src, len) = step
+            && let (Some((s, so)), Some((d, doff))) =
+                (crate::native_metal::resolve_buffer(src, len), crate::native_metal::resolve_buffer(dst, len))
+        {
+            self.native_op(crate::native_metal::recorder::NativeOp::Copy(victory_metal_proto::BufferCopy {
+                src: s,
+                dst: d,
+                src_offset: so,
+                dst_offset: doff,
+                len: len as u64,
+                overlapping: matches!(step, Step::Move(..)),
+            }));
         }
         let mut deferred = self.deferred();
         deferred.copies.push(step);
@@ -4505,6 +4542,10 @@ impl HostList {
 
     /// Records why the list can't go to the native queue whole
     /// (`crate::native_metal::recorder`; nothing unless it is on).
+    pub(crate) fn note_native_kinds(&self, bits: u32) {
+        self.native_kinds.fetch_or(bits, Ordering::Relaxed);
+    }
+
     pub(crate) fn block_native(&self, bits: u32) {
         if crate::native_metal::recorder::on() {
             self.native_blockers.fetch_or(bits, Ordering::Relaxed);
@@ -4524,9 +4565,47 @@ impl HostList {
             let ops = self.native_ops.lock().unwrap_or_else(|e| e.into_inner());
             crate::native_metal::recorder::copy_of(&ops, self.work_counts().1);
             if crate::native_metal::recorder::exec_on() {
-                crate::native_metal::recorder::encode(&ops);
+                let _ = crate::native_metal::recorder::encode(&ops, &self.native_writes().0, true);
             }
         }
+    }
+
+    /// Whether the list's native copy holds anything (recorder on).
+    pub(crate) fn has_native_ops(&self) -> bool {
+        !self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// The list's part of a shadow compare sample (`native_metal::compare`):
+    /// its native records and the title ranges it may write; `None` if it
+    /// is not whole or does not encode.
+    pub(crate) fn shadow_part(&self) -> Option<crate::native_metal::compare::Part> {
+        if self.native_blockers() != 0 {
+            return None;
+        }
+        let ops = self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let records = crate::native_metal::recorder::encode(&ops, &self.native_writes().0, false)?;
+        let deferred = self.deferred();
+        // Programs using title memory write wherever their pointers land, out
+        // of the declared ranges (#35).
+        let mut memory = !deferred.missed.is_empty() || self.memory_writer.load(Ordering::Relaxed);
+        let mut ranges = Vec::new();
+        for step in &deferred.copies {
+            match *step {
+                Step::GpuWrite(_, at, len, _, m) => {
+                    memory |= m;
+                    ranges.push((at, len, 0));
+                }
+                Step::Copy(dst, _, len) | Step::Move(dst, _, len) => ranges.push((dst, len, 1)),
+                _ => {}
+            }
+        }
+        for &(at, what, bytes) in &deferred.writes {
+            if matches!(what, crate::queue::Written::Value(_)) {
+                ranges.push((at, bytes, 2));
+            }
+        }
+        let kinds = self.native_kinds.load(Ordering::Relaxed);
+        Some(crate::native_metal::compare::Part { records, ranges, memory, kinds })
     }
 
     /// The recorder's reasons gathered since the reset.

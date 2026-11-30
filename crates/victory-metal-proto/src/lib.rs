@@ -229,6 +229,11 @@ impl Op {
     }
 }
 
+/// [`Record::make_buffer_lift`]'s reply word while the PE side waits, and
+/// once the Mac side took it to lift the watch.
+pub const LIFT_WAITING: u64 = u64::MAX;
+pub const LIFT_TAKEN: u64 = u64::MAX - 1;
+
 /// A buffer bound to a dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -323,6 +328,11 @@ pub enum Cmd<'a> {
         addr: u64,
         len: u64,
         reply: u64,
+        /// The PE side waits for the answer, and nothing else can write the
+        /// range meanwhile (a fresh commit, before the title has it): the
+        /// Mac side may lift Wine's write watch over it for a moment if
+        /// Metal refuses the range as it is (`victory_metal_host::lift`).
+        lift: bool,
     },
     FreeBuffer {
         id: u32,
@@ -947,6 +957,20 @@ impl Record {
         self.bytes.extend_from_slice(v);
         self
     }
+    /// For tallies: 0 dispatch, 1 indirect dispatch, 2 buffer copies, 3
+    /// value writes, 4 barrier, 5 indirect clamp run; `None` for others.
+    pub fn kind_index(&self) -> Option<usize> {
+        Some(match Op::from_u32(self.op)? {
+            Op::Dispatch => 0,
+            Op::DispatchIndirect => 1,
+            Op::CopyBuffers => 2,
+            Op::WriteValues => 3,
+            Op::Barrier => 4,
+            Op::ClampIndirectRun => 5,
+            _ => return None,
+        })
+    }
+
     /// The record's full size, header and padding included.
     pub fn size(&self) -> usize {
         8 + align8(self.bytes.len())
@@ -977,9 +1001,19 @@ impl Record {
         Record::make_buffer_reply(id, addr, len, 0)
     }
     pub fn make_buffer_reply(id: u32, addr: u64, len: u64, reply: u64) -> Record {
+        Record::make_buffer_with(id, addr, len, reply, false)
+    }
+    /// [`Cmd::MakeBuffer`] with `lift` set: only for a fresh commit the PE
+    /// side waits on. `reply` must hold [`LIFT_WAITING`] when pushed: the
+    /// Mac side lifts only if it takes that word from it ([`LIFT_TAKEN`]),
+    /// and the PE side that stops waiting takes it back (0) first.
+    pub fn make_buffer_lift(id: u32, addr: u64, len: u64, reply: u64) -> Record {
+        Record::make_buffer_with(id, addr, len, reply, true)
+    }
+    fn make_buffer_with(id: u32, addr: u64, len: u64, reply: u64, lift: bool) -> Record {
         Record::new(Op::MakeBuffer)
             .u32(id)
-            .u32(0)
+            .u32(u32::from(lift))
             .u64(addr)
             .u64(len)
             .u64(reply)
@@ -1508,6 +1542,7 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 addr: u64_at(p, 8),
                 len: u64_at(p, 16),
                 reply: u64_at(p, 24),
+                lift: u32_at(p, 4) & 1 != 0,
             })
         }
         Op::FreeBuffer => {
@@ -2031,6 +2066,11 @@ impl Shared {
         }
     }
     /// The first error's text.
+    /// How many times the Mac side failed ([`Shared::error`] keeps the
+    /// first one's text).
+    pub fn errors(&self) -> u32 {
+        self.header().errors.load(Ordering::Acquire)
+    }
     pub fn error(&self) -> Option<String> {
         let h = self.header();
         (h.errors.load(Ordering::Acquire) != 0).then(|| c_text(&h.error))
@@ -2228,7 +2268,7 @@ mod tests {
         s.push(&Record::commit(42), || {});
         s.push(&Record::barrier(), || {});
         s.push(&Record::resident(3, true), || {});
-        s.push(&Record::make_buffer_reply(4, 0x8000, 64, 0x9000), || {});
+        s.push(&Record::make_buffer_lift(4, 0x8000, 64, 0x9000), || {});
         let rp = [
             RootParam {
                 kind: 1,
@@ -2293,6 +2333,7 @@ mod tests {
                         addr: 0x1234_5000,
                         len,
                         reply: 0,
+                        lift: false,
                     },
                 ) => assert_eq!(len, 1 << 20),
                 (1, Cmd::FreeBuffer { id: 9 }) => {}
@@ -2332,6 +2373,7 @@ mod tests {
                         addr: 0x8000,
                         len: 64,
                         reply: 0x9000,
+                        lift: true,
                     },
                 ) => {}
                 (

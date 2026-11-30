@@ -229,6 +229,21 @@ pub fn section_dropped(key: usize) {
     }
 }
 
+/// A buffer's GPU address from its reply word: 0 until the Mac side
+/// answers (and while a lift's handshake words are there).
+fn answer(g: &u64) -> u64 {
+    // SAFETY: the Mac side writes the word once (after the handshake).
+    let v = unsafe { std::ptr::read_volatile(g) };
+    if v >= victory_metal_proto::LIFT_TAKEN { 0 } else { v }
+}
+
+/// `VICTORY_METAL_LIFT=1` (off by default): commits over Wine's write-watched
+/// memory wait for their buffer, made with the watch lifted for a moment.
+fn lift_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_LIFT"))
+}
+
 /// The title committed `[at, at + len)` of private memory (read-write,
 /// whole 64 KiB pages): a buffer over it, replacing those over earlier
 /// commits it overlaps (which may have been decommitted in between: a
@@ -256,10 +271,41 @@ pub fn private_committed(at: usize, len: usize) {
             s.gpu.remove(&old);
         }
     }
-    s.client.push(&Record::make_buffer_reply(
-        id, at as u64, len as u64, reply_at,
-    ));
-    s.client.push(&Record::resident(id, true));
+    if lift_on() {
+        // The range is fresh and the title does not have it yet: the Mac
+        // side may lift Wine's write watch over it for a moment (#35), while
+        // we wait.
+        // SAFETY: our own box, 8-aligned, alive in `s.gpu` below (a `Box`
+        // keeps its address when moved).
+        let word = unsafe { &*(reply_at as *const std::sync::atomic::AtomicU64) };
+        word.store(victory_metal_proto::LIFT_WAITING, std::sync::atomic::Ordering::Release);
+        s.client.push(&Record::make_buffer_lift(id, at as u64, len as u64, reply_at));
+        s.client.push(&Record::resident(id, true));
+        let fence = s.client.commit();
+        let waited = s.client.wait(fence, WAIT);
+        // Not answered in time: take the word back so the Mac side won't
+        // lift once the title has the range; if it already took it, it is
+        // lifting now, and the answer comes soon.
+        if waited.is_err()
+            && word
+                .compare_exchange(
+                    victory_metal_proto::LIFT_WAITING,
+                    0,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+        {
+            let fence = s.client.commit();
+            let _ = s.client.wait(fence, WAIT);
+        }
+        if let Err(e) = waited {
+            tracing::warn!("native Metal: a private commit's buffer was not answered in time: {e}");
+        }
+    } else {
+        s.client.push(&Record::make_buffer_reply(id, at as u64, len as u64, reply_at));
+        s.client.push(&Record::resident(id, true));
+    }
     s.gpu.insert(id, reply);
     let (regions, bytes) = s.registry.region_counts();
     if regions.is_power_of_two() {
@@ -335,11 +381,7 @@ pub(crate) fn resolve(at: usize, len: usize) -> Option<(Resolved, u64)> {
         }
     };
     let read = |s: &State| {
-        s.gpu.get(&r.buffer).map_or(0, |g| {
-            // SAFETY: the Mac side writes the answer once, before the
-            // commit after it completes.
-            unsafe { std::ptr::read_volatile(&**g) }
-        })
+        s.gpu.get(&r.buffer).map_or(0, |g| answer(g))
     };
     let mut gpu = read(&s);
     if gpu == 0 {
@@ -425,12 +467,15 @@ pub(crate) fn pipeline_made(key: usize) -> bool {
 }
 
 /// The canonical buffer and offset of title range `[at, at + len)`, if one
-/// buffer holds all of it (`Registry::resolve`).
+/// buffer holds all of it (`Registry::resolve`) and Metal made it: a buffer
+/// whose GPU address is 0 (refused, as over write-watched pages, or not
+/// answered yet) is none, since native work through it lands nowhere. Never
+/// waits.
 pub(crate) fn resolve_buffer(at: usize, len: usize) -> Option<(u32, u64)> {
-    state()?
-        .registry
-        .resolve(at, len)
-        .map(|r| (r.buffer, r.offset))
+    let s = state()?;
+    let r = s.registry.resolve(at, len)?;
+    let gpu = s.gpu.get(&r.buffer).map_or(0, |g| answer(g));
+    (gpu != 0).then_some((r.buffer, r.offset))
 }
 
 /// Bottom-of-pipe value writes `(address, what, bytes)` (`HostList`'s
@@ -1750,7 +1795,8 @@ pub(crate) mod census {
             );
             let (with, zero, part, past, typed) = super::mirror::counts();
             tracing::info!(
-                "native Metal mirror heaps: {with} entries written with a buffer address ({part} of views showing part of their buffer, {typed} of typed views), {zero} as zero ({past} views running past their buffer)"
+                "native Metal mirror heaps: {with} entries written with a buffer address ({part} of views showing part of their buffer, {typed} of typed views), {zero} as zero ({past} views running past their buffer; {})",
+                super::mirror::zero_counts()
             );
             let t = super::mirror::texture_counts();
             tracing::info!(
@@ -1826,7 +1872,25 @@ pub(crate) mod recorder {
     /// A pass of VIctory's own that the native side has no copy of (the
     /// ambient estimate, `crate::ambient`).
     pub(crate) const OWN: u32 = 1 << 8;
-    const REASONS: usize = 9;
+    /// A stage reading or writing a buffer with a format: its typed view's
+    /// texture is not in the mirror (raw and structured reads go through the
+    /// entry's GPU address, typed views' too).
+    pub(crate) const FORMAT: u32 = 1 << 9;
+
+    /// How a list's programs write: heap UAVs, root UAVs, title memory
+    /// (`crate::memory`), with write marks, any stage reading title memory.
+    pub(crate) const WRITES_HEAP: u32 = 1 << 0;
+    pub(crate) const WRITES_ROOT: u32 = 1 << 1;
+    pub(crate) const WRITES_MEMORY: u32 = 1 << 2;
+    pub(crate) const WRITES_MARKS: u32 = 1 << 3;
+    pub(crate) const WRITES_READS_MEMORY: u32 = 1 << 4;
+
+    pub(crate) fn writes_text(bits: u32) -> String {
+        let names = ["heap UAVs", "root UAVs", "title memory", "write marks", "reads title memory"];
+        let v: Vec<&str> = names.iter().enumerate().filter(|&(i, _)| bits & 1 << i != 0).map(|(_, n)| *n).collect();
+        if v.is_empty() { "nothing marked".into() } else { v.join(", ") }
+    }
+    const REASONS: usize = 10;
     const NAMES: [&str; REASONS] = [
         "pipeline",
         "render targets",
@@ -1837,6 +1901,7 @@ pub(crate) mod recorder {
         "UAV clears",
         "root arguments",
         "VIctory's own passes",
+        "format reads",
     ];
 
     /// One command of a list's native copy, in the list's order (#35, step
@@ -1849,6 +1914,8 @@ pub(crate) mod recorder {
         /// An indirect dispatch: pipeline, the record's title address, the
         /// argument buffer.
         DispatchIndirect { pipeline: Option<u32>, record: u64, args: Option<u64> },
+        /// A title buffer copy or move, both ranges in the registry.
+        Copy(victory_metal_proto::BufferCopy),
         /// A title barrier (ends a run of indirect clamps).
         Barrier,
     }
@@ -1902,8 +1969,18 @@ pub(crate) mod recorder {
     /// pipeline or argument buffer; indirect dispatches in the lists tried.
     static ENCODED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-    /// Encodes a whole list's native copy (`exec_on`).
-    pub(crate) fn encode(ops: &[NativeOp]) {
+    /// Encodes a whole list's native copy (`exec_on`): its records, counted
+    /// when `count`.
+    pub(crate) fn encode(
+        ops: &[NativeOp],
+        writes: &[victory_metal_proto::ValueWrite],
+        count: bool,
+    ) -> Option<Vec<victory_metal_proto::Record>> {
+        let add = |i: usize, n: u64| {
+            if count {
+                ENCODED[i].fetch_add(n, Relaxed);
+            }
+        };
         use victory_metal_proto::native::{Env, ListOp, Refused, records};
         let mut list = Vec::with_capacity(ops.len());
         for op in ops {
@@ -1912,16 +1989,17 @@ pub(crate) mod recorder {
                     ListOp::Dispatch { pipeline, groups, args }
                 }
                 NativeOp::Dispatch { .. } => {
-                    ENCODED[6].fetch_add(1, Relaxed);
-                    return;
+                    add(6, 1);
+                    return None;
                 }
                 NativeOp::DispatchIndirect { pipeline: Some(pipeline), record, args: Some(args) } => {
                     ListOp::DispatchIndirect { pipeline, record, args }
                 }
                 NativeOp::DispatchIndirect { .. } => {
-                    ENCODED[6].fetch_add(1, Relaxed);
-                    return;
+                    add(6, 1);
+                    return None;
                 }
+                NativeOp::Copy(c) => ListOp::Copy(c),
                 NativeOp::Barrier => ListOp::Barrier,
             });
         }
@@ -1931,14 +2009,13 @@ pub(crate) mod recorder {
             widest: crate::indirect::widest(),
             ..Env::default()
         };
-        if indirect > 0 {
-            ENCODED[7].fetch_add(indirect, Relaxed);
-        }
-        match records(&list, env, super::args::locate, super::locate_title) {
+        add(7, indirect);
+        match records(&list, writes, env, super::args::locate, super::locate_title) {
             Ok(r) => {
-                ENCODED[0].fetch_add(1, Relaxed);
-                ENCODED[1].fetch_add(r.len() as u64, Relaxed);
-                ENCODED[2].fetch_add(r.iter().map(|r| r.size() as u64).sum(), Relaxed);
+                add(0, 1);
+                add(1, r.len() as u64);
+                add(2, r.iter().map(|r| r.size() as u64).sum());
+                Some(r)
             }
             Err(why) => {
                 let i = match why {
@@ -1946,7 +2023,8 @@ pub(crate) mod recorder {
                     Refused::Unlocated => 4,
                     Refused::Empty => 5,
                 };
-                ENCODED[i].fetch_add(1, Relaxed);
+                add(i, 1);
+                None
             }
         }
     }
@@ -1965,7 +2043,14 @@ pub(crate) mod recorder {
     static BIND_REASONS: [[AtomicU64; REASONS]; 2] = [const { [const { AtomicU64::new(0) }; REASONS] }; 2];
 
     /// A draw or dispatch (`compute`) of host pipeline `key` in `list`.
-    pub(crate) fn bind(list: &crate::host::HostList, key: usize, compute: bool, targets: bool, textures: bool) {
+    pub(crate) fn bind(
+        list: &crate::host::HostList,
+        key: usize,
+        compute: bool,
+        targets: bool,
+        textures: bool,
+        format: bool,
+    ) {
         let mut bits = 0;
         if super::pipeline_answer(key) != Some(1) {
             bits |= PIPELINE;
@@ -1975,6 +2060,9 @@ pub(crate) mod recorder {
         }
         if textures {
             bits |= TEXTURES;
+        }
+        if format {
+            bits |= FORMAT;
         }
         let c = usize::from(compute);
         BINDS[c][0].fetch_add(1, Relaxed);
@@ -2047,9 +2135,10 @@ pub(crate) mod recorder {
         let line = |c: usize| {
             let b = load(&BINDS[c]);
             let r = load(&BIND_REASONS[c]);
-            let by = NAMES[..3]
+            let by = NAMES
                 .iter()
                 .enumerate()
+                .filter(|&(i, _)| i < 3 || 1 << i == FORMAT)
                 .map(|(i, n)| format!("{n} {}", r[i]))
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -2061,10 +2150,13 @@ pub(crate) mod recorder {
             "native Metal list copies: {} whole lists, {} with every dispatch copied, {} with every dispatch's pipeline and arguments; {} native ops; dispatches without a pipeline id {}, without an argument buffer {}",
             c[0], c[1], c[2], c[3], c[4], c[5]
         );
+        if super::compare::on() {
+            super::compare::report();
+        }
         if exec_on() {
             let e = load(&ENCODED);
             tracing::info!(
-                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect record outside the registry, {} argument buffer outside the ring, {} no dispatch, {} a dispatch with no pipeline or arguments; {} indirect dispatches clamped in runs",
+                "native Metal execution (encode only, nothing pushed): {} whole lists encoded as {} records ({} bytes); refused: {} indirect record outside the registry, {} argument buffer outside the ring, {} no dispatch, copy or write, {} a dispatch with no pipeline or arguments; {} indirect dispatches clamped in runs",
                 e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]
             );
         }
@@ -2338,9 +2430,18 @@ pub(crate) mod mirror {
     /// The `{gpuVA, 0, byte length}` entry of a raw or structured buffer
     /// view the registry resolves; `None` for anything else.
     fn entry(view: &View) -> Option<[u64; 3]> {
-        let buffer = |at: u64, len: u64| {
-            let (_, gpu) = super::resolve(at as usize, len.max(1) as usize)?;
-            Some([gpu, 0, len])
+        let unordered_view = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+        let buffer = |at: u64, len: u64| match super::resolve(at as usize, len.max(1) as usize) {
+            Some((_, gpu)) => {
+                if unordered_view {
+                    keep_uav(at as usize, len as usize);
+                }
+                Some([gpu, 0, len])
+            }
+            None => {
+                zero(unordered_view, Zero::Unresolved, Some((at as usize, len as usize)));
+                None
+            }
         };
         // A view of the buffer at `at` (`len` bytes): the part it shows,
         // the title range the host's views read too
@@ -2357,6 +2458,7 @@ pub(crate) mod mirror {
             let (start, bytes) = crate::descriptor::host::buffer_range(view)?;
             if start < at || start.checked_add(bytes)? > at.saturating_add(len) {
                 VIEWS_PAST_END.fetch_add(1, Relaxed);
+                zero(unordered_view, Zero::PastEnd, Some((at as usize, len as usize)));
                 return None;
             }
             if start != at || bytes != len {
@@ -2383,9 +2485,13 @@ pub(crate) mod mirror {
                 }
                 if crate::resource::texture_desc(this).is_some() {
                     TEXTURE_VIEWS[TextureWhy::NoHost as usize].fetch_add(1, Relaxed);
+                    zero(unordered, Zero::None, None);
                     return None;
                 }
-                let (data, len) = crate::resource::buffer_bytes(this)?;
+                let Some((data, len)) = crate::resource::buffer_bytes(this) else {
+                    zero(unordered, Zero::None, None);
+                    return None;
+                };
                 part(
                     data as u64,
                     len,
@@ -2399,8 +2505,100 @@ pub(crate) mod mirror {
                 // `Unordered` (`descriptor::host` reads it the same way).
                 part(at, len, !super::census::raw_or_structured(desc, *unordered))
             }
-            _ => None,
+            View::Unordered(..) => {
+                zero(true, Zero::None, None);
+                None
+            }
+            _ => {
+                zero(false, Zero::None, None);
+                None
+            }
         }
+    }
+
+    /// Why a view's entry is written as zero (shadow compare, #35).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Zero {
+        /// No view (cleared), a texture view the texture path left out, or
+        /// no buffer behind it.
+        None = 0,
+        /// A view past its buffer's end.
+        PastEnd = 1,
+        /// Memory with no buffer address (outside the registry, or not made).
+        Unresolved = 2,
+    }
+    const ZEROS: usize = 3;
+    const ZERO_NAMES: [&str; ZEROS] = ["none", "past the end", "no buffer address"];
+
+    /// Zero entries by reason: of SRVs, of UAVs.
+    static ZERO_BY: [[AtomicU64; ZEROS]; 2] = [const { [const { AtomicU64::new(0) }; ZEROS] }; 2];
+
+    /// Title ranges of UAVs written as zero for a reason other than none
+    /// (start, bytes, reason), the latest few: a shadow compare names the
+    /// one under a byte native left alone.
+    static ZERO_UAVS: std::sync::Mutex<std::collections::VecDeque<(usize, usize, Zero)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    const ZERO_UAVS_KEPT: usize = 8192;
+
+    /// Title ranges of UAVs written with a buffer address, the latest few:
+    /// a shadow compare names those at or nearest a byte native left alone.
+    static UAVS: std::sync::Mutex<std::collections::VecDeque<(usize, usize)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    /// Pushes `item` on the bounded list unless it is there.
+    fn keep<T: PartialEq>(list: &std::sync::Mutex<std::collections::VecDeque<T>>, item: T) {
+        let mut l = list.lock().unwrap_or_else(|e| e.into_inner());
+        if !l.contains(&item) {
+            if l.len() == ZERO_UAVS_KEPT {
+                l.pop_front();
+            }
+            l.push_back(item);
+        }
+    }
+
+    fn keep_uav(at: usize, len: usize) {
+        keep(&UAVS, (at, len));
+    }
+
+    /// The UAVs with an address covering `at` (start, bytes); with none, the
+    /// nearest one ending at or below it and the nearest starting above it.
+    pub(crate) fn uavs_near(at: usize) -> (Vec<(usize, usize)>, Option<(usize, usize)>, Option<(usize, usize)>) {
+        let u = UAVS.lock().unwrap_or_else(|e| e.into_inner());
+        let end = |x: &&(usize, usize)| x.0.saturating_add(x.1);
+        let over: Vec<_> = u.iter().filter(|x| x.0 <= at && at < end(x)).copied().collect();
+        let below = u.iter().filter(|x| end(x) <= at).max_by_key(|x| end(x)).copied();
+        let above = u.iter().filter(|x| x.0 > at).min_by_key(|x| x.0).copied();
+        (over, below, above)
+    }
+
+    /// The zeroed UAVs covering title address `at` (start, bytes, reason).
+    pub(crate) fn zero_uavs_at(at: usize) -> Vec<(usize, usize, Zero)> {
+        let z = ZERO_UAVS.lock().unwrap_or_else(|e| e.into_inner());
+        z.iter().filter(|z| z.0 <= at && at < z.0.saturating_add(z.1)).copied().collect()
+    }
+
+    /// Counts one zero entry of an SRV or UAV, and keeps a UAV's range.
+    fn zero(unordered: bool, why: Zero, range: Option<(usize, usize)>) {
+        ZERO_BY[usize::from(unordered)][why as usize].fetch_add(1, Relaxed);
+        if unordered && why != Zero::None && let Some((at, len)) = range {
+            keep(&ZERO_UAVS, (at, len, why));
+        }
+    }
+
+    /// The zero entries by reason, for the census line.
+    pub(crate) fn zero_counts() -> String {
+        (0..2)
+            .map(|u| {
+                let by = ZERO_NAMES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| format!("{n} {}", ZERO_BY[u][i].load(Relaxed)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}: {by}", ["SRVs", "UAVs"][u])
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Buffer views whose range runs past their buffer (written as zero),
@@ -2861,8 +3059,7 @@ fn run_of(at: usize) -> Option<(usize, usize, u64)> {
     let (start, len) = s.registry.run(at)?;
     let r = s.registry.resolve(start, len)?;
     let gpu = s.gpu.get(&r.buffer).map_or(0, |g| {
-        // SAFETY: the Mac side writes the answer once.
-        unsafe { std::ptr::read_volatile(&**g) }
+        answer(g)
     });
     (gpu != 0).then_some((start, len, gpu + r.offset))
 }
@@ -2948,8 +3145,7 @@ pub(crate) fn runs_over(
                 let to = (start + len).max(next + 1);
                 let gpu = s.registry.resolve(start, len).map_or(0, |r| {
                     s.gpu.get(&r.buffer).map_or(0, |g| {
-                        // SAFETY: the Mac side writes the answer once.
-                        let gpu = unsafe { std::ptr::read_volatile(&**g) };
+                        let gpu = answer(g);
                         if gpu == 0 { 0 } else { gpu + r.offset }
                     })
                 });
@@ -2978,8 +3174,7 @@ fn resolve_now(at: usize, len: usize) -> Option<u64> {
     let s = state()?;
     let r = s.registry.resolve(at, len)?;
     let gpu = s.gpu.get(&r.buffer).map_or(0, |g| {
-        // SAFETY: the Mac side writes the answer once.
-        unsafe { std::ptr::read_volatile(&**g) }
+        answer(g)
     });
     (gpu != 0).then_some(gpu + r.offset)
 }
@@ -3855,5 +4050,339 @@ mod pass_plan_tests {
         assert_eq!(plan(&[("rt", 1), ("clear", 1), ("dispatch", 0), ("draw", 0)]), [1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
         // Setting the same targets again changes nothing; a clear left at close is a pass.
         assert_eq!(plan(&[("rt", 1), ("draw", 0), ("rt", 1), ("draw", 0), ("clear", 4)]), [1, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1]);
+    }
+}
+
+/// The shadow compare (#35 step 2, `VICTORY_METAL_SHADOW=1` with
+/// `VICTORY_METAL_NATIVE_EXEC=1`): for one sampled submission in
+/// `VICTORY_METAL_SHADOW_EVERY` (200) that the title waits for, the
+/// native copy runs from the same memory as D3D12 did and its result is
+/// compared with D3D12's, word for word. The title is left with D3D12's
+/// result.
+///
+/// The ranges the submission may write (shader writes, title copies'
+/// destinations, value writes) are saved before it is prepared. Once its
+/// copy-back and value writes are done, D3D12's result `r` is read; the
+/// saved bytes go back, the native records run,
+/// the result is compared with `r`, and `r` goes back. A title thread
+/// writing one of the ranges in those few milliseconds would lose its write
+/// (and show as a difference): hence rare, waited-only and off by default.
+pub(crate) mod compare {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use victory_metal_proto::Record;
+
+    /// Bytes a sample may save at most.
+    const MOST: usize = 16 << 20;
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| super::recorder::exec_on() && crate::switch::on("VICTORY_METAL_SHADOW"))
+    }
+
+    fn every() -> u64 {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("VICTORY_METAL_SHADOW_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(200)
+        })
+    }
+
+    /// Submissions seen whole; samples taken; skipped: not every list
+    /// whole or encoded, a list reading title memory with no copy, a range
+    /// outside the registry, too many bytes, left unwaited; samples that
+    /// matched, that differed; bytes compared, bytes that differed; native
+    /// runs that failed.
+    static C: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+
+    /// Copies `len` bytes of title memory at `at` out. Raw copies, not
+    /// slices: the title and the GPU may write the range, so no reference
+    /// to it is held.
+    fn read(at: usize, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        // SAFETY: the range lies in one registry buffer (`take` checked
+        // it): committed title memory, not unmapped while a submission runs;
+        // `out` is our own allocation of `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len) };
+        out
+    }
+
+    /// Copies `bytes` into title memory at `at` (see [`read`]).
+    fn put(at: usize, bytes: &[u8]) {
+        // SAFETY: as for `read`; the range is the one `bytes` was read from.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    }
+
+    /// One list's part of a sample: its native records and the ranges it
+    /// may write (title address, bytes).
+    pub(crate) struct Part {
+        pub(crate) records: Vec<Record>,
+        /// Address, bytes, kind (0 shader write, 1 title copy, 2 value write).
+        pub(crate) ranges: Vec<(usize, usize, u8)>,
+        /// Its programs read title memory with no copy (`crate::memory`).
+        pub(crate) memory: bool,
+        /// How its programs write (`recorder::WRITES_*`).
+        pub(crate) kinds: u32,
+    }
+
+    /// A submission's ranges as they were before it was prepared, and the
+    /// records to run.
+    pub(crate) struct Sample {
+        records: Vec<Record>,
+        saved: Vec<(usize, Vec<u8>)>,
+        /// The ranges by kind, to name what differs.
+        kinds: Vec<(usize, usize, u8)>,
+        /// Records: dispatches, indirect dispatches, copy records, value
+        /// write records, barriers, clamp runs.
+        made: [u32; 6],
+        compared: bool,
+        /// How the programs write (`recorder::WRITES_*`), of every list.
+        writes: u32,
+        /// Mirror entries written so far when the sample was taken: those
+        /// written before the compare runs may change what native reads.
+        mirror_at: u64,
+    }
+
+    impl Drop for Sample {
+        /// Not compared: the submission was left to the GPU unwaited, or
+        /// ended early.
+        fn drop(&mut self) {
+            if !self.compared {
+                C[6].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Whether this submission (of whole lists) is sampled: the counter is
+    /// moved only for whole submissions.
+    pub(crate) fn due() -> bool {
+        on() && SEEN.fetch_add(1, Relaxed) % every() == 0
+    }
+
+    /// Takes the sample from the lists' parts (`None` from one: not whole,
+    /// or it did not encode).
+    pub(crate) fn take(parts: Vec<Option<Part>>) -> Option<Sample> {
+        C[0].fetch_add(1, Relaxed);
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<Part>>>() else {
+            C[2].fetch_add(1, Relaxed);
+            return None;
+        };
+        if parts.iter().any(|p| p.memory) {
+            C[3].fetch_add(1, Relaxed);
+            return None;
+        }
+        let kinds: Vec<(usize, usize, u8)> = parts.iter().flat_map(|p| p.ranges.iter().copied()).collect();
+        let merged = merge(kinds.iter().map(|r| (r.0, r.1)).collect());
+        if merged.iter().map(|r| r.1).sum::<usize>() > MOST {
+            C[5].fetch_add(1, Relaxed);
+            return None;
+        }
+        // `resolve` has no address for a buffer Metal refused (a read-only
+        // page in its section, say): the native run cannot write it.
+        if merged.iter().any(|&(at, len)| super::resolve(at, len).is_none()) {
+            C[4].fetch_add(1, Relaxed);
+            return None;
+        }
+        let saved = merged.into_iter().map(|(at, len)| (at, read(at, len))).collect();
+        C[1].fetch_add(1, Relaxed);
+        let writes = parts.iter().fold(0, |w, p| w | p.kinds);
+        let records: Vec<Record> = parts.into_iter().flat_map(|p| p.records).collect();
+        let mut made = [0u32; 6];
+        for r in &records {
+            if let Some(i) = r.kind_index() {
+                made[i] += 1;
+            }
+        }
+        let mirror_at = {
+            let (w, z, ..) = super::mirror::counts();
+            w + z
+        };
+        Some(Sample { records, saved, kinds, made, compared: false, writes, mirror_at })
+    }
+
+    impl Sample {
+        /// After the submission's copy-back and value writes (the title
+        /// still waits for it).
+        pub(crate) fn compare(mut self) {
+            self.compared = true;
+            let d3d12: Vec<Vec<u8>> = self.saved.iter().map(|(at, b)| read(*at, b.len())).collect();
+            for (at, b) in &self.saved {
+                put(*at, b);
+            }
+            let ran = {
+                let Some(mut s) = super::state() else {
+                    // Put D3D12's result back and give up.
+                    for ((at, _), r) in self.saved.iter().zip(&d3d12) {
+                        put(*at, r);
+                    }
+                    C[11].fetch_add(1, Relaxed);
+                    return;
+                };
+                // The Mac side keeps its first error: only a new one is this
+                // run's.
+                let before = s.client.shared().errors();
+                // No `AfterD3D`: D3D12 has run this submission (its finish is
+                // done), and D3DMetal's latest signal may be work of another
+                // queue that waits for what this submission writes, after
+                // the compare (run 162: both waited 10 s).
+                for r in &self.records {
+                    s.client.push(r);
+                }
+                let fence = s.client.commit();
+                let waited = s.client.wait(fence, super::WAIT);
+                let after = s.client.shared().errors();
+                match waited {
+                    Err(e) => Err(e),
+                    Ok(()) if after != before => Err(format!(
+                        "{} new Mac-side errors (the first ever: {})",
+                        after - before,
+                        s.client.shared().error().unwrap_or_default()
+                    )),
+                    Ok(()) => Ok(()),
+                }
+            };
+            let mirror_meanwhile = {
+                let (w, z, ..) = super::mirror::counts();
+                (w + z).saturating_sub(self.mirror_at)
+            };
+            let (mut compared, mut differed) = (0u64, 0u64);
+            // Bytes D3D12 changed, native changed, and D3D12 changed but
+            // native left as before.
+            let (mut by_d3d12, mut by_native, mut untouched) = (0u64, 0u64, 0u64);
+            let mut first = None;
+            // Differing bytes by kind of range.
+            let mut by = [0u64; 3];
+            for ((at, before), r) in self.saved.iter().zip(&d3d12) {
+                let now = read(*at, r.len());
+                compared += r.len() as u64;
+                for i in 0..r.len() {
+                    let native = now[i];
+                    by_d3d12 += u64::from(r[i] != before[i]);
+                    by_native += u64::from(native != before[i]);
+                    untouched += u64::from(r[i] != before[i] && native == before[i]);
+                    if ran.is_ok() && native != r[i] {
+                        differed += 1;
+                        let a = at + i;
+                        for &(k_at, k_len, k) in &self.kinds {
+                            if (k_at..k_at + k_len).contains(&a) {
+                                by[k as usize] += 1;
+                            }
+                        }
+                        first.get_or_insert((at + i, before[i], r[i], native));
+                    }
+                }
+                put(*at, r);
+            }
+            C[9].fetch_add(compared, Relaxed);
+            match ran {
+                Err(e) => {
+                    C[11].fetch_add(1, Relaxed);
+                    tracing::warn!("native Metal shadow compare: the native run failed: {e}");
+                }
+                Ok(()) if differed == 0 => {
+                    C[7].fetch_add(1, Relaxed);
+                }
+                Ok(()) => {
+                    C[8].fetch_add(1, Relaxed);
+                    C[10].fetch_add(differed, Relaxed);
+                    if let Some((at, _, _, _)) = first
+                        && C[8].load(Relaxed) <= 3
+                    {
+                        probe(at & !7);
+                    }
+                    if let Some((at, before, d3d12, native)) = first
+                        && C[8].load(Relaxed) <= 16
+                    {
+                        let in_kind: Vec<_> = self.kinds.iter().filter(|k| (k.0..k.0 + k.1).contains(&at)).map(|k| (k.2, k.0, k.1)).collect();
+                        let zeroed = super::mirror::zero_uavs_at(at);
+                        let (over, below, above) = super::mirror::uavs_near(at);
+                        tracing::warn!(
+                            "native Metal shadow compare: {differed} of {compared} bytes differ (in shader writes {}, title copies {}, value writes {}); programs write through: {}; bytes changed by D3D12 {by_d3d12}, by native {by_native}, by D3D12 but left by native {untouched}; mirror entries written since the sample {mirror_meanwhile}; first at {at:#x}: before {before:#04x}, D3D12 {d3d12:#04x}, native {native:#04x}, in ranges (kind, at, bytes) {in_kind:x?}, under UAVs written as zero {zeroed:x?}; mirror UAVs with an address over it (at, bytes) {over:x?}, else nearest below {below:x?} and above {above:x?}; records: {} dispatches, {} indirect, {} copies, {} value writes, {} barriers, {} clamp runs",
+                            by[0], by[1], by[2], super::recorder::writes_text(self.writes), self.made[0], self.made[1], self.made[2], self.made[3], self.made[4], self.made[5]
+                        );
+                    }
+                }
+            }
+            report();
+        }
+    }
+
+    /// Where a native write to title address `at` lands: an 8-byte value
+    /// write through the registry's buffer, then through a buffer made now
+    /// over the 16 KiB around it; each read back (the word is put back
+    /// after). Tells a buffer still over pages the title gave up from one
+    /// that writes nothing.
+    fn probe(at: usize) {
+        let Some((r, _)) = super::resolve(at, 8) else {
+            tracing::warn!("native Metal shadow probe at {at:#x}: no registry buffer");
+            return;
+        };
+        let Some(mut s) = super::state() else { return };
+        // SAFETY: inside a registry buffer: committed title memory, 8-aligned.
+        let word = unsafe { &*(at as *const std::sync::atomic::AtomicU64) };
+        let old = word.load(Relaxed);
+        let push = |s: &mut std::sync::MutexGuard<'_, super::State>, buffer: u32, offset: u64, value: u64| {
+            s.client.push(&Record::write_values(&[victory_metal_proto::ValueWrite { buffer, bytes: 8, offset, value }]));
+            let f = s.client.commit();
+            let _ = s.client.wait(f, super::WAIT);
+            word.load(Relaxed)
+        };
+        let via_registry = push(&mut s, r.buffer, r.offset, 0x5eed_0001);
+        word.store(old, Relaxed);
+        // A buffer of our own over the page now.
+        let base = at & !0x3fff;
+        let id = 0xfff0_0000u32;
+        let reply = Box::new(0u64);
+        s.client.push(&Record::make_buffer_reply(id, base as u64, 0x4000, &*reply as *const u64 as u64));
+        let f = s.client.commit();
+        let _ = s.client.wait(f, super::WAIT);
+        // SAFETY: written by the Mac side before the commit completed.
+        let made = unsafe { std::ptr::read_volatile(&*reply) } != 0;
+        let via_new = if made { push(&mut s, id, (at - base) as u64, 0x5eed_0002) } else { 0 };
+        word.store(old, Relaxed);
+        s.client.push(&Record::free_buffer(id));
+        let f = s.client.commit();
+        let _ = s.client.wait(f, super::WAIT);
+        tracing::warn!(
+            "native Metal shadow probe at {at:#x} (buffer {} offset {:#x}): through the registry's buffer reads {via_registry:#x}, through a new one {} (want 0x5eed0001, 0x5eed0002)",
+            r.buffer,
+            r.offset,
+            if made { format!("{via_new:#x}") } else { "not made".into() }
+        );
+    }
+
+    /// Ranges (address, bytes) sorted, empty ones dropped, overlapping or
+    /// touching ones joined.
+    fn merge(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        ranges.retain(|r| r.1 > 0);
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (at, len) in ranges {
+            match merged.last_mut() {
+                Some((a, l)) if at <= *a + *l => *l = (*l).max(at + len - *a),
+                _ => merged.push((at, len)),
+            }
+        }
+        merged
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ranges_are_joined_once() {
+        assert_eq!(
+            merge(vec![(100, 10), (0, 0), (50, 60), (200, 8), (208, 4), (300, 1), (300, 4)]),
+            [(50, 60), (200, 12), (300, 4)]
+        );
+    }
+
+    pub(crate) fn report() {
+        let c = C.each_ref().map(|c| c.load(Relaxed));
+        tracing::info!(
+            "native Metal shadow compare: {} samples of {} whole submissions tried; skipped {} not whole or not encoded, {} reading title memory with no copy, {} a range outside the registry or in a buffer Metal refused, {} too big, {} unwaited; {} matched, {} differed ({} of {} bytes); {} native runs failed",
+            c[1], c[0], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[10], c[9], c[11]
+        );
     }
 }

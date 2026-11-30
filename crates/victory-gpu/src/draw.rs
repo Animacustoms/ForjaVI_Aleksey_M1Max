@@ -870,7 +870,21 @@ impl State {
                 })
             });
             let targets = !compute && (!self.targets.is_empty() || self.depth != 0);
-            crate::native_metal::recorder::bind(list, p.pso.as_raw() as usize, compute, targets, textures);
+            let format = p.stages.iter().any(|s| s.translated().format);
+            {
+                use crate::native_metal::recorder::*;
+                let mut kinds = 0;
+                for s in &p.stages {
+                    let h = &s.translated().host;
+                    kinds |= if h.heap_writes { WRITES_HEAP } else { 0 }
+                        | if h.root_uavs.is_empty() { 0 } else { WRITES_ROOT }
+                        | if h.memory_writes { WRITES_MEMORY } else { 0 }
+                        | if h.view_marks { WRITES_MARKS } else { 0 }
+                        | if s.memory.is_some() { WRITES_READS_MEMORY } else { 0 };
+                }
+                list.note_native_kinds(kinds);
+            }
+            crate::native_metal::recorder::bind(list, p.pso.as_raw() as usize, compute, targets, textures, format);
         }
         self.pass_plan.work(compute, !compute && p.native_raster.is_none() && crate::native_metal::pipelines_on());
         // The native backend's top-level argument buffer, filled beside the
@@ -5257,6 +5271,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::pipeline::Translated {
                 host: host_shader,
                 used: used_entries,
+                format: false,
             },
         );
         let hp = HostPipeline::new(&[shader], None).expect("compute host pipeline");

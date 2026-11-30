@@ -14,6 +14,8 @@ pub mod identity;
 #[cfg(target_os = "macos")]
 pub mod indirect;
 #[cfg(target_os = "macos")]
+pub mod lift;
+#[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 pub mod msc;

@@ -5,7 +5,8 @@
 //! encodes) and run natively over title memory (NoCopy): a dispatch, a
 //! barrier, then two indirect dispatches of the title's records clamped on
 //! the GPU (one of 1 group reading what the first wrote, one of 0 groups
-//! that must write nothing).
+//! that must write nothing), then a copy of the first's output and a
+//! bottom-of-pipe value write.
 //!   native_list.exe <smoke.dxil>   (a Windows path)
 //! Built and run by tools/metal/writes/run.sh (`native_list`), after
 //! tools/metal/msc-smoke's Mac-side tool made smoke.dxil.
@@ -27,7 +28,7 @@ fn main() {
 mod win {
     use std::time::{Duration, Instant};
     use victory_metal_proto::native::{Env, Heaps, ListOp, Scratch, records};
-    use victory_metal_proto::{Client, Record, RootParam};
+    use victory_metal_proto::{BufferCopy, Client, Record, RootParam, ValueWrite};
     use windows_sys::Win32::System::Memory::*;
 
     const T: Duration = Duration::from_secs(20);
@@ -48,6 +49,9 @@ mod win {
     /// The title's indirect dispatch records, and the clamped copies.
     const RECORDS: usize = 0x5_0000;
     const SCRATCH: usize = 0x5_1000;
+    /// Where the copy and the value write land.
+    const COPIED: usize = 0x6_0000;
+    const WRITTEN: usize = 0x6_1000;
     const BITMAP: usize = 0x10_0000;
     const REGION: usize = 4 << 20;
     const N: usize = 64;
@@ -165,6 +169,17 @@ mod win {
                 _ => ListOp::DispatchIndirect { pipeline: PIPELINE, record: (RECORDS + 16 * (i - 1)) as u64, args },
             });
         }
+        u32s(COPIED, 2 * N).fill(0xDEAD_BEEF);
+        u64s(WRITTEN, 2).fill(0);
+        ops.push(ListOp::Copy(BufferCopy {
+            src: BUF,
+            dst: BUF,
+            src_offset: OUT[0] as u64,
+            dst_offset: COPIED as u64,
+            len: (4 * N) as u64,
+            overlapping: false,
+        }));
+        let writes = [ValueWrite { buffer: BUF, bytes: 8, offset: WRITTEN as u64, value: 0x0123_4567_89ab_cdef }];
         let env = Env {
             heaps: Heaps { resources: Some((BUF, HEAP as u64)), samplers: Some((BUF, SAMPLERS as u64)) },
             scratch: Some(Scratch { buffer: BUF, offset: SCRATCH as u64, len: 64 }),
@@ -173,7 +188,7 @@ mod win {
         let locate = |a: u64| (gpu..gpu + REGION as u64).contains(&a).then(|| (BUF, a - gpu));
         // Title addresses here are offsets in the region.
         let title = |a: u64| (a < REGION as u64).then_some((BUF, a));
-        let recs = records(&ops, env, locate, title).map_err(|e| format!("encode: {e:?}"))?;
+        let recs = records(&ops, &writes, env, locate, title).map_err(|e| format!("encode: {e:?}"))?;
         println!("list: {} ops encoded as {} records ({} bytes)", ops.len(), recs.len(), recs.iter().map(Record::size).sum::<usize>());
 
         let t = Instant::now();
@@ -189,6 +204,7 @@ mod win {
         let want1 = step(&want0);
         let mut failures = 0;
         let want2 = vec![0xDEAD_BEEF; N];
+        let want_copy = want0.clone();
         for (i, want) in [want0, want1, want2].iter().enumerate() {
             let got = u32s(OUT[i], N);
             let wrong = got.iter().zip(want).filter(|(g, w)| g != w).count();
@@ -204,6 +220,10 @@ mod win {
         let bits = u32s(BITMAP, VIEW_WRITES_BYTES / 4);
         let set: Vec<usize> = (0..VIEW_WRITES_BYTES * 8 - 32).filter(|&b| bits[b / 32] >> (b % 32) & 1 != 0).take(16).collect();
         println!("write marks: bits {set:?} ({})", if set == [5] { "OK" } else { "FAIL" });
+        let copied = u32s(COPIED, N) == &want_copy[..] && u32s(COPIED + 4 * N, N).iter().all(|&w| w == 0xDEAD_BEEF);
+        let written = u64s(WRITTEN, 2) == [0x0123_4567_89ab_cdef, 0];
+        println!("copy: {}, value write: {}", if copied { "OK" } else { "FAIL" }, if written { "OK" } else { "FAIL" });
+        failures += u32::from(!copied) + u32::from(!written);
         let clamped = u32s(SCRATCH, 8).to_vec();
         let ok = clamped[..3] == [1, 1, 1] && clamped[4..7] == [0, 1, 1];
         println!("clamped records: {:?} {:?} ({})", &clamped[..3], &clamped[4..7], if ok { "OK" } else { "FAIL" });

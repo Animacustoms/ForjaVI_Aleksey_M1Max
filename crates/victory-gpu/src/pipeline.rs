@@ -229,6 +229,10 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// Whether its console code reads or writes a buffer with a format
+    /// (`buffer_*_format_*`, `tbuffer_*`): the native copy would need the
+    /// typed view's texture, which the mirror does not give (#35).
+    pub(crate) format: bool,
 }
 
 #[cfg(windows)]
@@ -400,7 +404,7 @@ fn with_resources(
 ) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let program = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => victory_shader::native_programs(part.data)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -409,12 +413,22 @@ fn with_resources(
                     p.stage,
                     HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
                 )
-            })
-            .map(|p| p.used)
-            .unwrap_or_default(),
-        None => Vec::new(),
+            }),
+        None => None,
     };
-    Ok(Translated { host, used })
+    let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
+    let used = program.map(|p| p.used).unwrap_or_default();
+    Ok(Translated { host, used, format })
+}
+
+/// Whether console code has a buffer access with a format; code that
+/// does not decode counts as having one.
+pub(crate) fn reads_formats(code: &[u8]) -> bool {
+    victory_shader::gfx10::decode(code).map_or(true, |all| {
+        all.iter().filter_map(|i| i.name()).any(|n| {
+            n.starts_with("tbuffer_") || (n.starts_with("buffer_") && n.contains("_format_"))
+        })
+    })
 }
 
 #[cfg(windows)]
@@ -565,14 +579,17 @@ pub(crate) fn translate_linked(
             // what D3DMetal refuses the pipeline for when it is over.
             let metal_bytes = outputs.map(|o| o.metal_bytes());
             let ms_used = ms.translated()?.used.clone();
+            let ms_format = ms.translated()?.format;
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
                 used: ms_used,
+                format: ms_format,
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
+                    format: p.translated()?.format,
                 })),
                 _ => None,
             };
@@ -1659,3 +1676,19 @@ mod tests {
 mod depth_bounds_test;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
+
+#[cfg(all(test, windows))]
+mod format_tests {
+    /// Buffer accesses with a format mark the code; plain dword loads and
+    /// image reads do not.
+    #[test]
+    fn format_accesses_are_found_in_console_code() {
+        let code = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let end = 0xBF81_0000;
+        // buffer_load_format_x v4, v0, s[8:11], 0 idxen
+        assert!(super::reads_formats(&code(&[0xE000_2000, 0x8002_0400, end])));
+        // buffer_load_dword v4, v0, s[8:11], 0 idxen
+        assert!(!super::reads_formats(&code(&[0xE030_2000, 0x8002_0400, end])));
+        assert!(!super::reads_formats(&code(&[end])));
+    }
+}

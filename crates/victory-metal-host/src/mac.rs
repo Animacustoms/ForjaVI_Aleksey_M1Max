@@ -1085,8 +1085,36 @@ impl Server {
                 addr,
                 len,
                 reply,
+                lift,
             } => {
-                let made = self.make_buffer(addr, len);
+                // Over Wine's write watch: made with the range read-write for
+                // a moment, the watch put back after (`lift`). First, since a
+                // range Metal refused once stays refused.
+                // The PE side still waits (it takes the word back when it
+                // stops): only then is no title write possible.
+                let taken = lift
+                    && reply != 0
+                    && reply % 8 == 0
+                    && crate::lift::needs_lift(addr, len)
+                    // SAFETY: the PE side's 8-byte reply word, 8-aligned.
+                    && unsafe { &*(reply as *const std::sync::atomic::AtomicU64) }
+                        .compare_exchange(
+                            victory_metal_proto::LIFT_WAITING,
+                            victory_metal_proto::LIFT_TAKEN,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok();
+                let made = if taken {
+                    let (m, how) = crate::lift::with_read_write(addr, len, || self.make_buffer(addr, len));
+                    eprintln!(
+                        "victory-metal: NoCopy {len:#x} bytes at {addr:#x} with the write watch lifted: {} ({how:?})",
+                        if m.is_some() { "made" } else { "refused" }
+                    );
+                    m
+                } else {
+                    self.make_buffer(addr, len)
+                };
                 let gpu = made.as_ref().map_or(0, |b| b.gpuAddress());
                 if reply != 0 {
                     // SAFETY: the PE side names 8 bytes of its memory for the answer.
