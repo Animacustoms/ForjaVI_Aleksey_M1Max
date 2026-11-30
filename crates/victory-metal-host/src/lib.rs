@@ -24,6 +24,8 @@ pub mod pass;
 #[cfg(target_os = "macos")]
 pub mod render;
 #[cfg(target_os = "macos")]
+pub mod residency;
+#[cfg(target_os = "macos")]
 pub mod sampler;
 #[cfg(target_os = "macos")]
 mod spy;
