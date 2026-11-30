@@ -1315,6 +1315,9 @@ pub(crate) struct HostList {
     /// Why the list can't run on the native queue as it stands
     /// (`crate::native_metal::recorder` bits), since the last reset.
     native_blockers: std::sync::atomic::AtomicU32,
+    /// The list's native copy since the last reset, while the recorder
+    /// runs (#35 step 1).
+    native_ops: Mutex<Vec<crate::native_metal::recorder::NativeOp>>,
     /// Clamped arguments of the list's indirect draws that the list before
     /// it writes ([`HostList::clamp_room`]).
     hoisted: Mutex<Hoisted>,
@@ -1773,6 +1776,7 @@ impl Host {
                 orders: Default::default(),
                 dispatches: Default::default(),
                 native_blockers: Default::default(),
+                native_ops: Default::default(),
                 hoisted: Mutex::default(),
                 clamp_batch: Mutex::new(None),
                 dispatch_batch: Mutex::default(),
@@ -1974,6 +1978,9 @@ impl Host {
         crate::native_metal::census::writes(runs.iter().map(|l| l.native_writes()));
         crate::native_metal::census::copies(runs.iter().map(|l| l.native_copies()));
         crate::native_metal::recorder::submission(runs.iter().map(|l| (l.work_counts(), l.native_blockers())));
+        for l in runs {
+            l.check_native_copy();
+        }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         // The one before, if the host GPU was not waited for, is finished
@@ -3371,6 +3378,7 @@ impl HostList {
         self.orders.store(0, Ordering::Relaxed);
         self.dispatches.store(0, Ordering::Relaxed);
         self.native_blockers.store(0, Ordering::Relaxed);
+        self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.own_budget();
         {
             let mut hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
@@ -4469,6 +4477,21 @@ impl HostList {
     pub(crate) fn block_native(&self, bits: u32) {
         if crate::native_metal::recorder::on() {
             self.native_blockers.fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds `op` to the list's native copy (recorder on).
+    pub(crate) fn native_op(&self, op: crate::native_metal::recorder::NativeOp) {
+        if crate::native_metal::recorder::on() {
+            self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        }
+    }
+
+    /// Checks the list's native copy if the recorder found it whole.
+    pub(crate) fn check_native_copy(&self) {
+        if crate::native_metal::recorder::on() && self.native_blockers() == 0 {
+            let ops = self.native_ops.lock().unwrap_or_else(|e| e.into_inner());
+            crate::native_metal::recorder::copy_of(&ops, self.work_counts().1);
         }
     }
 

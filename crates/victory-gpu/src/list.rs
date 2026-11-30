@@ -756,6 +756,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // A run of hoisted clamps of indirect dispatches ends here.
         list.count_order();
+        list.native_op(crate::native_metal::recorder::NativeOp::Barrier);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         #[cfg(feature = "diagnostics")]

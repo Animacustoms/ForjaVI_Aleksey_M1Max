@@ -270,10 +270,20 @@ pub(crate) fn compute_pipeline(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, &*answer as *const u64 as usize);
+    IDS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, id);
     PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(answer);
+}
+
+/// Each host pipeline's native id (`Cmd::MakeComputeDxil`'s, `MakeRender`'s),
+/// by the host pipeline's address.
+static IDS: Mutex<std::collections::BTreeMap<usize, u32>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Host pipeline `key`'s native id, once its copy was sent.
+pub(crate) fn native_id(key: usize) -> Option<u32> {
+    IDS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied()
 }
 
 /// Where each host pipeline's native copy answers, by the host pipeline's
@@ -1457,7 +1467,10 @@ pub(crate) mod recorder {
     /// A draw or dispatch whose native top-level argument buffer is not
     /// whole (#22), or every one without `VICTORY_METAL_ARGS`.
     pub(crate) const ROOT_ARGS: u32 = 1 << 7;
-    const REASONS: usize = 8;
+    /// A pass of VIctory's own that the native side has no copy of (the
+    /// ambient estimate, `crate::ambient`).
+    pub(crate) const OWN: u32 = 1 << 8;
+    const REASONS: usize = 9;
     const NAMES: [&str; REASONS] = [
         "pipeline",
         "render targets",
@@ -1467,7 +1480,55 @@ pub(crate) mod recorder {
         "immediate writes",
         "UAV clears",
         "root arguments",
+        "VIctory's own passes",
     ];
+
+    /// One command of a list's native copy, in the list's order (#35, step
+    /// 1: recorded beside the host list, nothing pushed).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum NativeOp {
+        /// A dispatch: native pipeline id (none if no copy was sent), group
+        /// counts, its argument buffer's GPU address (none if not whole).
+        Dispatch { pipeline: Option<u32>, groups: [u32; 3], args: Option<u64> },
+        /// An indirect dispatch: pipeline, the record's title address, the
+        /// argument buffer.
+        DispatchIndirect { pipeline: Option<u32>, record: u64, args: Option<u64> },
+        /// A title barrier (ends a run of indirect clamps).
+        Barrier,
+    }
+
+    /// Lists whose recorder said whole, and of them: those whose native
+    /// copy holds as many dispatches as the host list got, and those
+    /// whose every dispatch has a pipeline and an argument buffer; native
+    /// ops in whole lists; dispatches with no pipeline id, with no
+    /// argument buffer.
+    static COPIES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    /// A whole list's native copy, checked against its host list's counts.
+    pub(crate) fn copy_of(ops: &[NativeOp], dispatches: u64) {
+        if !on() {
+            return;
+        }
+        // The host counts its direct dispatches only.
+        let (mut n, mut no_id, mut no_args) = (0u64, 0u64, 0u64);
+        for op in ops {
+            if let NativeOp::Dispatch { pipeline, args, .. } | NativeOp::DispatchIndirect { pipeline, args, .. } = op {
+                n += u64::from(matches!(op, NativeOp::Dispatch { .. }));
+                no_id += u64::from(pipeline.is_none());
+                no_args += u64::from(args.is_none());
+            }
+        }
+        COPIES[0].fetch_add(1, Relaxed);
+        if n == dispatches {
+            COPIES[1].fetch_add(1, Relaxed);
+        }
+        if no_id == 0 && no_args == 0 {
+            COPIES[2].fetch_add(1, Relaxed);
+        }
+        COPIES[3].fetch_add(ops.len() as u64, Relaxed);
+        COPIES[4].fetch_add(no_id, Relaxed);
+        COPIES[5].fetch_add(no_args, Relaxed);
+    }
 
     /// Whether it runs (`VICTORY_METAL_RECORD=1`, bridge on). The switch
     /// is read first, so lists never connect to the bridge through it.
@@ -1574,6 +1635,11 @@ pub(crate) mod recorder {
             format!("{} of {} clear ({by})", b[1], b[0])
         };
         tracing::info!("native Metal recorder, per bind: draws {}; dispatches {}", line(0), line(1));
+        let c = load(&COPIES);
+        tracing::info!(
+            "native Metal list copies: {} whole lists, {} with every dispatch copied, {} with every dispatch's pipeline and arguments; {} native ops; dispatches without a pipeline id {}, without an argument buffer {}",
+            c[0], c[1], c[2], c[3], c[4], c[5]
+        );
     }
 }
 
@@ -2193,10 +2259,13 @@ pub(crate) mod args {
             }
         }
 
-        /// Puts the buffer in the ring and counts it; whether it is whole.
-        pub(crate) fn finish(self, compute: bool, native_pipeline: bool) -> bool {
+        /// Puts the buffer in the ring and counts it; its GPU address if it
+        /// is whole.
+        pub(crate) fn finish(self, compute: bool, native_pipeline: bool) -> Option<u64> {
             let whole = self.missing.is_none();
-            let written = Ring::get().map(|r| r.put(&self.bytes));
+            let ring = Ring::get();
+            let written = ring.map(|r| r.put(&self.bytes));
+            let address = ring.zip(written).filter(|_| whole).map(|(r, at)| r.gpu + at as u64);
             let c = &COUNTS;
             c.bound[usize::from(compute)].fetch_add(1, Relaxed);
             if native_pipeline {
@@ -2229,7 +2298,7 @@ pub(crate) mod args {
                 c.no_ring.fetch_add(1, Relaxed);
             }
             report();
-            whole
+            address
         }
     }
 
@@ -2496,7 +2565,6 @@ pub(crate) mod args {
     /// memory, as the mirror heap's.
     struct Ring {
         base: usize,
-        #[allow(dead_code)] // read by the native recorder (M3)
         gpu: u64,
         next: AtomicUsize,
     }

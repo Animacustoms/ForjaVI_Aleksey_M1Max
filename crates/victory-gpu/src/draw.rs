@@ -69,6 +69,8 @@ pub(crate) struct State {
     depth: usize,
     /// The native render passes this list's work would make (census).
     pub(crate) pass_plan: crate::native_metal::census::PassPlan,
+    /// The GPU address of the last bind's native argument buffer, if whole.
+    native_args_at: Option<u64>,
     /// Last render target and depth keys set on the host list.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
     /// None leaves the host list's default bounds (0..1) in place.
@@ -1284,11 +1286,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
-        let whole = native_args.is_some_and(|a| {
+        self.native_args_at = native_args.and_then(|a| {
             let native = crate::native_metal::pipeline_made(p.pso.as_raw() as usize);
             a.finish(compute, native)
         });
-        if !whole {
+        if self.native_args_at.is_none() {
             list.block_native(crate::native_metal::recorder::ROOT_ARGS);
         }
         true
@@ -1625,6 +1627,11 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         list.count_dispatch();
+        list.native_op(crate::native_metal::recorder::NativeOp::Dispatch {
+            pipeline: crate::native_metal::native_id(p.pso.as_raw() as usize),
+            groups: [x, y, z],
+            args: self.native_args_at,
+        });
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -1693,6 +1700,7 @@ impl State {
         if role & (crate::ambient::RESOLVES | crate::ambient::ENDS_REFLECTIONS | estimate) == 0 {
             return;
         }
+        list.block_native(crate::native_metal::recorder::OWN);
         let Some(stage) =
             crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.stages.first())
         else {
@@ -2703,6 +2711,14 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if kind == DISPATCH && max == 1 && count.is_none() {
+            list.native_op(crate::native_metal::recorder::NativeOp::DispatchIndirect {
+                pipeline: crate::pipeline::host_pipeline(self.pipeline as This)
+                    .and_then(|p| crate::native_metal::native_id(p.pso.as_raw() as usize)),
+                record: arguments,
+                args: self.native_args_at,
+            });
+        }
         // A listed frame, or any frame for a traced shader: what the records
         // held (after the clamp).
         #[cfg(feature = "diagnostics")]
