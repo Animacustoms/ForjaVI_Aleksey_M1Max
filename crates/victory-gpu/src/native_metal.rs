@@ -228,7 +228,7 @@ pub(crate) fn resolve(at: usize, len: usize) -> Option<(Resolved, u64)> {
 /// they are only counted so far, and converting thousands while the title
 /// loads cost 73 s of loading in the prison-cell run (N12; 7 min before the
 /// ring stopped waiting), so they are off unless asked for.
-fn pipelines_on() -> bool {
+pub(crate) fn pipelines_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_PIPELINES"))
 }
@@ -997,7 +997,7 @@ pub(crate) mod census {
     /// them, clears folded into a load action, clears as passes of their
     /// own, passes broken by a dispatch, passes broken by a clear of one of
     /// their targets, target changes with no draw before the next.
-    static PLAN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static PLAN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
     const PASSES_MADE: usize = 0;
     const PASS_DRAWS: usize = 1;
     const FOLDED: usize = 2;
@@ -1008,6 +1008,12 @@ pub(crate) mod census {
     /// Of the clears as passes of their own: before a dispatch, at the list's close.
     const BEFORE_DISPATCH: usize = 7;
     const AT_CLOSE: usize = 8;
+    /// Draws whose pipeline's rasterizer state has no native counterpart
+    /// (`native_raster`: conservative rasterization), lists with any, and
+    /// lists with draws.
+    const RASTER_DRAWS: usize = 9;
+    const RASTER_LISTS: usize = 10;
+    const DRAW_LISTS: usize = 11;
 
     /// A list's Metal render passes as they would be cut, beside the D3D12
     /// path (docs/metal/RENDER_PATH.md): a pass holds the draws between two
@@ -1025,7 +1031,7 @@ pub(crate) mod census {
         cleared: Vec<usize>,
         /// Counted since the list was opened, added to the census when
         /// it is closed.
-        counts: [u64; 9],
+        counts: [u64; 12],
     }
 
     impl PassPlan {
@@ -1077,8 +1083,9 @@ pub(crate) mod census {
             self.cleared.push(resource);
         }
 
-        /// A draw (`compute` false) or dispatch.
-        pub(crate) fn work(&mut self, compute: bool) {
+        /// A draw (`compute` false) or dispatch; `refused`: a draw whose
+        /// rasterizer state has no native counterpart.
+        pub(crate) fn work(&mut self, compute: bool, refused: bool) {
             if !(cfg!(test) || on()) {
                 return;
             }
@@ -1099,11 +1106,18 @@ pub(crate) mod census {
                 self.cleared.clear();
             }
             self.draws += 1;
+            if self.counts[DRAW_LISTS] == 0 {
+                self.counts[DRAW_LISTS] = 1;
+            }
+            if refused {
+                self.counts[RASTER_DRAWS] += 1;
+                self.counts[RASTER_LISTS] = 1;
+            }
         }
 
         /// What [`close`](Self::close) would add to the census (tests).
         #[cfg(test)]
-        pub(crate) fn counts(mut self) -> [u64; 9] {
+        pub(crate) fn counts(mut self) -> [u64; 12] {
             self.end();
             self.flush(AT_CLOSE);
             self.counts
@@ -1278,7 +1292,7 @@ pub(crate) mod census {
             );
             let p: Vec<u64> = PLAN.iter().map(|c| c.load(Relaxed)).collect();
             tracing::info!(
-                "native Metal pass plan: {} passes ({:.1} draws each), ended by a dispatch {}, by a clear of a target {}; clears as load actions {}, as passes of their own {} ({} before a dispatch, {} at a list's close, the rest for other targets); {} target changes with no draw",
+                "native Metal pass plan: {} passes ({:.1} draws each), ended by a dispatch {}, by a clear of a target {}; clears as load actions {}, as passes of their own {} ({} before a dispatch, {} at a list's close, the rest for other targets); {} target changes with no draw; {} draws of a refused rasterizer state, in {} of {} lists with draws",
                 p[PASSES_MADE],
                 p[PASS_DRAWS] as f64 / p[PASSES_MADE].max(1) as f64,
                 p[BY_DISPATCH],
@@ -1287,7 +1301,10 @@ pub(crate) mod census {
                 p[STANDALONE],
                 p[BEFORE_DISPATCH],
                 p[AT_CLOSE],
-                p[UNUSED]
+                p[UNUSED],
+                p[RASTER_DRAWS],
+                p[RASTER_LISTS],
+                p[DRAW_LISTS]
             );
             let by =
                 |k: usize| std::array::from_fn::<u64, 3, _>(|i| BY_PIPELINE[k][i].load(Relaxed));
@@ -2545,15 +2562,16 @@ mod pass_plan_tests {
 
     /// [passes, draws, folded, standalone, by dispatch, by clear, unused,
     /// standalone before a dispatch, at close].
-    fn plan(steps: &[(&str, usize)]) -> [u64; 9] {
+    fn plan(steps: &[(&str, usize)]) -> [u64; 12] {
         let mut p = PassPlan::default();
         for &(s, r) in steps {
             match s {
                 "rt" => p.targets(&[r], 0),
                 "rtd" => p.targets(&[r], 99),
                 "clear" => p.clear(r),
-                "draw" => p.work(false),
-                "dispatch" => p.work(true),
+                "draw" => p.work(false, false),
+                "refused" => p.work(false, true),
+                "dispatch" => p.work(true, false),
                 _ => unreachable!(),
             }
         }
@@ -2562,24 +2580,28 @@ mod pass_plan_tests {
 
     #[test]
     fn passes_and_clears() {
+        assert_eq!(
+            plan(&[("rt", 1), ("draw", 0), ("refused", 0), ("refused", 0)]),
+            [1, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1]
+        );
         // Clear the target and depth, then draw: one pass, both as load actions.
         assert_eq!(
             plan(&[("clear", 1), ("clear", 99), ("rtd", 1), ("draw", 0), ("draw", 0)]),
-            [1, 2, 2, 0, 0, 0, 0, 0, 0]
+            [1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1]
         );
         // A clear of something else, a dispatch in the middle, then the same targets again.
         assert_eq!(
             plan(&[("rt", 1), ("clear", 5), ("draw", 0), ("dispatch", 0), ("draw", 0)]),
-            [2, 2, 0, 1, 1, 0, 0, 0, 0]
+            [2, 2, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1]
         );
         // Clearing a target mid-pass splits it; a change with no draw makes none.
         assert_eq!(
             plan(&[("rt", 1), ("draw", 0), ("clear", 1), ("draw", 0), ("rt", 2), ("rt", 3), ("draw", 0)]),
-            [3, 3, 1, 0, 0, 1, 1, 0, 0]
+            [3, 3, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1]
         );
         // A clear, then a dispatch: it runs before the dispatch, as a pass of its own.
-        assert_eq!(plan(&[("rt", 1), ("clear", 1), ("dispatch", 0), ("draw", 0)]), [1, 1, 0, 1, 0, 0, 0, 1, 0]);
+        assert_eq!(plan(&[("rt", 1), ("clear", 1), ("dispatch", 0), ("draw", 0)]), [1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
         // Setting the same targets again changes nothing; a clear left at close is a pass.
-        assert_eq!(plan(&[("rt", 1), ("draw", 0), ("rt", 1), ("draw", 0), ("clear", 4)]), [1, 2, 0, 1, 0, 0, 0, 0, 1]);
+        assert_eq!(plan(&[("rt", 1), ("draw", 0), ("rt", 1), ("draw", 0), ("clear", 4)]), [1, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1]);
     }
 }

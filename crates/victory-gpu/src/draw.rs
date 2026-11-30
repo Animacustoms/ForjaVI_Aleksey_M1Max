@@ -856,7 +856,7 @@ impl State {
             list.note_memory_program(&p.name);
         }
         crate::native_metal::census::draw(p.pso.as_raw() as usize, compute);
-        self.pass_plan.work(compute);
+        self.pass_plan.work(compute, !compute && p.native_raster.is_none() && crate::native_metal::pipelines_on());
         // The native backend's top-level argument buffer, filled beside the
         // host's root arguments (`VICTORY_METAL_ARGS=1`).
         let mut native_args = crate::native_metal::args::enabled()
