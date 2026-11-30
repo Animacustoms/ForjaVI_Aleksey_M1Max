@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::msc::{Converted, Emulation, Input};
 
 const MAGIC: &[u8; 4] = b"VMSC";
-/// The layout of a cache file.
-const FORMAT: u32 = 1;
+/// The layout of a cache file (2: with a compute stage's threadgroup size).
+const FORMAT: u32 = 2;
 /// Changes with any change to how `msc::convert` converts (target OS, GPU
 /// family, entry point, stage-in mode, emulation): old entries then stop
 /// matching.
@@ -143,6 +143,10 @@ fn encode(made: &Result<Converted, String>) -> Vec<u8> {
                 head.extend_from_slice(&v.to_le_bytes());
             }
             head.push(c.stage_in.is_some() as u8);
+            head.push(c.threads.is_some() as u8);
+            for v in c.threads.unwrap_or_default() {
+                head.extend_from_slice(&v.to_le_bytes());
+            }
             bytes(&head);
             bytes(&c.metallib);
             bytes(c.stage_in.as_deref().unwrap_or_default());
@@ -171,7 +175,7 @@ fn decode(data: &[u8]) -> Option<Result<Converted, String>> {
     };
     let head = next()?;
     let made = match head.first()? {
-        0 if head.len() == 18 => {
+        0 if head.len() == 31 => {
             let word =
                 |k: usize| u32::from_le_bytes(head[1 + 4 * k..5 + 4 * k].try_into().unwrap());
             let metallib = next()?.to_vec();
@@ -179,6 +183,9 @@ fn decode(data: &[u8]) -> Option<Result<Converted, String>> {
             Ok(Converted {
                 metallib,
                 stage_in: (head[17] != 0).then_some(stage_in),
+                threads: (head[18] != 0).then(|| {
+                    std::array::from_fn(|k| u32::from_le_bytes(head[19 + 4 * k..23 + 4 * k].try_into().unwrap()))
+                }),
                 emulation: Emulation {
                     vertex_output_bytes: word(0),
                     max_primitives: word(1),
@@ -262,13 +269,14 @@ mod tests {
                 payload_bytes: 16_256,
                 input_primitive: 3,
             },
+            threads: Some([8, 4, 2]),
         }
     }
 
     fn same(a: &Result<Converted, String>, b: &Result<Converted, String>) -> bool {
         match (a, b) {
             (Ok(a), Ok(b)) => {
-                (&a.metallib, &a.stage_in, a.emulation) == (&b.metallib, &b.stage_in, b.emulation)
+                (&a.metallib, &a.stage_in, a.emulation, a.threads) == (&b.metallib, &b.stage_in, b.emulation, b.threads)
             }
             (Err(a), Err(b)) => a == b,
             _ => false,
