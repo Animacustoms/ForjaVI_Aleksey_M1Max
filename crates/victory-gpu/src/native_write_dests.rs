@@ -90,8 +90,9 @@ const LOGGED_MAX: usize = 24;
 
 /// Counts a value write to `[at, at + len)` that went to `dest`, and logs the
 /// first unusable write of each run of memory (a refusal on the Mac side's
-/// stderr names the run's start).
-pub(crate) fn note(at: usize, len: usize, dest: Dest) {
+/// stderr names the run's start), with what `describe` says of the memory
+/// (called only then).
+pub(crate) fn note(at: usize, len: usize, dest: Dest, describe: impl FnOnce() -> String) {
     WRITES[dest.memory as usize][dest.buffer as usize].fetch_add(1, Relaxed);
     if dest.usable() {
         return;
@@ -106,9 +107,10 @@ pub(crate) fn note(at: usize, len: usize, dest: Dest) {
             run_start = format_args!("{key:#x}"),
             run = ?dest.run,
             buffer = ?dest.id,
-            "native Metal: a value write with no usable Mac-side buffer (first of its run): {} / {}",
+            "native Metal: a value write with no usable Mac-side buffer (first of its run): {} / {}; Windows: {}",
             MEMORY_NAMES[dest.memory as usize],
-            BUFFER_NAMES[dest.buffer as usize]
+            BUFFER_NAMES[dest.buffer as usize],
+            describe()
         );
     }
 }
@@ -170,9 +172,21 @@ mod tests {
         };
         let at = |d: Dest| WRITES[d.memory as usize][d.buffer as usize].load(Relaxed);
         let before = at(dest);
-        note(0x7000_0100, 8, dest);
-        note(0x7000_0108, 8, dest);
+        let mut described = 0;
+        note(0x7000_0100, 8, dest, || {
+            described += 1;
+            "private".into()
+        });
+        // Not described again: the run is logged once.
+        note(0x7000_0108, 8, dest, || {
+            described += 1;
+            "private".into()
+        });
+        assert!(described <= 1);
         assert!(at(dest) >= before + 2);
+        // A usable write is counted and never described.
+        let usable = Dest { memory: Memory::Section, buffer: Buffer::Answered, id: Some(2), run: Some((0x1000, 0x1000)) };
+        note(0x1000, 8, usable, || unreachable!("a usable write is not logged"));
         let line = line();
         assert!(line.contains("private regions") && line.contains("outside the registry"), "{line}");
         let logged = LOGGED.lock().unwrap();

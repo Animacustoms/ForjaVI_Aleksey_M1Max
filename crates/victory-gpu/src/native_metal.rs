@@ -510,8 +510,31 @@ pub(crate) fn write_destination(at: usize, len: usize) -> crate::native_write_de
 /// (`native_write_dests`): the recorder's `immediate writes` reason.
 pub(crate) fn write_destination_usable(at: usize, len: usize) -> bool {
     let dest = write_destination(at, len);
-    crate::native_write_dests::note(at, len, dest);
+    crate::native_write_dests::note(at, len, dest, || describe_memory(at));
     dest.usable()
+}
+
+/// What Windows says about the memory at `at`, for the log: its type
+/// (private, mapped, image), state, protection and allocation.
+fn describe_memory(at: usize) -> String {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a plain structure of integers, filled by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of the address space; it reads no memory at `at`.
+    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if got == 0 {
+        return "VirtualQuery has no answer".into();
+    }
+    let kind = match info.Type {
+        0x20000 => "private",
+        0x40000 => "mapped",
+        0x100_0000 => "image",
+        _ => "no type (free)",
+    };
+    format!(
+        "{kind}, state {:#x}, protection {:#x}, region of {:#x} bytes at {:#x}, allocation base {:#x} (protection {:#x})",
+        info.State, info.Protect, info.RegionSize, info.BaseAddress as usize, info.AllocationBase as usize, info.AllocationProtect
+    )
 }
 
 /// Bottom-of-pipe value writes `(address, what, bytes)` (`HostList`'s
@@ -2106,8 +2129,10 @@ pub(crate) mod recorder {
     /// A title buffer copy or move with a range outside the registry
     /// (the others are `Cmd::CopyBuffers`, #28).
     pub(crate) const COPY: u32 = 1 << 4;
-    /// A value write to memory outside the registry (the others are
-    /// `Cmd::WriteValues`, #26; timestamps stay a CPU write after the fence).
+    /// A value write to memory with no answered Mac-side buffer over it:
+    /// outside the registry, or in a region Metal refused or has not answered
+    /// (the others are `Cmd::WriteValues`, #26; timestamps stay a CPU write
+    /// after the fence).
     pub(crate) const WRITE: u32 = 1 << 5;
     /// A UAV clear.
     pub(crate) const CLEAR: u32 = 1 << 6;
