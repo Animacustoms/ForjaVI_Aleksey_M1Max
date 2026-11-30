@@ -1199,7 +1199,11 @@ impl State {
             }
             if let Some(param) = stage.view_addresses {
                 if let Some(a) = &mut native_args {
-                    a.missing(crate::native_metal::args::Missing::ViewAddresses);
+                    let native = (self.heaps[0] != 0)
+                        .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                        .flatten()
+                        .and_then(|h| h.native_view_addresses());
+                    a.table(param, native, crate::native_metal::args::Missing::ViewAddresses);
                 }
                 let gpu = (self.heaps[0] != 0)
                     .then(|| crate::descriptor::heap(self.heaps[0] as This).host())

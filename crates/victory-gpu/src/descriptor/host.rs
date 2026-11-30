@@ -322,6 +322,9 @@ pub(crate) struct HostHeap {
     /// [`write_address`]): the buffer, its mapping and host address, made on
     /// first use.
     addresses: std::sync::OnceLock<Option<(ID3D12Resource, usize, u64)>>,
+    /// The native backend's copy of the view addresses (the same title
+    /// dwords; `VICTORY_METAL_ARGS=1`), made with them.
+    native_addresses: std::sync::OnceLock<Option<crate::native_metal::args::Table>>,
     /// What the title slots view that title memory feeds (`crate::bindless`).
     pub(crate) viewed: std::sync::Arc<crate::bindless::Viewed>,
     /// Live widened SRV buffers, by host address, with the number of slots
@@ -513,6 +516,7 @@ impl HostHeap {
                 .flatten(),
             marks,
             addresses: std::sync::OnceLock::new(),
+            native_addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
             widened: Default::default(),
             uploads: Default::default(),
@@ -1026,9 +1030,27 @@ impl HostHeap {
             }
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            // The native copy starts as the host's: title dwords, valid on
+            // either side (`note_address` keeps both).
+            self.native_addresses.get_or_init(|| {
+                let bytes = self.address_slots() as usize * 16;
+                let t = crate::native_metal::args::Table::new(bytes, 0)?;
+                for i in 0..bytes / 4 {
+                    // SAFETY: a dword of the mapped view addresses, just written.
+                    t.write(i, unsafe { ((data + 4 * i) as *const u32).read_unaligned() });
+                }
+                Some(t)
+            });
             Some((buffer, data, gpu))
         });
         made.as_ref().map(|m| m.2)
+    }
+
+    /// The GPU address of the native copy of the view addresses (made with
+    /// the host's, [`Self::view_addresses`]).
+    pub(crate) fn native_view_addresses(&self) -> Option<u64> {
+        self.view_addresses()?;
+        self.native_addresses.get()?.as_ref().map(|t| t.gpu())
     }
 
     /// The slots the view addresses have an entry for: the title's and the
@@ -1043,6 +1065,12 @@ impl HostHeap {
             && let Some(Some((_, data, _))) = self.addresses.get()
         {
             write_address(*data, index as usize, view);
+            if let Some(Some(t)) = self.native_addresses.get() {
+                let words = address_words(view, crate::shader_cache::descriptor_as_data());
+                for (k, w) in words.into_iter().enumerate() {
+                    t.write(4 * index as usize + k, w);
+                }
+            }
         }
     }
 
