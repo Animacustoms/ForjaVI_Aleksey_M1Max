@@ -2175,7 +2175,7 @@ pub(crate) mod mirror {
         // `descriptor::host`), is not made yet.
         let part = |at: u64, len: u64, typed: bool| {
             let (start, bytes) = crate::descriptor::host::buffer_range(view)?;
-            if start < at || start.checked_add(bytes)? > at + len {
+            if start < at || start.checked_add(bytes)? > at.saturating_add(len) {
                 VIEWS_PAST_END.fetch_add(1, Relaxed);
                 return None;
             }
