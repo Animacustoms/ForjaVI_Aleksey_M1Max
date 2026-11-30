@@ -2090,10 +2090,22 @@ pub(crate) mod recorder {
     pub(crate) enum NativeOp {
         /// A dispatch: native pipeline id (none if no copy was sent), group
         /// counts, its argument buffer's GPU address (none if not whole).
-        Dispatch { pipeline: Option<u32>, groups: [u32; 3], args: Option<u64> },
+        /// The textures it reads or writes through the heap are in
+        /// `textures`.
+        Dispatch {
+            pipeline: Option<u32>,
+            groups: [u32; 3],
+            args: Option<u64>,
+            textures: Vec<victory_metal_proto::TextureUse>,
+        },
         /// An indirect dispatch: pipeline, the record's title address, the
-        /// argument buffer.
-        DispatchIndirect { pipeline: Option<u32>, record: u64, args: Option<u64> },
+        /// argument buffer, textures.
+        DispatchIndirect {
+            pipeline: Option<u32>,
+            record: u64,
+            args: Option<u64>,
+            textures: Vec<victory_metal_proto::TextureUse>,
+        },
         /// A title buffer copy or move, both ranges in the registry.
         Copy(victory_metal_proto::BufferCopy),
         /// A title barrier (ends a run of indirect clamps).
@@ -2197,22 +2209,22 @@ pub(crate) mod recorder {
                 list.push(r.clone());
                 continue;
             }
-            list.push(match *op {
-                NativeOp::Dispatch { pipeline: Some(pipeline), groups, args: Some(args) } => {
-                    ListOp::Dispatch { pipeline, groups, args }
+            list.push(match op {
+                NativeOp::Dispatch { pipeline: Some(pipeline), groups, args: Some(args), textures } => {
+                    ListOp::Dispatch { pipeline: *pipeline, groups: *groups, args: *args, textures: textures.clone() }
                 }
                 NativeOp::Dispatch { .. } => {
                     add(6, 1);
                     return None;
                 }
-                NativeOp::DispatchIndirect { pipeline: Some(pipeline), record, args: Some(args) } => {
-                    ListOp::DispatchIndirect { pipeline, record, args }
+                NativeOp::DispatchIndirect { pipeline: Some(pipeline), record, args: Some(args), textures } => {
+                    ListOp::DispatchIndirect { pipeline: *pipeline, record: *record, args: *args, textures: textures.clone() }
                 }
                 NativeOp::DispatchIndirect { .. } => {
                     add(6, 1);
                     return None;
                 }
-                NativeOp::Copy(c) => ListOp::Copy(c),
+                NativeOp::Copy(c) => ListOp::Copy(*c),
                 NativeOp::Barrier => ListOp::Barrier,
                 NativeOp::Render(_) => unreachable!("taken above"),
             });

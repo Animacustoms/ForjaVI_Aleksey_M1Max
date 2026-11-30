@@ -153,6 +153,7 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
                 geometry,
                 args: self.gpu_at(TOP),
                 vertex: vec![(0, self.mem as u64 + vertices as u64)],
+                textures: Vec::new(),
             })
         }
         fn direct(&self, pipeline: u32, vertices: usize) -> ListOp {

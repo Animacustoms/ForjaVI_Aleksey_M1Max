@@ -74,6 +74,13 @@ pub(crate) struct State {
     native_targets: Option<NativeTargets>,
     /// The GPU address of the last bind's native argument buffer, if whole.
     native_args_at: Option<u64>,
+    /// The bridge textures the last bind's shaders read or write through
+    /// the heaps' entries, for the native pass or encoder to make resident
+    /// (`VICTORY_METAL_NATIVE_DRAWS`).
+    native_textures: Vec<victory_metal_proto::TextureUse>,
+    /// The heaps the native copy of the list last bound
+    /// (`victory_metal_proto::native::ListOp::Heaps`).
+    native_heaps: Option<victory_metal_proto::native::Heaps>,
     /// Its indirect calls since its last barrier (census).
     pub(crate) indirect_runs: crate::native_metal::census::IndirectRuns,
     /// Last render target and depth keys set on the host list.
@@ -1674,6 +1681,7 @@ impl State {
             pipeline: crate::native_metal::native_id(p.pso.as_raw() as usize),
             groups: [x, y, z],
             args: self.native_args_at,
+            textures: self.native_textures.clone(),
         });
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
@@ -2490,6 +2498,7 @@ impl State {
             geometry,
             args: self.native_args_at?,
             vertex,
+            textures: self.native_textures.clone(),
         }))
     }
 
@@ -2848,6 +2857,7 @@ impl State {
                     .and_then(|p| crate::native_metal::native_id(p.pso.as_raw() as usize)),
                 record: arguments,
                 args: self.native_args_at,
+                textures: self.native_textures.clone(),
             });
         } else if !single {
             list.block_native(crate::native_metal::recorder::INDIRECT);

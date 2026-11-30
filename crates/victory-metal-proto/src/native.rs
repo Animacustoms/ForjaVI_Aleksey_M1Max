@@ -9,8 +9,9 @@
 //! `examples/native_draws.rs` draw lists.
 
 use crate::{
-    Binding, BufferCopy, IndirectCall, PassColor, PassDepth, Record, RenderState, ValueWrite,
+    Binding, BufferCopy, IndirectCall, PassColor, PassDepth, Record, RenderState, TextureUse, ValueWrite,
 };
+use std::collections::HashMap;
 
 /// `kIRDescriptorHeapBindPoint`, `kIRSamplerHeapBindPoint`,
 /// `kIRArgumentBufferBindPoint` (metal_irconverter_runtime.h).
@@ -57,6 +58,10 @@ pub struct Draw {
     pub args: u64,
     /// Vertex buffers: slot, title address.
     pub vertex: Vec<(u32, u64)>,
+    /// The textures its shaders reach through the heap's entries: made
+    /// resident in the pass before the draw (`Cmd::UseTextures`), once a
+    /// pass.
+    pub textures: Vec<TextureUse>,
 }
 
 /// One recorded command of a list, as the encoder takes it.
@@ -64,12 +69,13 @@ pub struct Draw {
 pub enum ListOp {
     /// A dispatch of native pipeline `pipeline` (converted by Metal Shader
     /// Converter; its threadgroup size is the reflection's), with its
-    /// top-level argument buffer at GPU address `args`.
-    Dispatch { pipeline: u32, groups: [u32; 3], args: u64 },
+    /// top-level argument buffer at GPU address `args`. `textures` are
+    /// declared in use right before it (`Cmd::UseTextures`).
+    Dispatch { pipeline: u32, groups: [u32; 3], args: u64, textures: Vec<TextureUse> },
     /// An indirect dispatch of one record at title address `record`: the
     /// run of them up to the next barrier is clamped by one kernel
     /// (`Cmd::ClampIndirectRun`, #32) at the run's start, into `Env::scratch`.
-    DispatchIndirect { pipeline: u32, record: u64, args: u64 },
+    DispatchIndirect { pipeline: u32, record: u64, args: u64, textures: Vec<TextureUse> },
     /// A UAV barrier.
     Barrier,
     /// A title buffer copy or move, in the list's order (`Cmd::CopyBuffers`,
@@ -83,6 +89,11 @@ pub enum ListOp {
     ClearDepth { texture: u32, depth: Option<f32>, stencil: Option<u32> },
     /// A draw into the targets set.
     Draw(Draw),
+    /// The list bound these descriptor heaps (their mirrors' buffers): what
+    /// the draws and dispatches after it bind at the converter's heap and
+    /// sampler heap bind points, until the next one. Shaders index the heaps
+    /// directly, so a list that reads a view needs it.
+    Heaps(Heaps),
 }
 
 /// Why a list was not encoded.
@@ -166,7 +177,7 @@ fn indirect_record(op: &ListOp) -> Option<u64> {
 
 /// The descriptor heaps' native buffers, bound for shaders that index them
 /// directly (top-level tables reach them through GPU addresses anyway).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Heaps {
     pub resources: Option<(u32, u64)>,
     pub samplers: Option<(u32, u64)>,
@@ -255,6 +266,8 @@ struct Plan {
     /// is not open: (texture, colour).
     color_clears: Vec<(u32, [f32; 4])>,
     depth_clear: Option<(u32, Option<f32>, Option<u32>)>,
+    /// Textures the open pass has declared in use, and whether for writing.
+    resident: HashMap<u32, bool>,
 }
 
 struct Encoder {
@@ -284,16 +297,18 @@ impl Encoder {
     ) -> Result<(), Refused> {
         match op {
             ListOp::Barrier | ListOp::Copy(_) => {}
-            ListOp::Dispatch { pipeline, groups, args: a } => {
+            ListOp::Dispatch { pipeline, groups, args: a, textures } => {
                 self.break_pass();
                 let binds = self.binds(*a, args)?;
+                self.declare(textures);
                 self.out.push(Record::dispatch(*pipeline, *groups, [0; 3], &binds, 0, &[]));
                 self.worked = true;
             }
-            ListOp::DispatchIndirect { pipeline, args: a, .. } => {
+            ListOp::DispatchIndirect { pipeline, args: a, textures, .. } => {
                 self.break_pass();
                 let binds = self.binds(*a, args)?;
                 let d = dests.next().expect("one clamped copy per indirect call");
+                self.declare(textures);
                 self.out.push(Record::dispatch_indirect(*pipeline, [0; 3], d, &binds, 0, &[]));
                 self.worked = true;
             }
@@ -313,8 +328,45 @@ impl Encoder {
                 self.clear_in_place(*texture, |p| p.depth_clear = Some((*texture, *depth, *stencil)));
             }
             ListOp::Draw(d) => self.draw(d, dests, args, title)?,
+            ListOp::Heaps(h) => self.env.heaps = *h,
         }
         Ok(())
+    }
+
+    /// Declares `textures` in use by the dispatch that follows (a compute
+    /// encoder has no pass to say it once for: each dispatch names its own).
+    fn declare(&mut self, textures: &[TextureUse]) {
+        let mut once: Vec<TextureUse> = Vec::with_capacity(textures.len());
+        for t in textures {
+            match once.iter_mut().find(|o| o.texture == t.texture) {
+                Some(o) => o.write |= t.write,
+                None => once.push(*t),
+            }
+        }
+        if !once.is_empty() {
+            self.out.push(Record::use_textures(&once));
+        }
+    }
+
+    /// Declares the `textures` of a draw in use by the open pass, those not
+    /// declared since it began (or declared for reading, when a draw writes
+    /// them): the pass's usage lasts until it ends.
+    fn resident(&mut self, textures: &[TextureUse]) {
+        let mut fresh: Vec<TextureUse> = Vec::new();
+        for t in textures {
+            let have = self.plan.resident.get(&t.texture).copied();
+            if have == Some(true) || (have == Some(false) && !t.write) {
+                continue;
+            }
+            self.plan.resident.insert(t.texture, t.write);
+            match fresh.iter_mut().find(|f| f.texture == t.texture) {
+                Some(f) => f.write |= t.write,
+                None => fresh.push(*t),
+            }
+        }
+        if !fresh.is_empty() {
+            self.out.push(Record::use_textures(&fresh));
+        }
     }
 
     /// The bindings every draw and dispatch has: heaps, then the top-level buffer.
@@ -400,6 +452,7 @@ impl Encoder {
         self.out.push(Record::begin_pass(&attachments, depth_pass));
         self.plan.open = true;
         self.plan.state = None;
+        self.plan.resident.clear();
         Ok(())
     }
 
@@ -423,6 +476,7 @@ impl Encoder {
             self.out.push(Record::render_state(&d.state));
             self.plan.state = Some(d.state);
         }
+        self.resident(&d.textures);
         let p = d.primitive;
         self.out.push(match d.geometry {
             Geometry::Direct { vertices, instances, first_vertex, first_instance } => {
@@ -474,7 +528,7 @@ mod tests {
     }
 
     fn dispatch(args: u64) -> ListOp {
-        ListOp::Dispatch { pipeline: 3, groups: [2, 1, 1], args }
+        ListOp::Dispatch { pipeline: 3, groups: [2, 1, 1], args, textures: Vec::new() }
     }
 
     fn env() -> Env {
@@ -519,7 +573,7 @@ mod tests {
 
     #[test]
     fn indirect_runs_are_clamped_at_their_start() {
-        let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE + 32 };
+        let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE + 32, textures: Vec::new() };
         let ops = [dispatch(BASE), ind(0x5010), ind(0x5020), ListOp::Barrier, ind(0x5100)];
         let mut e = env();
         e.scratch = Some(Scratch { buffer: 5, offset: 256, len: 48 });
@@ -573,7 +627,7 @@ mod tests {
 
     #[test]
     fn unlocated_overfull_and_empty_lists_are_refused() {
-        let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE };
+        let ind = |record| ListOp::DispatchIndirect { pipeline: 4, record, args: BASE, textures: Vec::new() };
         assert_eq!(records(&[ind(0x10)], &[], env(), locate, title).err(), Some(Refused::Record));
         assert_eq!(records(&[ind(0x5000), ind(0x5000), ind(0x5000)], &[], env(), locate, title).err(), Some(Refused::Scratch));
         assert_eq!(records(&[dispatch(0x10)], &[], env(), locate, title).err(), Some(Refused::Unlocated));
@@ -585,7 +639,7 @@ mod tests {
     }
 
     fn draw(pipeline: u32, geometry: Geometry) -> ListOp {
-        ListOp::Draw(Draw { state: st(pipeline), primitive: 3, geometry, args: BASE + 64, vertex: vec![(1, 0x5100)] })
+        ListOp::Draw(Draw { state: st(pipeline), primitive: 3, geometry, args: BASE + 64, vertex: vec![(1, 0x5100)], textures: Vec::new() })
     }
 
     fn direct() -> Geometry {
@@ -621,6 +675,7 @@ mod tests {
                 Cmd::Dispatch { .. } => "dispatch",
                 Cmd::Barrier => "barrier",
                 Cmd::ClampIndirectRun { .. } => "clamp",
+                Cmd::UseTextures { .. } => "textures",
                 _ => "other",
             })
             .collect()
@@ -778,5 +833,117 @@ mod tests {
         let ops = [targets(&[11], None), draw(1, direct()), ListOp::Barrier, draw(1, direct())];
         let c = cmds(&records(&ops, &[], env(), locate, title).unwrap());
         assert_eq!(names(&c), ["begin", "state", "draw", "end", "barrier", "begin", "state", "draw", "end"]);
+    }
+
+    fn read(texture: u32) -> TextureUse {
+        TextureUse { texture, write: false }
+    }
+
+    fn written(texture: u32) -> TextureUse {
+        TextureUse { texture, write: true }
+    }
+
+    fn sampling(pipeline: u32, textures: &[TextureUse]) -> ListOp {
+        let ListOp::Draw(mut d) = draw(pipeline, direct()) else { unreachable!() };
+        d.textures = textures.to_vec();
+        ListOp::Draw(d)
+    }
+
+    fn declared(c: &Cmd) -> Vec<TextureUse> {
+        let Cmd::UseTextures { textures } = c else { panic!("{c:?}") };
+        textures.iter().collect()
+    }
+
+    #[test]
+    fn sampled_textures_are_declared_once_a_pass_before_the_draw_that_reads_them() {
+        let ops = [
+            targets(&[11], None),
+            sampling(1, &[read(40), read(41)]),
+            // 40 again: declared already. 42 is new; 41 is read twice.
+            sampling(1, &[read(40), read(42), read(41)]),
+            sampling(1, &[read(40)]),
+            ListOp::Barrier,
+            // A pass of its own: its usage starts over.
+            sampling(1, &[read(40)]),
+        ];
+        let c = cmds(&records(&ops, &[], env(), locate, title).unwrap());
+        assert_eq!(
+            names(&c),
+            [
+                "begin", "state", "textures", "draw", "textures", "draw", "draw", "end", "barrier", "begin", "state", "textures",
+                "draw", "end"
+            ]
+        );
+        assert_eq!(declared(&c[2]), [read(40), read(41)]);
+        assert_eq!(declared(&c[4]), [read(42)]);
+        assert_eq!(declared(&c[11]), [read(40)]);
+    }
+
+    #[test]
+    fn a_draw_that_writes_a_texture_read_before_declares_it_again_and_a_read_after_a_write_is_covered() {
+        let ops = [
+            targets(&[11], None),
+            sampling(1, &[read(40)]),
+            sampling(1, &[written(40), read(41)]),
+            sampling(1, &[read(40)]),
+            sampling(1, &[written(40)]),
+        ];
+        let c = cmds(&records(&ops, &[], env(), locate, title).unwrap());
+        assert_eq!(names(&c), ["begin", "state", "textures", "draw", "textures", "draw", "draw", "draw", "end"]);
+        assert_eq!(declared(&c[2]), [read(40)]);
+        assert_eq!(declared(&c[4]), [written(40), read(41)]);
+    }
+
+    #[test]
+    fn draws_without_textures_declare_nothing() {
+        let ops = [targets(&[11], None), draw(1, direct()), draw(2, direct())];
+        let c = cmds(&records(&ops, &[], env(), locate, title).unwrap());
+        assert_eq!(names(&c), ["begin", "state", "draw", "state", "draw", "end"]);
+    }
+
+    #[test]
+    fn dispatches_declare_their_own_textures_right_before_them() {
+        let with = |textures: Vec<TextureUse>| ListOp::Dispatch { pipeline: 3, groups: [1, 1, 1], args: BASE, textures };
+        let ind = ListOp::DispatchIndirect { pipeline: 4, record: 0x5010, args: BASE, textures: vec![read(7), written(7), read(8)] };
+        let ops = [with(vec![read(5), read(5), written(6)]), with(vec![read(5)]), with(Vec::new()), ind];
+        let mut e = env();
+        e.scratch = Some(Scratch { buffer: 5, offset: 256, len: 16 });
+        let c = cmds(&records(&ops, &[], e, locate, title).unwrap());
+        assert_eq!(names(&c), ["clamp", "textures", "dispatch", "textures", "dispatch", "dispatch", "textures", "other"]);
+        // Named once, written if any use writes; no memory across dispatches
+        // (a compute encoder may end between them).
+        assert_eq!(declared(&c[1]), [read(5), written(6)]);
+        assert_eq!(declared(&c[3]), [read(5)]);
+        assert_eq!(declared(&c[6]), [written(7), read(8)]);
+    }
+
+    #[test]
+    fn heaps_bound_by_the_list_are_bound_by_the_draws_and_dispatches_after_them() {
+        let first = Heaps { resources: Some((20, 0x100)), samplers: Some((21, 0)) };
+        let second = Heaps { resources: Some((22, 0x40)), samplers: None };
+        let ops = [
+            ListOp::Heaps(first),
+            targets(&[11], None),
+            draw(1, direct()),
+            ListOp::Heaps(second),
+            draw(1, direct()),
+            ListOp::Barrier,
+            dispatch(BASE),
+        ];
+        let c = cmds(&records(&ops, &[], env(), locate, title).unwrap());
+        assert_eq!(names(&c), ["begin", "state", "draw", "draw", "end", "barrier", "dispatch"]);
+        let bound = |c: &Cmd| match c {
+            Cmd::Draw { buffers, .. } | Cmd::Dispatch { buffers, .. } => {
+                buffers.iter().filter(|b| b.index < SHARED_BIND_POINTS - 1).map(|b| (b.index, b.buffer, b.offset)).collect::<Vec<_>>()
+            }
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(bound(&c[2]), [(HEAP_INDEX, 20, 0x100), (SAMPLER_INDEX, 21, 0)]);
+        // The second set replaces both (no sampler heap now), across the
+        // barrier too.
+        assert_eq!(bound(&c[3]), [(HEAP_INDEX, 22, 0x40)]);
+        assert_eq!(bound(&c[6]), [(HEAP_INDEX, 22, 0x40)]);
+        // Binding heaps is no work: alone it makes no list.
+        assert_eq!(records(&[ListOp::Heaps(first)], &[], env(), locate, title).err(), Some(Refused::Empty));
     }
 }

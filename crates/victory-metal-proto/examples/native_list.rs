@@ -165,8 +165,8 @@ mod win {
             }
             let args = gpu + at as u64;
             ops.push(match i {
-                0 => ListOp::Dispatch { pipeline: PIPELINE, groups: [1, 1, 1], args },
-                _ => ListOp::DispatchIndirect { pipeline: PIPELINE, record: (RECORDS + 16 * (i - 1)) as u64, args },
+                0 => ListOp::Dispatch { pipeline: PIPELINE, groups: [1, 1, 1], args, textures: Vec::new() },
+                _ => ListOp::DispatchIndirect { pipeline: PIPELINE, record: (RECORDS + 16 * (i - 1)) as u64, args, textures: Vec::new() },
             });
         }
         u32s(COPIED, 2 * N).fill(0xDEAD_BEEF);

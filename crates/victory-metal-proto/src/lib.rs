@@ -33,7 +33,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -186,6 +186,7 @@ pub enum Op {
     DrawMeshIndirect = 33,
     MakeTextureView = 34,
     MakeBufferView = 35,
+    UseTextures = 36,
 }
 
 impl Op {
@@ -227,6 +228,7 @@ impl Op {
             33 => Op::DrawMeshIndirect,
             34 => Op::MakeTextureView,
             35 => Op::MakeBufferView,
+            36 => Op::UseTextures,
             _ => return None,
         })
     }
@@ -245,6 +247,35 @@ pub struct Binding {
     /// The argument table index (`[[buffer(n)]]`).
     pub index: u32,
     pub offset: u64,
+}
+
+/// A texture a draw or dispatch reaches through a descriptor table entry
+/// (`Cmd::UseTextures`): a bridge texture id, and whether shaders write it
+/// (an unordered access view) as well as read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureUse {
+    pub texture: u32,
+    pub write: bool,
+}
+
+/// The textures of a [`Cmd::UseTextures`], as stored: 8 bytes each (the id,
+/// then 1 for read or 3 for read and write).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureUses<'a>(&'a [u8]);
+
+impl<'a> TextureUses<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len() / 8
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = TextureUse> + 'a {
+        self.0.as_chunks::<8>().0.iter().map(|c| TextureUse {
+            texture: u32_at(c, 0),
+            write: u32_at(c, 4) & 2 != 0,
+        })
+    }
 }
 
 /// A root parameter of a DXIL shader's root signature, as D3D12 describes
@@ -374,6 +405,16 @@ pub enum Cmd<'a> {
         elements: u32,
         offset: u64,
         reply: u64,
+    },
+    /// Declares bridge textures (title textures kept by the texture identity
+    /// probe, their views, or `MakeTexture`'s) in use by the commands that
+    /// follow in the open render pass or compute encoder (`useResource`):
+    /// shaders reach a texture through a descriptor table entry's
+    /// `gpuResourceID` only, so Metal must be told it is read (or written)
+    /// there, as `Resident` does for buffers. A texture the Mac side does not
+    /// know is skipped and counted. VERSION 17.
+    UseTextures {
+        textures: TextureUses<'a>,
     },
     /// A metallib, carried in the ring.
     MakeLibrary {
@@ -1172,6 +1213,16 @@ impl Record {
             .u64(offset)
             .u64(reply)
     }
+    /// [`Cmd::UseTextures`].
+    pub fn use_textures(textures: &[TextureUse]) -> Record {
+        let mut r = Record::new(Op::UseTextures)
+            .u32(textures.len() as u32)
+            .u32(0);
+        for t in textures {
+            r = r.u32(t.texture).u32(if t.write { 3 } else { 1 });
+        }
+        r
+    }
     pub fn make_library(id: u32, metallib: &[u8]) -> Record {
         Record::new(Op::MakeLibrary)
             .u32(id)
@@ -1614,6 +1665,14 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 elements: u32_at(p, 12),
                 offset: u64_at(p, 16),
                 reply: u64_at(p, 24),
+            })
+        }
+        Op::UseTextures => {
+            need(8)?;
+            let n = u32_at(p, 0) as usize;
+            need(8 + 8 * n)?;
+            Some(Cmd::UseTextures {
+                textures: TextureUses(&p[8..8 + 8 * n]),
             })
         }
         Op::MakeLibrary => {
@@ -2422,6 +2481,12 @@ mod tests {
             IndirectCall { kind: 0, args: bind(4, 0x10), dest: bind(6, 0x20) },
         ];
         s.push(&Record::clamp_indirect_run(65535, &calls), || {});
+        let used = [
+            TextureUse { texture: 7, write: false },
+            TextureUse { texture: 1 << 20, write: true },
+        ];
+        s.push(&Record::use_textures(&used), || {});
+        s.push(&Record::use_textures(&[]), || {});
         let mut n = 0;
         drain(&s, |c| {
             match (n, c) {
@@ -2561,11 +2626,16 @@ mod tests {
                 (19, Cmd::ClampIndirectRun { widest: 65535, calls: got }) => {
                     assert_eq!(got.iter().collect::<Vec<_>>(), calls)
                 }
+                (20, Cmd::UseTextures { textures }) => {
+                    assert_eq!(textures.len(), 2);
+                    assert_eq!(textures.iter().collect::<Vec<_>>(), used);
+                }
+                (21, Cmd::UseTextures { textures }) => assert!(textures.is_empty()),
                 (n, c) => panic!("record {n}: {c:?}"),
             }
             n += 1;
         });
-        assert_eq!(n, 20);
+        assert_eq!(n, 22);
     }
 
     /// Many records of varying size through a small ring: wraps land at every
