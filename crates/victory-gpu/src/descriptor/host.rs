@@ -521,6 +521,11 @@ impl HostHeap {
         if !sampler {
             crate::bindless::register(&h.viewed);
         }
+        // The native backend's own slots, past the host's (title and
+        // dynamic) and below the null views shaders fall back to.
+        if let Some(m) = &h.mirror {
+            m.native_slots(count + extra, victory_shader::emit::NULL_BUFFER_VIEW - 2);
+        }
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
@@ -692,7 +697,11 @@ impl HostHeap {
             if let Some(index) = pairs.1.pop() {
                 return Some(index);
             }
-            if pairs.0 + 2 <= self.pairs_end {
+            // With the native backend's slots in the mirror (taken from the
+            // top), only below them; without a mirror as before.
+            if pairs.0 + 2 <= self.pairs_end
+                && self.mirror.as_ref().is_none_or(|m| m.reserve_host(pairs.0 + 2))
+            {
                 pairs.0 += 2;
                 return Some(pairs.0 - 2);
             }
@@ -899,6 +908,13 @@ impl HostHeap {
     /// The view-mark table, for the root SRV of shaders marking their writes.
     pub(crate) fn marks(&self) -> Option<&ID3D12Resource> {
         self.marks.as_ref().map(|(buffer, _)| buffer)
+    }
+
+    /// The native slot and offset of title address `at` for a root view the
+    /// shader reads through a view (`native_metal::mirror::Mirror::title_slot`):
+    /// `None` without a mirror, `Some(None)` without a native slot.
+    pub(crate) fn native_root_view(&self, at: u64) -> Option<Option<(u32, u32)>> {
+        self.mirror.as_ref().map(|m| m.title_slot(at))
     }
 
     /// The GPU addresses of the native copies of the view-stride and

@@ -913,10 +913,26 @@ pub(crate) mod mirror {
     /// typed buffer, or a buffer outside the registry).
     static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+    /// Native-only slots of registry runs ([`Mirror::title_slot`]): made,
+    /// (unused), refused because the slots ran out.
+    pub(crate) static TITLE_SLOTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// The native-only slots of a mirror, taken from the top down (`low`
+    /// is the lowest taken), while the host's view pairs grow from below
+    /// up to `host` (`HostHeap::pair`): the two never meet. Those made, by
+    /// registry run (start, length, GPU address).
+    #[derive(Default)]
+    struct NativeSlots {
+        low: u32,
+        host: u32,
+        slots: std::collections::HashMap<(usize, usize, u64), u32>,
+    }
+
     /// One heap's mirror memory, registered with the bridge as a region.
     pub(crate) struct Mirror {
         base: usize,
         len: usize,
+        native: std::sync::Mutex<NativeSlots>,
         /// The GPU address of entry 0.
         #[allow(dead_code)] // read by the native recorder (M3)
         pub(crate) gpu: u64,
@@ -953,7 +969,12 @@ pub(crate) mod mirror {
                 super::private_released(base);
                 return None;
             };
-            Some(Mirror { base, len, gpu })
+            Some(Mirror {
+                base,
+                len,
+                gpu,
+                native: Default::default(),
+            })
         }
 
         /// Writes slot `index`'s entry from `view` (none: cleared).
@@ -968,6 +989,60 @@ pub(crate) mod mirror {
             unsafe {
                 ((self.base + index as usize * ENTRY) as *mut [u64; 3]).write_volatile(entry)
             };
+        }
+
+        /// A native-only slot viewing the registry run of title memory that
+        /// holds `at` (`Registry::run`), and `at`'s offset in it: for root
+        /// views the shader reads through a view (`draw.rs`), whose host
+        /// slot views the host's copy. The slots lie past the host heap's
+        /// own (title and dynamic slots), where shaders may index but the
+        /// host makes nothing; each run gets one, made the first time.
+        /// `None` when the run has no buffer address yet or the slots ran out.
+        pub(crate) fn title_slot(&self, at: u64) -> Option<(u32, u32)> {
+            let (start, len, gpu) = super::run_of(at as usize)?;
+            let offset = u32::try_from(at as usize - start).ok()?;
+            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&slot) = n.slots.get(&(start, len, gpu)) {
+                return Some((slot, offset));
+            }
+            if n.low <= n.host {
+                TITLE_SLOTS[2].fetch_add(1, Relaxed);
+                return None;
+            }
+            n.low -= 1;
+            let slot = n.low;
+            n.slots.insert((start, len, gpu), slot);
+            TITLE_SLOTS[0].fetch_add(1, Relaxed);
+            // SAFETY: the slot is below the end `native_slots` set, inside
+            // our committed memory.
+            unsafe {
+                ((self.base + slot as usize * ENTRY) as *mut [u64; 3])
+                    .write_volatile([gpu, 0, len as u64])
+            };
+            Some((slot, offset))
+        }
+
+        /// The host heap's title and dynamic slots end at `first`; native-only
+        /// slots may go up to `end` (exclusive), taken from the top.
+        pub(crate) fn native_slots(&self, first: u32, end: u32) {
+            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            n.host = first;
+            n.low = end.min((self.len / ENTRY) as u32).max(first);
+        }
+
+        /// The host takes its view pairs up to slot `upto` (exclusive): true,
+        /// and the native slots stay above, unless they already reach there.
+        pub(crate) fn reserve_host(&self, upto: u32) -> bool {
+            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            if n.low == 0 {
+                // `native_slots` not called: no native slots.
+                return true;
+            }
+            if upto > n.low {
+                return false;
+            }
+            n.host = n.host.max(upto);
+            true
         }
     }
 
@@ -1013,6 +1088,19 @@ pub(crate) mod mirror {
     pub(crate) fn counts() -> (u64, u64) {
         (WRITTEN[0].load(Relaxed), WRITTEN[1].load(Relaxed))
     }
+}
+
+/// The registry run around `at` (start, length) and its start's GPU
+/// address, if its canonical buffer's address is already known.
+fn run_of(at: usize) -> Option<(usize, usize, u64)> {
+    let s = state()?;
+    let (start, len) = s.registry.run(at)?;
+    let r = s.registry.resolve(start, len)?;
+    let gpu = s.gpu.get(&r.buffer).map_or(0, |g| {
+        // SAFETY: the Mac side writes the answer once.
+        unsafe { std::ptr::read_volatile(&**g) }
+    });
+    (gpu != 0).then_some((start, len, gpu + r.offset))
 }
 
 /// The GPU address of title range `[at, at + len)` if its canonical buffer's
@@ -1106,6 +1194,25 @@ pub(crate) mod args {
         missing: Option<Missing>,
         /// Every kind missing (bit per [`Missing`]).
         all: u32,
+        /// The kinds of host values in constants (bit per [`HostValue`]).
+        host_kinds: u32,
+    }
+
+    /// Root views read through views at the draw: native slot found, the
+    /// heap has no mirror, no native slot (no registry buffer address, or
+    /// the slots ran out), a null root view.
+    pub(crate) static ROOT_SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// What a constant holding a host value is ([`Missing::HostConstants`]).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum HostValue {
+        /// The offset of a table made afresh in the host heap's dynamic slots.
+        FreshTable = 0,
+        /// The heap slot of the view the host makes of its copy holding a
+        /// root view, which the shader reads through that view.
+        RootViewSlot = 1,
+        /// A root view's offset in that copy.
+        RootViewOffset = 2,
     }
 
     impl<'a> Args<'a> {
@@ -1116,6 +1223,7 @@ pub(crate) mod args {
                 bytes: vec![0; layout.size as usize],
                 missing: None,
                 all: 0,
+                host_kinds: 0,
             };
             if layout.samplers.is_some() {
                 a.miss(Missing::Samplers);
@@ -1131,6 +1239,23 @@ pub(crate) mod args {
         fn miss(&mut self, why: Missing) {
             self.missing.get_or_insert(why);
             self.all |= 1 << why as u32;
+        }
+
+        /// Notes a constant holding a host value of kind `kind`.
+        pub(crate) fn host_value(&mut self, kind: HostValue) {
+            self.host_kinds |= 1 << kind as u32;
+        }
+
+        /// Dword `index` of constants parameter `param` holds `value` in the
+        /// native buffer (a native slot or offset in place of the host's).
+        pub(crate) fn dword(&mut self, param: u32, index: usize, value: u32) {
+            let Some(&at) = self.offsets.get(param as usize) else {
+                return;
+            };
+            let at = at as usize + 4 * index;
+            if let Some(b) = self.bytes.get_mut(at..at + 4) {
+                b.copy_from_slice(&value.to_le_bytes());
+            }
         }
 
         /// Constants `values` of root parameter `param`; `host`: some of
@@ -1188,6 +1313,15 @@ pub(crate) mod args {
                 None => c.whole.fetch_add(1, Relaxed),
                 Some(m) => c.missing[m as usize].fetch_add(1, Relaxed),
             };
+            let host_alone = self.all == 1 << Missing::HostConstants as u32;
+            for k in 0..3 {
+                if self.host_kinds & 1 << k != 0 {
+                    c.host_kinds[k].fetch_add(1, Relaxed);
+                    if host_alone {
+                        c.host_kinds_alone[k].fetch_add(1, Relaxed);
+                    }
+                }
+            }
             for k in 0..KINDS {
                 if self.all & 1 << k != 0 {
                     c.any[k].fetch_add(1, Relaxed);
@@ -1215,6 +1349,10 @@ pub(crate) mod args {
         /// Binds missing each kind at all, and missing that kind alone.
         any: [AtomicU64; KINDS],
         only: [AtomicU64; KINDS],
+        /// Binds with each [`HostValue`], and of them those missing nothing
+        /// but host values.
+        host_kinds: [AtomicU64; 3],
+        host_kinds_alone: [AtomicU64; 3],
         bytes: AtomicU64,
         no_ring: AtomicU64,
     }
@@ -1226,6 +1364,8 @@ pub(crate) mod args {
         missing: [const { AtomicU64::new(0) }; KINDS],
         any: [const { AtomicU64::new(0) }; KINDS],
         only: [const { AtomicU64::new(0) }; KINDS],
+        host_kinds: [const { AtomicU64::new(0) }; 3],
+        host_kinds_alone: [const { AtomicU64::new(0) }; 3],
         bytes: AtomicU64::new(0),
         no_ring: AtomicU64::new(0),
     };
@@ -1280,6 +1420,24 @@ pub(crate) mod args {
             pair(Missing::Strides),
             pair(Missing::ViewAddresses),
             pair(Missing::Memory)
+        );
+        let host = |k: HostValue| {
+            (
+                c.host_kinds[k as usize].load(Relaxed),
+                c.host_kinds_alone[k as usize].load(Relaxed),
+            )
+        };
+        tracing::info!(
+            "native Metal arguments, host values in constants by kind (in all, with nothing else missing): fresh tables {:?}, root view slots {:?}, root view offsets {:?}; native slots of registry runs: {:?} made, {:?} refused (slots ran out); root views at the draw: {:?} native, {:?} without a mirror, {:?} without a native slot, {:?} null",
+            host(HostValue::FreshTable),
+            host(HostValue::RootViewSlot),
+            host(HostValue::RootViewOffset),
+            super::mirror::TITLE_SLOTS[0].load(Relaxed),
+            super::mirror::TITLE_SLOTS[2].load(Relaxed),
+            ROOT_SLOTS[0].load(Relaxed),
+            ROOT_SLOTS[1].load(Relaxed),
+            ROOT_SLOTS[2].load(Relaxed),
+            ROOT_SLOTS[3].load(Relaxed)
         );
     }
 
@@ -1505,6 +1663,19 @@ pub(crate) mod args {
             );
             // A parameter past the layout is ignored, not a panic.
             a.constants(5, &[1], false);
+        }
+
+        /// A native value replaces one dword of a parameter, the others stay.
+        #[test]
+        fn a_native_dword_replaces_the_hosts() {
+            let l = layout(&[view(D3D12_ROOT_PARAMETER_TYPE_SRV), constants(3)], false);
+            let mut a = Args::new(&l);
+            a.constants(1, &[1, 2, 3], false);
+            a.dword(1, 2, 0x40);
+            assert_eq!(&a.bytes[8..20], &[1, 0, 0, 0, 2, 0, 0, 0, 0x40, 0, 0, 0]);
+            // Past the parameter's buffer: ignored.
+            a.dword(1, 9, 1);
+            a.dword(7, 0, 1);
         }
     }
 }

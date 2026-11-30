@@ -171,6 +171,56 @@ impl Registry {
         })
     }
 
+    /// How many bytes from `at` lie in the one canonical buffer `at` resolves
+    /// in: a prefix of a range [`Registry::resolve`] refuses whole.
+    pub fn covered(&self, at: usize) -> Option<usize> {
+        if let Some((&base, v)) = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(b, v)| **b + v.len > at)
+        {
+            let (mut covered_to, mut section_to) = (base + v.len, v.offset + v.len);
+            while let Some(next) = self.views.get(&covered_to) {
+                if next.section != v.section || next.offset != section_to {
+                    break;
+                }
+                covered_to += next.len;
+                section_to += next.len;
+            }
+            return Some(covered_to - at);
+        }
+        let (&base, &(rlen, _)) = self.regions.range(..=at).next_back()?;
+        (at < base + rlen).then(|| base + rlen - at)
+    }
+
+    /// The whole run of title memory around `at` that lies in one canonical
+    /// buffer: its start and length (consecutive views of one section, or a
+    /// private region). Every address in it resolves with every length up to
+    /// the run's end.
+    pub fn run(&self, at: usize) -> Option<(usize, usize)> {
+        if let Some((&base, v)) = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(b, v)| **b + v.len > at)
+        {
+            let (mut start, mut first) = (base, *v);
+            while let Some((&b, p)) = self.views.range(..start).next_back() {
+                if b + p.len != start
+                    || p.section != first.section
+                    || p.offset + p.len != first.offset
+                {
+                    break;
+                }
+                (start, first) = (b, *p);
+            }
+            return Some((start, at - start + self.covered(at)?));
+        }
+        let (&base, &(rlen, _)) = self.regions.range(..=at).next_back()?;
+        (at < base + rlen).then_some((base, rlen))
+    }
+
     fn resolve_physical(&self, at: usize, len: usize) -> Option<Resolved> {
         let (&base, v) = self
             .views
@@ -259,6 +309,52 @@ mod tests {
         assert_eq!(r.resolve(0x1000_0000 + 4 * P + 8, 2 * P - 8), None);
         // A range ending in a gap does not resolve.
         assert_eq!(r.resolve(0x1000_0000 + 5 * P, 2 * P), None);
+    }
+
+    /// `covered` gives the prefix `resolve` takes whole: through
+    /// consecutive views of one section, and to a private region's end.
+    #[test]
+    fn covered_is_the_prefix_that_resolves() {
+        let mut r = two_sections();
+        for k in 0..3 {
+            assert!(r.add_view(0x1000_0000 + k * P, P, 1, (10 + k) * P));
+        }
+        // The next page is from another section: the run ends before it.
+        assert!(r.add_view(0x1000_0000 + 3 * P, P, 2, 0));
+        let at = 0x1000_0000 + P / 2;
+        let n = r.covered(at).unwrap();
+        assert_eq!(n, 3 * P - P / 2);
+        assert!(r.resolve(at, n).is_some());
+        assert!(r.resolve(at, n + 1).is_none());
+        assert_eq!(r.covered(0x3000_0000), None);
+        // A private region: to its end.
+        assert!(r.add_region(0x5000_0000, 4 * P, 7).is_empty());
+        assert_eq!(r.covered(0x5000_0000 + P), Some(3 * P));
+        assert!(r.resolve(0x5000_0000 + P, 3 * P).is_some());
+        assert!(r.resolve(0x5000_0000 + P, 3 * P + 1).is_none());
+        assert_eq!(r.covered(0x5000_0000 + 4 * P), None);
+    }
+
+    /// `run` reaches back and forth through consecutive views of one
+    /// section, stops at a jump or another section, and is a whole region.
+    #[test]
+    fn run_is_the_whole_stretch_in_one_buffer() {
+        let mut r = two_sections();
+        // A jump in the section before, three consecutive pages, another section after.
+        assert!(r.add_view(0x1000_0000, P, 1, 40 * P));
+        for k in 1..4 {
+            assert!(r.add_view(0x1000_0000 + k * P, P, 1, (10 + k) * P));
+        }
+        assert!(r.add_view(0x1000_0000 + 4 * P, P, 2, 0));
+        let run = (0x1000_0000 + P, 3 * P);
+        for at in [run.0, run.0 + P + 5, run.0 + 3 * P - 1] {
+            assert_eq!(r.run(at), Some(run), "{at:#x}");
+        }
+        assert!(r.resolve(run.0, run.1).is_some());
+        assert_eq!(r.run(0x1000_0000 + 8), Some((0x1000_0000, P)));
+        assert_eq!(r.run(0x3000_0000), None);
+        assert!(r.add_region(0x5000_0000, 4 * P, 7).is_empty());
+        assert_eq!(r.run(0x5000_0000 + 3 * P), Some((0x5000_0000, 4 * P)));
     }
 
     #[test]

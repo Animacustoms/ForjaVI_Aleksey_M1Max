@@ -1015,8 +1015,10 @@ impl State {
             let mut roots = Vec::new();
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = vec![0u32; dwords as usize];
-                // Values that are the host's own slots or offsets.
-                let mut host_values = false;
+                // Natively: dwords that differ (offsets from the copy's
+                // start in title memory), and whether a host value is left.
+                let mut native_dwords: Vec<(usize, u32)> = Vec::new();
+                let mut native_host = false;
                 for u in &t.host.user_data {
                     if u.root == RootType::Descriptor
                         && u.dword == 0
@@ -1035,7 +1037,45 @@ impl State {
                     let fresh = made
                         .iter()
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    host_values |= fresh.is_some() || is_root_view_offset(u) || is_root_view(u);
+                    if let Some(a) = &mut native_args {
+                        use crate::native_metal::args::HostValue;
+                        if fresh.is_some() {
+                            a.host_value(HostValue::FreshTable);
+                            native_host = true;
+                        } else if is_root_view_offset(u) || is_root_view(u) {
+                            // A root view read through a view: natively a
+                            // slot of its own viewing the registry run that
+                            // holds the root address, and the offset in it
+                            // (`Mirror::title_slot`), not the host's copy.
+                            let offset_dword = is_root_view_offset(u);
+                            a.host_value(if offset_dword {
+                                HostValue::RootViewOffset
+                            } else {
+                                HostValue::RootViewSlot
+                            });
+                            let address = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                                Some(&Root::View(address)) => address,
+                                _ => 0,
+                            };
+                            let heap = match self.heaps[0] {
+                                0 => crate::memory::heap(),
+                                h => crate::descriptor::heap(h as This).host(),
+                            };
+                            let (k, native) = match (address, heap.and_then(|h| h.native_root_view(address))) {
+                                (0, _) => (3, None),
+                                (_, None) => (1, None),
+                                (_, Some(None)) => (2, None),
+                                (_, Some(Some((slot, offset)))) => (0, Some(if offset_dword { offset } else { slot })),
+                            };
+                            if !offset_dword {
+                                crate::native_metal::args::ROOT_SLOTS[k].fetch_add(1, Ordering::Relaxed);
+                            }
+                            match native {
+                                Some(value) => native_dwords.push((u.index as usize, value)),
+                                None => native_host = true,
+                            }
+                        }
+                    }
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None if is_root_view_offset(u) => {
@@ -1090,7 +1130,10 @@ impl State {
                     }
                 }
                 if let Some(a) = &mut native_args {
-                    a.constants(param, &values, host_values);
+                    a.constants(param, &values, native_host);
+                    for &(index, value) in &native_dwords {
+                        a.dword(param, index, value);
+                    }
                 }
             } else if !t.host.host_reads.is_empty() {
                 // mac (prep115): marks of constant indices and memory alone.
