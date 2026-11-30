@@ -78,6 +78,8 @@ struct Api {
     set_stage_in_mode: unsafe extern "C" fn(P, u32),
     enable_emulation: unsafe extern "C" fn(P, bool),
     copy_vertex_info: unsafe extern "C" fn(P, u32, *mut VersionedVs) -> bool,
+    copy_compute_info: unsafe extern "C" fn(P, u32, *mut VersionedCs) -> bool,
+    release_compute_info: unsafe extern "C" fn(*mut VersionedCs) -> bool,
     release_vertex_info: unsafe extern "C" fn(*mut VersionedVs) -> bool,
     copy_geometry_info: unsafe extern "C" fn(P, u32, *mut VersionedGs) -> bool,
     release_geometry_info: unsafe extern "C" fn(*mut VersionedGs) -> bool,
@@ -116,6 +118,13 @@ struct VersionedLayout {
     names: [*const c_char; 31],
     elements: [InputElement; 31],
     count: u32,
+}
+
+/// `IRVersionedCSInfo` (version 1: `IRCSInfo_1_0`).
+#[repr(C)]
+struct VersionedCs {
+    version: u32,
+    tg_size: [u32; 3],
 }
 
 /// `IRVersionedVSInfo` (version 1.0): the parts of a vertex stage's
@@ -226,6 +235,8 @@ fn api() -> Result<&'static Api, String> {
             set_stage_in_mode: sym!(c"IRCompilerSetStageInGenerationMode"),
             enable_emulation: sym!(c"IRCompilerEnableGeometryAndTessellationEmulation"),
             copy_vertex_info: sym!(c"IRShaderReflectionCopyVertexInfo"),
+            copy_compute_info: sym!(c"IRShaderReflectionCopyComputeInfo"),
+            release_compute_info: sym!(c"IRShaderReflectionReleaseComputeInfo"),
             release_vertex_info: sym!(c"IRShaderReflectionReleaseVertexInfo"),
             copy_geometry_info: sym!(c"IRShaderReflectionCopyGeometryInfo"),
             release_geometry_info: sym!(c"IRShaderReflectionReleaseGeometryInfo"),
@@ -243,6 +254,9 @@ pub struct Converted {
     pub stage_in: Option<Vec<u8>>,
     /// With emulation on: the reflection values the emulation pipeline needs.
     pub emulation: Emulation,
+    /// A compute stage's threadgroup size (its `numthreads`), from the
+    /// converter's reflection: what a dispatch runs per group.
+    pub threads: Option<[u32; 3]>,
 }
 
 /// `IRResourceLocation`.
@@ -459,7 +473,19 @@ pub fn convert(
                     metallib: bytes,
                     stage_in: None,
                     emulation: Emulation::default(),
+                    threads: None,
                 };
+                if stage == victory_metal_proto::STAGE_COMPUTE {
+                    let reflection = (api.reflection_create)();
+                    if (api.get_reflection)(out, stage, reflection) {
+                        let mut c: VersionedCs = std::mem::zeroed();
+                        if (api.copy_compute_info)(reflection, 1, &mut c) {
+                            made.threads = Some(c.tg_size);
+                            (api.release_compute_info)(&mut c);
+                        }
+                    }
+                    (api.reflection_destroy)(reflection);
+                }
                 if emulation {
                     let reflection = (api.reflection_create)();
                     if (api.get_reflection)(out, stage, reflection) {
@@ -530,6 +556,37 @@ mod layout_check {
     /// signatures of every mix of constants (odd and even dword counts),
     /// root views and static samplers (needs Metal Shader Converter; passes
     /// with a note where it is not installed).
+    /// A compute stage's threadgroup size comes from the converter's
+    /// reflection (needs Metal Shader Converter and `VICTORY_HELPER_DXC`, a
+    /// DXC front end; passes with a note where either is missing).
+    #[test]
+    fn the_threadgroup_size_comes_from_the_reflection() {
+        let (Ok(_), Some(dxc)) = (api(), std::env::var_os("VICTORY_HELPER_DXC")) else {
+            eprintln!("Metal Shader Converter or VICTORY_HELPER_DXC missing: not checked");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("victory-msc-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("cs.hlsl"), dir.join("cs.dxil"));
+        std::fs::write(
+            &src,
+            "RWByteAddressBuffer u : register(u0);\n[numthreads(8, 4, 2)] void main(uint3 i : SV_DispatchThreadID) { u.Store(4 * i.x, i.y); }\n",
+        )
+        .unwrap();
+        let ok = std::process::Command::new(dxc)
+            .args(["-T", "cs_6_0", "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "DXC failed");
+        let dxil = std::fs::read(&out).unwrap();
+        let uav = RootParam { kind: 4, register: 0, space: 0, value: 0, visibility: 0 };
+        let made = convert(&dxil, victory_metal_proto::STAGE_COMPUTE, 0xc00, std::iter::once(uav), &[], &[], false).unwrap();
+        assert_eq!(made.threads, Some([8, 4, 2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_layout_rule_matches_the_converter() {
         if api().is_err() {

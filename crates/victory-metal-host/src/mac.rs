@@ -185,6 +185,7 @@ fn serve(shared: Shared) {
         depth: crate::depth::DepthStates::default(),
         clamp: None,
         clamp_run: None,
+        compute_threads: HashMap::new(),
         budget: None,
     };
     shared.header().alive.store(1, Ordering::Release);
@@ -266,6 +267,9 @@ struct Server {
     clamp: Option<Option<Pipeline>>,
     /// The same for runs of calls (`victory_clamp_indirect_run`).
     clamp_run: Option<Option<Pipeline>>,
+    /// Converted compute pipelines' threadgroup sizes: what a dispatch
+    /// asking for none (`threads` all 0) runs per group.
+    compute_threads: HashMap<u32, [u32; 3]>,
     /// The open command buffer's indirect budget word, by that buffer's
     /// address (`Cmd::ClampIndirect`).
     budget: Option<(usize, Buffer)>,
@@ -293,7 +297,8 @@ struct Done(u32, Result<Made, String>);
 
 /// What a conversion made: a compute pipeline, or a graphics stage's function.
 enum Made {
-    Pipeline(Pipeline),
+    /// A compute pipeline and its threadgroup size, if the converter gave it.
+    Pipeline(Pipeline, Option<[u32; 3]>),
     Function(crate::render::Stage),
 }
 
@@ -960,8 +965,11 @@ impl Server {
             };
             self.pending.remove(&id);
             match made {
-                Ok(Made::Pipeline(p)) => {
+                Ok(Made::Pipeline(p, threads)) => {
                     self.pipelines.insert(id, p);
+                    if let Some(t) = threads {
+                        self.compute_threads.insert(id, t);
+                    }
                 }
                 Ok(Made::Function(f)) => {
                     self.functions.insert(id, f);
@@ -1156,6 +1164,14 @@ impl Server {
                     height: v[1] as usize,
                     depth: v[2] as usize,
                 };
+                let threads = match (threads, self.compute_threads.get(&pipeline)) {
+                    ([0, 0, 0], Some(t)) => *t,
+                    ([0, 0, 0], None) => {
+                        shared.fail(&format!("dispatch of pipeline {pipeline} with no threadgroup size"));
+                        return;
+                    }
+                    (t, _) => t,
+                };
                 enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
             }
             Cmd::DispatchIndirect {
@@ -1201,6 +1217,14 @@ impl Server {
                     // SAFETY: Metal copies the bytes during the call.
                     unsafe { enc.setBytes_length_atIndex(ptr, bytes.len(), bytes_index as usize) };
                 }
+                let threads = match (threads, self.compute_threads.get(&pipeline)) {
+                    ([0, 0, 0], Some(t)) => *t,
+                    ([0, 0, 0], None) => {
+                        shared.fail(&format!("indirect dispatch of pipeline {pipeline} with no threadgroup size"));
+                        return;
+                    }
+                    (t, _) => t,
+                };
                 let size = MTLSize {
                     width: threads[0] as usize,
                     height: threads[1] as usize,
@@ -1389,7 +1413,7 @@ fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Mad
     }
     device
         .newComputePipelineStateWithFunction_error(&f)
-        .map(Made::Pipeline)
+        .map(|p| Made::Pipeline(p, converted.threads))
         .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
 }
 
