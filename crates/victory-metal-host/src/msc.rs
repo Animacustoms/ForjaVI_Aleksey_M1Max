@@ -626,77 +626,167 @@ mod layout_check {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    /// DXC's `profile` compile of HLSL `source` (an `ms_6_5` mesh shader, say), or
+    /// `None` with a note where the compiler is not there: the front end
+    /// `VICTORY_HELPER_DXC` names, else `target/dxc-d3dmetal` (what
+    /// `tools/macos/dxc-d3dmetal.sh` builds and `tools/macos/victory.sh` makes), over
+    /// D3DMetal's `libdxcompiler` (`DXC_LIB`, else the one next to the Wine `WINE`
+    /// names, else CrossOver's cache). `VICTORY_REQUIRE_MSC=1` makes a missing
+    /// converter or compiler a failure, not a note.
+    fn dxc(profile: &str, source: &str) -> Option<Vec<u8>> {
+        let missing = |why: &str| -> Option<Vec<u8>> {
+            assert!(
+                std::env::var_os("VICTORY_REQUIRE_MSC").is_none(),
+                "VICTORY_REQUIRE_MSC is set and {why}"
+            );
+            eprintln!("{why}: not checked");
+            None
+        };
+        if api().is_err() {
+            return missing("Metal Shader Converter is not installed");
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let helper = std::env::var_os("VICTORY_HELPER_DXC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("target/dxc-d3dmetal"));
+        if !helper.is_file() {
+            return missing("no DXC front end (VICTORY_HELPER_DXC, tools/macos/dxc-d3dmetal.sh)");
+        }
+        let resources = "lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib";
+        let lib = std::env::var_os("DXC_LIB")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let wine = std::env::var_os("WINE").map(std::path::PathBuf::from);
+                let cache = std::env::var_os("HOME").map(|h| {
+                    std::path::Path::new(&h).join("Library/Caches/victory-macos/target/wine-cx/bin/wine")
+                });
+                [wine, cache]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| Some(w.parent()?.parent()?.join(resources)))
+                    .find(|p| p.is_file())
+            });
+        let Some(lib) = lib else {
+            return missing("no libdxcompiler (DXC_LIB)");
+        };
+        // One folder for each compile: tests run in parallel.
+        static COMPILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "victory-msc-dxc-{}-{}",
+            std::process::id(),
+            COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("shader.hlsl"), dir.join("shader.dxil"));
+        std::fs::write(&src, source).unwrap();
+        let run = std::process::Command::new(helper)
+            .env("DXC_LIB", lib)
+            .args(["-T", profile, "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "DXC refused the {profile} source: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let dxil = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(dxil)
+    }
+
+    /// A compute stage's threadgroup size comes from the converter's
+    /// reflection (needs Metal Shader Converter and a DXC front end, see
+    /// [`dxc`]; passes with a note where they are missing).
+    #[test]
+    fn the_threadgroup_size_comes_from_the_reflection() {
+        let Some(dxil) = dxc(
+            "cs_6_0",
+            "RWByteAddressBuffer u : register(u0);\n[numthreads(8, 4, 2)] void main(uint3 i : SV_DispatchThreadID) { u.Store(4 * i.x, i.y); }\n",
+        ) else {
+            return;
+        };
+        let uav = RootParam { kind: 4, register: 0, space: 0, value: 0, visibility: 0 };
+        let made = convert(&dxil, victory_metal_proto::STAGE_COMPUTE, 0xc00, std::iter::once(uav), &[], &[], false).unwrap();
+        assert_eq!(made.threads, Some([8, 4, 2]));
+    }
+
+    /// A mesh stage's `numthreads` come from the converter's reflection too
+    /// (same requirements): the size a mesh draw of size 0 runs. Counts of
+    /// one, a wave, the most D3D12 allows, and the multi-dimensional forms;
+    /// with the root signature flags of compute (0xc00) and those the game
+    /// converts graphics stages with (0xc01).
+    #[test]
+    fn the_mesh_threadgroup_size_comes_from_the_reflection() {
+        for threads in ["1, 1, 1", "32, 1, 1", "128, 1, 1", "8, 4, 2", "16, 2, 1"] {
+            let source = format!(
+                "struct V {{ float4 p : SV_Position; }};\n[numthreads({threads})] [outputtopology(\"triangle\")]\nvoid main(uint t : SV_GroupIndex, out vertices V v[3], out indices uint3 i[1]) {{ SetMeshOutputCounts(3, 1); if (t < 3) v[t].p = float4(t, 0, 0, 1); if (t == 0) i[0] = uint3(0, 1, 2); }}\n"
+            );
+            let Some(dxil) = dxc("ms_6_5", &source) else {
+                return;
+            };
+            let want: Vec<u32> = threads.split(", ").map(|n| n.parse().unwrap()).collect();
+            for flags in [0xc00, 0xc01] {
+                let made = convert(&dxil, victory_metal_proto::STAGE_MESH, flags, std::iter::empty(), &[], &[], false)
+                    .unwrap_or_else(|e| panic!("numthreads({threads}), flags {flags:#x}: {e}"));
+                assert_eq!(made.threads, Some([want[0], want[1], want[2]]), "numthreads({threads}), flags {flags:#x}");
+                assert_eq!(made.emulation.payload_bytes, 0, "numthreads({threads}): a mesh stage without a payload");
+            }
+        }
+    }
+
+    /// An amplification stage's `numthreads` and payload size, and the mesh
+    /// stage that takes the payload: the sizes a pipeline with an object
+    /// stage needs (the object threads of a dispatch, the payload memory of
+    /// the pipeline).
+    #[test]
+    fn the_amplification_stage_reflects_its_threads_and_payload() {
+        let payload = "struct Payload { uint count; float4 data[3]; };\n";
+        let amplification = format!(
+            "{payload}groupshared Payload shared_payload;\n[numthreads(16, 2, 1)] void main(uint t : SV_GroupIndex) {{ shared_payload.count = t; shared_payload.data[t % 3] = float4(t, 0, 0, 1); DispatchMesh(2, 1, 1, shared_payload); }}\n"
+        );
+        let mesh = format!(
+            "{payload}struct V {{ float4 p : SV_Position; }};\n[numthreads(64, 1, 1)] [outputtopology(\"triangle\")]\nvoid main(uint t : SV_GroupIndex, in payload Payload pl, out vertices V v[3], out indices uint3 i[1]) {{ SetMeshOutputCounts(3, 1); if (t < 3) v[t].p = pl.data[t]; if (t == 0) i[0] = uint3(0, 1, 2); }}\n"
+        );
+        let (Some(a), Some(m)) = (dxc("as_6_5", &amplification), dxc("ms_6_5", &mesh)) else {
+            return;
+        };
+        let a = convert(&a, victory_metal_proto::STAGE_AMPLIFICATION, 0xc01, std::iter::empty(), &[], &[], false).unwrap();
+        assert_eq!(a.threads, Some([16, 2, 1]), "the amplification stage's numthreads");
+        // The payload the stage declares (a dword and three float4s: 52 bytes), as the converter counts it.
+        assert!(a.emulation.payload_bytes >= 52, "{} bytes", a.emulation.payload_bytes);
+        let m = convert(&m, victory_metal_proto::STAGE_MESH, 0xc01, std::iter::empty(), &[], &[], false).unwrap();
+        assert_eq!(m.threads, Some([64, 1, 1]), "the mesh stage's numthreads");
+        assert_eq!(
+            m.emulation.payload_bytes, a.emulation.payload_bytes,
+            "the mesh stage reads the payload the amplification stage writes"
+        );
+    }
+
+    /// A known limit (docs/metal/COMPATIBILITY.md): the converter refuses
+    /// `WaveSize(64)` and takes 32, so a console wave of 64 lanes has to reach
+    /// it as two waves of 32 (`Options::host_wave32`). Needs the same as the
+    /// reflection tests.
+    #[test]
+    fn a_wave_size_of_64_is_refused_and_32_is_taken() {
+        for (size, taken) in [(32, true), (64, false)] {
+            let source = format!(
+                "RWByteAddressBuffer u : register(u0);\n[WaveSize({size})] [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {{ u.Store(4 * i, WaveGetLaneIndex()); }}\n"
+            );
+            let Some(dxil) = dxc("cs_6_6", &source) else {
+                return;
+            };
+            let uav = RootParam { kind: 4, register: 0, space: 0, value: 0, visibility: 0 };
+            let made = convert(&dxil, victory_metal_proto::STAGE_COMPUTE, 0xc00, std::iter::once(uav), &[], &[], false);
+            assert_eq!(made.is_ok(), taken, "WaveSize({size}): {:?}", made.map(|m| m.threads));
+        }
+    }
+
     /// `TopLevel::new` gives the offsets the converter gives, on root
     /// signatures of every mix of constants (odd and even dword counts),
     /// root views and static samplers (needs Metal Shader Converter; passes
     /// with a note where it is not installed).
-    /// A compute stage's threadgroup size comes from the converter's
-    /// reflection (needs Metal Shader Converter and `VICTORY_HELPER_DXC`, a
-    /// DXC front end, with `DXC_LIB`; passes with a note where they are missing).
-    #[test]
-    fn the_threadgroup_size_comes_from_the_reflection() {
-        let (Ok(_), Some(dxc)) = (api(), std::env::var_os("VICTORY_HELPER_DXC")) else {
-            eprintln!("Metal Shader Converter or VICTORY_HELPER_DXC missing: not checked");
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("victory-msc-threads-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (src, out) = (dir.join("cs.hlsl"), dir.join("cs.dxil"));
-        std::fs::write(
-            &src,
-            "RWByteAddressBuffer u : register(u0);\n[numthreads(8, 4, 2)] void main(uint3 i : SV_DispatchThreadID) { u.Store(4 * i.x, i.y); }\n",
-        )
-        .unwrap();
-        let ok = std::process::Command::new(dxc)
-            .args(["-T", "cs_6_0", "-E", "main", "-Fo"])
-            .arg(&out)
-            .arg(&src)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            // The front end needs D3DMetal's libdxcompiler (`DXC_LIB`).
-            eprintln!("DXC failed (DXC_LIB not set?): not checked");
-            return;
-        }
-        let dxil = std::fs::read(&out).unwrap();
-        let uav = RootParam { kind: 4, register: 0, space: 0, value: 0, visibility: 0 };
-        let made = convert(&dxil, victory_metal_proto::STAGE_COMPUTE, 0xc00, std::iter::once(uav), &[], &[], false).unwrap();
-        assert_eq!(made.threads, Some([8, 4, 2]));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A mesh stage's threadgroup size comes from the converter's reflection
-    /// too (same requirements as the compute one).
-    #[test]
-    fn the_mesh_threadgroup_size_comes_from_the_reflection() {
-        let (Ok(_), Some(dxc)) = (api(), std::env::var_os("VICTORY_HELPER_DXC")) else {
-            eprintln!("Metal Shader Converter or VICTORY_HELPER_DXC missing: not checked");
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("victory-msc-mesh-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (src, out) = (dir.join("ms.hlsl"), dir.join("ms.dxil"));
-        std::fs::write(
-            &src,
-            "struct V { float4 p : SV_Position; };\n[numthreads(32, 1, 1)] [outputtopology(\"triangle\")]\nvoid main(uint t : SV_GroupIndex, out vertices V v[3], out indices uint3 i[1]) { SetMeshOutputCounts(3, 1); if (t < 3) v[t].p = float4(t, 0, 0, 1); if (t == 0) i[0] = uint3(0, 1, 2); }\n",
-        )
-        .unwrap();
-        let ok = std::process::Command::new(dxc)
-            .args(["-T", "ms_6_5", "-E", "main", "-Fo"])
-            .arg(&out)
-            .arg(&src)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            eprintln!("DXC failed (DXC_LIB not set?): not checked");
-            return;
-        }
-        let dxil = std::fs::read(&out).unwrap();
-        let made = convert(&dxil, victory_metal_proto::STAGE_MESH, 0xc00, std::iter::empty(), &[], &[], false).unwrap();
-        assert_eq!(made.threads, Some([32, 1, 1]));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn the_layout_rule_matches_the_converter() {
         if api().is_err() {
