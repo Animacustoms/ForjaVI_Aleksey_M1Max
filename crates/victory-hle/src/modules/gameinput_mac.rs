@@ -115,7 +115,7 @@ struct Latch {
     triggers: [f32; 2],
     /// While readings are held as handed out: since when (µs).
     holding: Option<u64>,
-    /// The last hand-out (µs).
+    /// The last hand-out or latch reset (µs).
     handed: u64,
 }
 
@@ -133,8 +133,12 @@ impl Latch {
     }
 
     fn apply(&mut self, pad: PadState, now: u64, hold: u64) -> PadState {
-        if self.holding.is_none() && now.saturating_sub(self.handed) >= LATCH_MAX {
-            self.hand_out(now);
+        if now.saturating_sub(self.handed) >= LATCH_MAX {
+            // Expiry discards unread input. Only a real reading starts a hold.
+            *self = Self {
+                handed: now,
+                ..Self::default()
+            };
         }
         let host = pad.buttons;
         self.again |= self.up & host;
@@ -1140,6 +1144,31 @@ mod tests {
         assert_eq!(buttons(&mut mac, 0, 20), A);
         // Never handed out: shown as the host has it after `LATCH_MAX`.
         assert_eq!(buttons(&mut mac, 0, LATCH_MAX + 1), 0);
+    }
+
+    #[test]
+    fn unread_latch_expires_to_live_input_at_the_max_interval() {
+        const B: u32 = 8;
+        let mut mac = latch_for_tests(LATCH_HOLD);
+        mac.latch(0, pad(A, 0.75), 10);
+        let before = mac.latch(0, pad(0, 0.0), LATCH_MAX - 1).unwrap();
+        assert_eq!((before.buttons, before.left_trigger), (A, 0.75));
+
+        let expired = mac.latch(0, pad(B, 0.25), LATCH_MAX).unwrap();
+        assert_eq!((expired.buttons, expired.left_trigger), (B, 0.25));
+        let next = mac.latch(0, pad(0, 0.0), LATCH_MAX + 1).unwrap();
+        assert_eq!((next.buttons, next.left_trigger), (B, 0.25));
+    }
+
+    #[test]
+    fn unread_latch_expires_even_after_a_polling_gap() {
+        let mut mac = latch_for_tests(LATCH_HOLD);
+        assert_eq!(buttons(&mut mac, 0, 10), 0);
+        mac.handed(0, 11);
+        assert_eq!(buttons(&mut mac, A, 12), 0);
+
+        // The tap ends before polling resumes, and the last read is too old.
+        assert_eq!(buttons(&mut mac, 0, 11 + LATCH_MAX), 0);
     }
 
     #[test]
