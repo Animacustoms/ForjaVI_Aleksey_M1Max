@@ -856,6 +856,18 @@ impl State {
             list.note_memory_program(&p.name);
         }
         crate::native_metal::census::draw(p.pso.as_raw() as usize, compute);
+        if crate::native_metal::recorder::on() {
+            // Texture and sampler descriptors are 8 and 4 dwords of image
+            // or sampler state; buffers 4 dwords (V#).
+            let textures = p.stages.iter().any(|s| {
+                s.translated().used.iter().any(|u| {
+                    u.kind == ResourceType::Sampler
+                        || (matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8)
+                })
+            });
+            let targets = !compute && (!self.targets.is_empty() || self.depth != 0);
+            crate::native_metal::recorder::bind(list, p.pso.as_raw() as usize, compute, targets, textures);
+        }
         self.pass_plan.work(compute, !compute && p.native_raster.is_none() && crate::native_metal::pipelines_on());
         // The native backend's top-level argument buffer, filled beside the
         // host's root arguments (`VICTORY_METAL_ARGS=1`).
@@ -1491,6 +1503,7 @@ impl State {
         self.bind_heaps(list, false);
         list.keep(&resource);
         list.count_write();
+        list.block_native(crate::native_metal::recorder::CLEAR);
         let gpu = visible.gpu(slot);
         // SAFETY: an open list; both slots view the live resource.
         unsafe {

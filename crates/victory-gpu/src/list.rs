@@ -1942,6 +1942,9 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_draw();
+    if let Some(list) = host_list(this) {
+        list.block_native(crate::native_metal::recorder::INDIRECT);
+    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };

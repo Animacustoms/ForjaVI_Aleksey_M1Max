@@ -1426,6 +1426,154 @@ pub(crate) mod census {
     }
 }
 
+/// The count-only recorder (`VICTORY_METAL_RECORD=1`, RENDER_PATH.md step
+/// 3): which submissions could run on the native queue whole as things
+/// stand, and what stops the others. Nothing it sees changes what goes to
+/// D3D12.
+pub(crate) mod recorder {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// A draw or dispatch whose pipeline has no native copy (refused, or
+    /// not answered yet).
+    pub(crate) const PIPELINE: u32 = 1 << 0;
+    /// A draw with render targets or depth: not native textures yet.
+    pub(crate) const TARGETS: u32 = 1 << 1;
+    /// A stage reading texture or sampler descriptors.
+    pub(crate) const TEXTURES: u32 = 1 << 2;
+    /// An indirect execution.
+    pub(crate) const INDIRECT: u32 = 1 << 3;
+    /// A title buffer copy or move (a CPU step at submission today).
+    pub(crate) const COPY: u32 = 1 << 4;
+    /// An immediate or bottom-of-pipe value write (CPU, after the list).
+    pub(crate) const WRITE: u32 = 1 << 5;
+    /// A UAV clear.
+    pub(crate) const CLEAR: u32 = 1 << 6;
+    /// A root argument with no native equivalent (for the top-level
+    /// argument buffer, issue #16).
+    #[allow(dead_code)] // set by the argument buffer's resolve
+    pub(crate) const ROOT_ARGS: u32 = 1 << 7;
+    const REASONS: usize = 8;
+    const NAMES: [&str; REASONS] = [
+        "pipeline",
+        "render targets",
+        "textures",
+        "indirect",
+        "title copies",
+        "immediate writes",
+        "UAV clears",
+        "root arguments",
+    ];
+
+    /// Whether it runs (`VICTORY_METAL_RECORD=1`, bridge on). The switch
+    /// is read first, so lists never connect to the bridge through it.
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_RECORD") && super::on())
+    }
+
+    /// Draws and dispatches: all, and with nothing of their own in the way
+    /// (pipeline made, no targets, no textures); per reason, how many it
+    /// stopped.
+    static BINDS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+    static BIND_REASONS: [[AtomicU64; REASONS]; 2] = [const { [const { AtomicU64::new(0) }; REASONS] }; 2];
+
+    /// A draw or dispatch (`compute`) of host pipeline `key` in `list`.
+    pub(crate) fn bind(list: &crate::host::HostList, key: usize, compute: bool, targets: bool, textures: bool) {
+        let mut bits = 0;
+        if super::pipeline_answer(key) != Some(1) {
+            bits |= PIPELINE;
+        }
+        if targets {
+            bits |= TARGETS;
+        }
+        if textures {
+            bits |= TEXTURES;
+        }
+        let c = usize::from(compute);
+        BINDS[c][0].fetch_add(1, Relaxed);
+        if bits == 0 {
+            BINDS[c][1].fetch_add(1, Relaxed);
+        }
+        for (i, r) in BIND_REASONS[c].iter().enumerate() {
+            if bits & 1 << i != 0 {
+                r.fetch_add(1, Relaxed);
+            }
+        }
+        list.block_native(bits);
+    }
+
+    /// Submissions with work: all, native whole; per reason, those it is
+    /// in, and those it alone stops (what solving it would free).
+    static SUBMISSIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static WORK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static IN: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
+    static ALONE: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// A submission: per list its (draws, dispatches) and reasons.
+    pub(crate) fn submission(lists: impl Iterator<Item = ((u64, u64), u32)>) {
+        if !on() {
+            return;
+        }
+        let (work, bits) = lists.fold((0, 0), |a, ((d, c), b)| (a.0 + d + c, a.1 | b));
+        if work == 0 {
+            return;
+        }
+        SUBMISSIONS[0].fetch_add(1, Relaxed);
+        WORK[0].fetch_add(work, Relaxed);
+        if bits == 0 {
+            SUBMISSIONS[1].fetch_add(1, Relaxed);
+            WORK[1].fetch_add(work, Relaxed);
+        }
+        for i in 0..REASONS {
+            if bits & 1 << i != 0 {
+                IN[i].fetch_add(1, Relaxed);
+                if bits == 1 << i {
+                    ALONE[i].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        report();
+    }
+
+    fn report() {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let load = |a: &[AtomicU64]| a.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>();
+        let (s, w, inn, alone) = (load(&SUBMISSIONS), load(&WORK), load(&IN), load(&ALONE));
+        let reasons = NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("{n} {}/{}", inn[i], alone[i]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            "native Metal recorder: {} of {} submissions with work could run natively whole ({} of {} draws and dispatches); in / alone stopping: {reasons}",
+            s[1],
+            s[0],
+            w[1],
+            w[0]
+        );
+        let line = |c: usize| {
+            let b = load(&BINDS[c]);
+            let r = load(&BIND_REASONS[c]);
+            let by = NAMES[..3]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{n} {}", r[i]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} of {} clear ({by})", b[1], b[0])
+        };
+        tracing::info!("native Metal recorder, per bind: draws {}; dispatches {}", line(0), line(1));
+    }
+}
+
 /// Whether `[at, at + len)` lies in one registered buffer.
 fn resolves(at: usize, len: usize) -> bool {
     state().is_some_and(|s| s.registry.resolve(at, len).is_some())

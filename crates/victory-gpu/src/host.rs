@@ -1312,6 +1312,9 @@ pub(crate) struct HostList {
     /// The title's dispatches recorded since the last reset (of `writes`,
     /// which counts draws too): the native Metal census of lists.
     dispatches: std::sync::atomic::AtomicU64,
+    /// Why the list can't run on the native queue as it stands
+    /// (`crate::native_metal::recorder` bits), since the last reset.
+    native_blockers: std::sync::atomic::AtomicU32,
     /// Clamped arguments of the list's indirect draws that the list before
     /// it writes ([`HostList::clamp_room`]).
     hoisted: Mutex<Hoisted>,
@@ -1769,6 +1772,7 @@ impl Host {
                 writes: Default::default(),
                 orders: Default::default(),
                 dispatches: Default::default(),
+                native_blockers: Default::default(),
                 hoisted: Mutex::default(),
                 clamp_batch: Mutex::new(None),
                 dispatch_batch: Mutex::default(),
@@ -1969,6 +1973,7 @@ impl Host {
         crate::native_metal::census::submission(runs.iter().map(|l| l.work_counts()));
         crate::native_metal::census::writes(runs.iter().map(|l| l.native_writes()));
         crate::native_metal::census::copies(runs.iter().map(|l| l.native_copies()));
+        crate::native_metal::recorder::submission(runs.iter().map(|l| (l.work_counts(), l.native_blockers())));
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         // The one before, if the host GPU was not waited for, is finished
@@ -3365,6 +3370,7 @@ impl HostList {
         self.writes.store(0, Ordering::Relaxed);
         self.orders.store(0, Ordering::Relaxed);
         self.dispatches.store(0, Ordering::Relaxed);
+        self.native_blockers.store(0, Ordering::Relaxed);
         self.own_budget();
         {
             let mut hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
@@ -3956,6 +3962,7 @@ impl HostList {
 
     fn defer_title_copy(&self, step: Step) {
         self.count_write();
+        self.block_native(crate::native_metal::recorder::COPY);
         let mut deferred = self.deferred();
         deferred.copies.push(step);
         deferred.refreshed.clear();
@@ -4165,6 +4172,7 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.count_write();
+        self.block_native(crate::native_metal::recorder::WRITE);
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
@@ -4443,6 +4451,19 @@ impl HostList {
     pub(crate) fn count_write(&self) {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.orders.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records why the list can't go to the native queue whole
+    /// (`crate::native_metal::recorder`; nothing unless it is on).
+    pub(crate) fn block_native(&self, bits: u32) {
+        if crate::native_metal::recorder::on() {
+            self.native_blockers.fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    /// The recorder's reasons gathered since the reset.
+    pub(crate) fn native_blockers(&self) -> u32 {
+        self.native_blockers.load(Ordering::Relaxed)
     }
 
     /// Counts a dispatch of the title's: it may write indirect arguments,

@@ -55,3 +55,26 @@ What remains:
 2. The mirror heap and the top-level argument buffer, filled beside the D3D12 path, checked against what the D3D12 path binds (census: entries per draw that resolve).
 3. A recorder: `draw.rs` calls feed a native command list as well as the host list (`VICTORY_METAL_RECORD=1`). It counts how many submissions could go native whole, and why the others can't.
 4. `VICTORY_METAL_SUBMIT=1`: such submissions execute natively and skip the D3D12 list. Correctness is checked by frame capture against the D3D12 path in the prison cell and the opening. Then frame time, pacing and loading are benchmarked.
+
+## Measured: the count-only recorder (step 3), 16 GB M4, prison cell
+`VICTORY_METAL=1 VICTORY_METAL_PIPELINES=1 VICTORY_METAL_RECORD=1`, Series S at 1280x720. This was the second session, with converted stages from a disk cache (#17), so the pipelines were made: compute 1,215/1,215, render 1,775/1,782 by the end. About 9 minutes of play.
+
+- **0 of 12,641 submissions with work could run natively whole.**
+- The reasons, as "submissions it is in / submissions it alone stops":
+
+  | Reason | In | Alone stops |
+  |---|---:|---:|
+  | Immediate or bottom-of-pipe writes | 12,091 (96 %) | 1,011 |
+  | Texture or sampler descriptors | 11,509 | 0 |
+  | Render targets | 7,824 | 0 |
+  | Indirect | 7,004 | 0 |
+  | Title copies | 6,013 | 0 |
+  | Pipeline (not made yet) | 3,517 | 0 |
+  | UAV clears | 0 | 0 |
+
+- Per bind:
+  - draws: 0 of 2.05 M are clear. All have render targets, about half read textures, and 1.29 M had no render pipeline yet when bound.
+  - dispatches: 1.09 M of 1.93 M are clear (56 %); textures hold up the rest.
+- What this says about the order of work:
+  1. GPU-side value writes (BINDING_SYNC §2.3: a tiny dispatch storing the value into title memory) come first. They are in nearly every submission, and on their own they free 8 % of submissions.
+  2. Then native textures, which every draw needs (as render targets) and which 44 % of dispatches read.
