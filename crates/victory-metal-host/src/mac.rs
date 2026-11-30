@@ -206,7 +206,7 @@ struct Server {
     libraries: HashMap<u32, Library>,
     pipelines: HashMap<u32, Pipeline>,
     /// Graphics stages' functions, by their ids, for render pipelines.
-    functions: HashMap<u32, crate::render::Function>,
+    functions: HashMap<u32, crate::render::Stage>,
     render_pipelines: HashMap<u32, crate::render::RenderPipeline>,
     /// DXGI formats seen without a Metal match (each logged once).
     unknown_formats: HashSet<u32>,
@@ -236,6 +236,8 @@ struct Job {
     flags: u32,
     params: Vec<u8>,
     samplers: Vec<u8>,
+    /// The pipeline's input layout (a vertex stage).
+    inputs: Vec<crate::msc::Input>,
     dxil: Vec<u8>,
 }
 
@@ -247,7 +249,7 @@ struct Done(u32, Result<Made, String>);
 /// What a conversion made: a compute pipeline, or a graphics stage's function.
 enum Made {
     Pipeline(Pipeline),
-    Function(crate::render::Function),
+    Function(crate::render::Stage),
 }
 
 /// What crosses to and from the conversion threads.
@@ -555,6 +557,7 @@ impl Server {
                 flags,
                 params,
                 samplers,
+                inputs,
                 dxil,
                 reply,
             } => {
@@ -565,6 +568,18 @@ impl Server {
                     flags,
                     params: params.to_vec(),
                     samplers: samplers.to_vec(),
+                    inputs: inputs
+                        .iter()
+                        .map(|e| crate::msc::Input {
+                            name: e.name.to_string(),
+                            index: e.index,
+                            format: e.format,
+                            slot: e.slot,
+                            offset: e.offset,
+                            step_rate: e.step_rate,
+                            class: e.class,
+                        })
+                        .collect(),
                     dxil: dxil.to_vec(),
                 };
                 self.convert(job, reply);
@@ -725,21 +740,33 @@ const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
 
 /// Converts `job`'s DXIL and makes its compute pipeline.
 fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Made, String> {
-    let metallib = crate::msc::convert(
+    let converted = crate::msc::convert(
         &job.dxil,
         job.stage,
         job.flags,
         root_params(&job.params),
         &job.samplers,
+        &job.inputs,
     )?;
     let lib = device
-        .newLibraryWithData_error(&DispatchData::from_bytes(&metallib))
+        .newLibraryWithData_error(&DispatchData::from_bytes(&converted.metallib))
         .map_err(|e| format!("converted metallib: {}", e.localizedDescription()))?;
     let f = lib
         .newFunctionWithName(&NSString::from_str(crate::msc::ENTRY))
         .ok_or("no victory_main in the converted metallib")?;
     if job.stage != victory_metal_proto::STAGE_COMPUTE {
-        return Ok(Made::Function(f));
+        // A vertex stage's stage-in function, made from its own library.
+        let stage_in = converted.stage_in.and_then(|bytes| {
+            let lib = device
+                .newLibraryWithData_error(&DispatchData::from_bytes(&bytes))
+                .ok()?;
+            let name = lib.functionNames().firstObject()?;
+            lib.newFunctionWithName(&name)
+        });
+        return Ok(Made::Function(crate::render::Stage {
+            function: f,
+            stage_in,
+        }));
     }
     device
         .newComputePipelineStateWithFunction_error(&f)

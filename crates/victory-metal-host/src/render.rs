@@ -3,15 +3,23 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSArray;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLDevice, MTLFunction,
-    MTLMeshRenderPipelineDescriptor, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass,
-    MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState,
+    MTLLinkedFunctions, MTLMeshRenderPipelineDescriptor, MTLPipelineOption, MTLPixelFormat,
+    MTLPrimitiveTopologyClass, MTLRenderPipelineColorAttachmentDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState,
 };
 use victory_metal_proto::RenderDesc;
 
 pub type Function = Retained<ProtocolObject<dyn MTLFunction>>;
+
+/// A converted graphics stage: its function and, for a vertex stage with an
+/// input layout, the stage-in function that fetches its vertex buffers.
+pub struct Stage {
+    pub function: Function,
+    pub stage_in: Option<Function>,
+}
 pub type RenderPipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 /// Why a render pipeline was not made (the reply codes of `Cmd::MakeRender`).
@@ -150,8 +158,8 @@ fn set_target(
 pub fn make(
     device: &ProtocolObject<dyn MTLDevice>,
     d: &RenderDesc,
-    first: &Function,
-    fragment: Option<&Function>,
+    first: &Stage,
+    fragment: Option<&Stage>,
 ) -> Result<RenderPipeline, Refused> {
     match make_once(device, d, first, fragment) {
         // Dual-source factors with a pixel shader that writes no second
@@ -179,13 +187,15 @@ pub fn make(
 fn make_once(
     device: &ProtocolObject<dyn MTLDevice>,
     d: &RenderDesc,
-    first: &Function,
-    fragment: Option<&Function>,
+    first: &Stage,
+    fragment: Option<&Stage>,
 ) -> Result<RenderPipeline, Refused> {
     if d.geometry {
         return Err(Refused::Geometry);
     }
-    if d.inputs && !d.mesh {
+    // A vertex stage with an input layout needs the stage-in function made
+    // from it (Metal Shader Converter made none: refused).
+    if d.inputs && !d.mesh && first.stage_in.is_none() {
         return Err(Refused::Inputs);
     }
     let n = (d.targets as usize).min(8);
@@ -203,8 +213,8 @@ fn make_once(
     unsafe {
         if d.mesh {
             let desc = MTLMeshRenderPipelineDescriptor::new();
-            desc.setMeshFunction(Some(first));
-            desc.setFragmentFunction(fragment.map(|f| &**f));
+            desc.setMeshFunction(Some(&first.function));
+            desc.setFragmentFunction(fragment.map(|f| &*f.function));
             for (i, &f) in formats.iter().enumerate() {
                 set_target(
                     &desc.colorAttachments().objectAtIndexedSubscript(i),
@@ -224,8 +234,15 @@ fn make_once(
                 .map_err(metal)
         } else {
             let desc = MTLRenderPipelineDescriptor::new();
-            desc.setVertexFunction(Some(first));
-            desc.setFragmentFunction(fragment.map(|f| &**f));
+            desc.setVertexFunction(Some(&first.function));
+            if let (true, Some(stage_in)) = (d.inputs, &first.stage_in) {
+                let linked = MTLLinkedFunctions::new();
+                linked.setFunctions(Some(&NSArray::from_retained_slice(std::slice::from_ref(
+                    stage_in,
+                ))));
+                desc.setVertexLinkedFunctions(Some(&linked));
+            }
+            desc.setFragmentFunction(fragment.map(|f| &*f.function));
             for (i, &f) in formats.iter().enumerate() {
                 set_target(
                     &desc.colorAttachments().objectAtIndexedSubscript(i),

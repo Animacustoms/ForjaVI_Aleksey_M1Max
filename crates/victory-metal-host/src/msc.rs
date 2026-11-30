@@ -64,7 +64,49 @@ struct Api {
     metallib_bytes: unsafe extern "C" fn(P, *mut u8) -> usize,
     error_code: unsafe extern "C" fn(P) -> u32,
     error_destroy: unsafe extern "C" fn(P),
+    reflection_create: unsafe extern "C" fn() -> P,
+    reflection_destroy: unsafe extern "C" fn(P),
+    get_reflection: unsafe extern "C" fn(P, u32, P) -> bool,
+    set_stage_in_mode: unsafe extern "C" fn(P, u32),
+    synthesize_stage_in: unsafe extern "C" fn(P, P, *const VersionedLayout, P) -> bool,
 }
+
+/// One element of a vertex input layout, owned (the conversion runs on
+/// another thread than the ring's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub name: String,
+    pub index: u32,
+    pub format: u32,
+    pub slot: u32,
+    pub offset: u32,
+    pub step_rate: u32,
+    pub class: u32,
+}
+
+/// `IRInputElementDescriptor1`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InputElement {
+    index: u32,
+    format: u32,
+    slot: u32,
+    offset: u32,
+    step_rate: u32,
+    class: u32,
+}
+
+/// `IRInputLayoutDescriptor1` inside `IRVersionedInputLayoutDescriptor`.
+#[repr(C)]
+struct VersionedLayout {
+    version: u32,
+    names: [*const c_char; 31],
+    elements: [InputElement; 31],
+    count: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<InputElement>() == 24);
+const STAGE_IN_SEPARATE: u32 = 1; // IRStageInCodeGenerationModeUseSeparateStageInFunction
 
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: i32) -> P;
@@ -121,10 +163,22 @@ fn api() -> Result<&'static Api, String> {
             metallib_bytes: sym!(c"IRMetalLibGetBytecode"),
             error_code: sym!(c"IRErrorGetCode"),
             error_destroy: sym!(c"IRErrorDestroy"),
+            reflection_create: sym!(c"IRShaderReflectionCreate"),
+            reflection_destroy: sym!(c"IRShaderReflectionDestroy"),
+            get_reflection: sym!(c"IRObjectGetReflection"),
+            set_stage_in_mode: sym!(c"IRCompilerSetStageInGenerationMode"),
+            synthesize_stage_in: sym!(c"IRMetalLibSynthesizeStageInFunction"),
         })
     })
     .as_ref()
     .map_err(Clone::clone)
+}
+
+/// A converted shader: its metallib, and for a vertex stage with an input
+/// layout the metallib of its synthesized stage-in function.
+pub struct Converted {
+    pub metallib: Vec<u8>,
+    pub stage_in: Option<Vec<u8>>,
 }
 
 /// The metallib of shader `dxil` for `stage` (`IRShaderStage`) with this
@@ -135,8 +189,32 @@ pub fn convert(
     flags: u32,
     params: impl Iterator<Item = RootParam>,
     samplers: &[u8],
-) -> Result<Vec<u8>, String> {
+    inputs: &[Input],
+) -> Result<Converted, String> {
     let api = api()?;
+    let names: Vec<std::ffi::CString> = inputs
+        .iter()
+        .take(31)
+        .map(|i| std::ffi::CString::new(i.name.as_str()).unwrap_or_default())
+        .collect();
+    let mut layout = VersionedLayout {
+        version: 1,
+        names: [std::ptr::null(); 31],
+        elements: [InputElement::default(); 31],
+        count: names.len() as u32,
+    };
+    for (k, i) in inputs.iter().take(31).enumerate() {
+        layout.names[k] = names[k].as_ptr();
+        layout.elements[k] = InputElement {
+            index: i.index,
+            format: i.format,
+            slot: i.slot,
+            offset: i.offset,
+            step_rate: i.step_rate,
+            class: i.class,
+        };
+    }
+    let stage_in = !inputs.is_empty() && stage == victory_metal_proto::STAGE_VERTEX;
     let params: Vec<RootParameter1> = params
         .map(|p| RootParameter1 {
             kind: p.kind,
@@ -186,6 +264,9 @@ pub fn convert(
         (api.set_gpu_family)(compiler, GPU_APPLE9);
         (api.set_deployment)(compiler, OS_MACOS, c"26.0.0".as_ptr());
         (api.set_entry)(compiler, ENTRY_C.as_ptr());
+        if stage_in {
+            (api.set_stage_in_mode)(compiler, STAGE_IN_SEPARATE);
+        }
         let mut err = std::ptr::null_mut();
         let out = (api.compile)(compiler, std::ptr::null(), input, &mut err);
         let result = if out.is_null() {
@@ -200,7 +281,26 @@ pub fn convert(
             let r = if (api.get_metallib)(out, stage, lib) {
                 let mut bytes = vec![0u8; (api.metallib_size)(lib)];
                 (api.metallib_bytes)(lib, bytes.as_mut_ptr());
-                Ok(bytes)
+                // The vertex stage's own stage-in function, from its
+                // reflection and the pipeline's input layout.
+                let mut made = Converted {
+                    metallib: bytes,
+                    stage_in: None,
+                };
+                if stage_in {
+                    let reflection = (api.reflection_create)();
+                    let stage_in_lib = (api.metallib_create)();
+                    if (api.get_reflection)(out, stage, reflection)
+                        && (api.synthesize_stage_in)(compiler, reflection, &layout, stage_in_lib)
+                    {
+                        let mut s = vec![0u8; (api.metallib_size)(stage_in_lib)];
+                        (api.metallib_bytes)(stage_in_lib, s.as_mut_ptr());
+                        made.stage_in = Some(s);
+                    }
+                    (api.metallib_destroy)(stage_in_lib);
+                    (api.reflection_destroy)(reflection);
+                }
+                Ok(made)
             } else {
                 Err(format!(
                     "no metallib for stage {stage} in the converted object"

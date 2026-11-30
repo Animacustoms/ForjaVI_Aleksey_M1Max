@@ -169,6 +169,12 @@
   - Compute is covered. The 24 % of draws need what workstreams A and B build (327 geometry-shader pipelines, 70 input layouts), plus the one with an unknown format.
   - The two worktrees (`native/stagein`, `native/geometry`) and `native/textures` hold unfinished agent work; the weekly limit stopped them. They continue after 1 Dec.
 
+- **Input layouts through MSC stage-in functions** (ring VERSION 6, builds on the `native/stagein` agent's protocol work).
+  - The vertex stage is converted with a separate stage-in function, synthesized from the pipeline's input layout (`IRMetalLibSynthesizeStageInFunction`) and linked to the render pipeline (`setVertexLinkedFunctions`).
+  - The PE side sends the layout with offsets worked out.
+  - Game measurement (N23) is running.
+- **Geometry shaders (327 pipelines) are next:** `rectangle_gs` and `vertex_delta_gs` both produce DXIL geometry stages. MSC emulates them through a mesh pipeline: vertex stage as object function (`IRCompilerEnableGeometryAndTessellationEmulation`), geometry stage as mesh function, plus a stage-in function. The runtime header's `IRRuntimeNewGeometryEmulationPipeline` is the recipe to port.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.

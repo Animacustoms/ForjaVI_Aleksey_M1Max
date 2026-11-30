@@ -283,6 +283,7 @@ pub(crate) fn graphics_stage(
     visibility: windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY,
     params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+    inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
     dxil: &[u8],
 ) -> Option<u32> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -302,15 +303,28 @@ pub(crate) fn graphics_stage(
     s.next += 1;
     let answer = Box::new(0u64);
     // The host root signature's flags for graphics: input layout and both heaps.
-    if !s.client.try_push(&Record::make_stage_dxil(
-        id,
-        stage,
-        0xc01,
-        &params,
-        &samplers,
-        dxil,
-        &*answer as *const u64 as u64,
-    )) {
+    let layout = (stage == 1)
+        .then(|| input_layout(inputs))
+        .unwrap_or_default();
+    let elements: Vec<victory_metal_proto::InputElement<'_>> = layout
+        .iter()
+        .map(|e| victory_metal_proto::InputElement {
+            name: &e.0,
+            index: e.1,
+            format: e.2,
+            slot: e.3,
+            offset: e.4,
+            step_rate: e.5,
+            class: e.6,
+        })
+        .collect();
+    let reply = &*answer as *const u64 as u64;
+    let record = if elements.is_empty() {
+        Record::make_stage_dxil(id, stage, 0xc01, &params, &samplers, dxil, reply)
+    } else {
+        Record::make_vertex_dxil(id, 0xc01, &params, &samplers, &elements, dxil, reply)
+    };
+    if !s.client.try_push(&record) {
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
@@ -319,6 +333,53 @@ pub(crate) fn graphics_stage(
         .unwrap_or_else(|e| e.into_inner())
         .push((stage, answer));
     Some(id)
+}
+
+/// The bytes of a DXGI format's element in a vertex buffer.
+fn format_bytes(dxgi: u32) -> u32 {
+    match dxgi {
+        2..=4 => 16,
+        5..=7 => 12,
+        10..=14 | 16..=18 => 8,
+        24..=32 | 33..=38 | 41..=43 | 87 | 88 => 4,
+        48..=52 | 53..=59 => 2,
+        60..=65 => 1,
+        _ => 4,
+    }
+}
+
+/// A pipeline's input layout as (semantic name, index, format, slot, byte
+/// offset, step rate, class), the offsets worked out where D3D12 lets them
+/// follow the element before (`D3D12_APPEND_ALIGNED_ELEMENT`).
+fn input_layout(
+    inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
+) -> Vec<(String, u32, u32, u32, u32, u32, u32)> {
+    let mut next = [0u32; 16];
+    inputs
+        .iter()
+        .take(victory_metal_proto::MAX_INPUTS)
+        .map(|e| {
+            let slot = e.InputSlot.min(15);
+            let offset = if e.AlignedByteOffset == u32::MAX {
+                next[slot as usize]
+            } else {
+                e.AlignedByteOffset
+            };
+            let format = e.Format.0 as u32;
+            next[slot as usize] = offset + format_bytes(format);
+            // SAFETY: the title's pipeline stream names its semantics for the creation call.
+            let name = unsafe { e.SemanticName.to_string() }.unwrap_or_default();
+            (
+                name,
+                e.SemanticIndex,
+                format,
+                slot,
+                offset,
+                e.InstanceDataStepRate,
+                e.InputSlotClass.0 as u32,
+            )
+        })
+        .collect()
 }
 
 /// Native copies of pipelines and stages left out because the ring was full:

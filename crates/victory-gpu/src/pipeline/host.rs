@@ -132,11 +132,12 @@ fn native_stages(
     stages: &[(&std::sync::Arc<super::Shader>, D3D12_SHADER_VISIBILITY)],
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    inputs: &[D3D12_INPUT_ELEMENT_DESC],
 ) -> (Option<u32>, Option<u32>) {
     let (mut first, mut pixel) = (None, None);
     for &(shader, visibility) in stages {
         let Some(t) = shader.translated() else { continue };
-        let id = crate::native_metal::graphics_stage(visibility, params, samplers, &t.host.dxil);
+        let id = crate::native_metal::graphics_stage(visibility, params, samplers, inputs, &t.host.dxil);
         if visibility == D3D12_SHADER_VISIBILITY_PIXEL {
             pixel = id;
         } else if first.is_none() {
@@ -838,7 +839,7 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let ids = native_stages(&stages, &params, &samplers);
+            let ids = native_stages(&stages, &params, &samplers, &[]);
             crate::native_metal::render_pipeline(
                 pso.as_raw() as usize,
                 true,
@@ -970,7 +971,7 @@ impl HostPipeline {
         );
         crate::host::name(&pso, || format!("{shaders:?}"));
         // The native Metal backend's copy of the pipeline (M3; counted only).
-        let ids = native_stages(&stages, &params, &samplers);
+        let ids = native_stages(&stages, &params, &samplers, &g.inputs);
         crate::native_metal::render_pipeline(
             pso.as_raw() as usize,
             false,

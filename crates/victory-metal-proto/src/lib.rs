@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -200,14 +200,17 @@ pub enum Cmd<'a> {
     /// none) gets 1 when it is made, 2 when not. `stage` is Metal Shader
     /// Converter's (`IRShaderStage`): compute (8) makes pipeline `id`; a
     /// graphics stage (vertex 1, fragment 2, mesh 5, amplification 6) is
-    /// converted and made a Metal function, which render pipelines are to
-    /// use (M3; for now it is counted only).
+    /// converted and made a Metal function, which render pipelines use.
+    /// A vertex stage with `inputs` (the pipeline's input layout) is
+    /// converted with a separate stage-in function made from them, which
+    /// fetches the vertex buffers.
     MakeComputeDxil {
         id: u32,
         stage: u32,
         flags: u32,
         params: &'a [u8],
         samplers: &'a [u8],
+        inputs: Inputs<'a>,
         dxil: &'a [u8],
         reply: u64,
     },
@@ -224,8 +227,10 @@ pub enum Cmd<'a> {
     },
     /// Render pipeline `desc.id`, from stage functions made before. `reply`
     /// (PE memory, 0: none) gets 1 when made, else a reason: 2 refused by
-    /// Metal, 3 a format Metal has no match for, 4 an input layout, 5 a
-    /// geometry shader, 6 a stage function missing or refused.
+    /// Metal, 3 a format Metal has no match for, 4 an input layout whose
+    /// vertex stage has no stage-in function (none sent, or Metal Shader
+    /// Converter made none), 5 a geometry shader, 6 a stage function
+    /// missing or refused.
     MakeRender {
         desc: Box<RenderDesc>,
         reply: u64,
@@ -253,8 +258,9 @@ pub struct RenderDesc {
     pub samples: u32,
     /// D3D12's primitive topology type (1 points, 2 lines, 3 triangles).
     pub topology: u32,
-    /// The pipeline has an input layout (vertex buffers through a stage-in
-    /// function) or a geometry shader, which the native path does not take yet.
+    /// The pipeline has an input layout (vertex buffers through the vertex
+    /// stage's stage-in function, [`Cmd::MakeComputeDxil`]'s `inputs`) or a
+    /// geometry shader, which the native path does not take yet.
     pub inputs: bool,
     pub geometry: bool,
 }
@@ -263,6 +269,61 @@ const RENDER_WORDS: usize = 9 + 8 + 64 + 3;
 
 /// Metal Shader Converter's compute stage (`IRShaderStageCompute`).
 pub const STAGE_COMPUTE: u32 = 8;
+/// Metal Shader Converter's vertex stage (`IRShaderStageVertex`).
+pub const STAGE_VERTEX: u32 = 1;
+/// The most input elements an input layout has (D3D12's and Metal Shader
+/// Converter's `IRInputLayoutDescriptor1`).
+pub const MAX_INPUTS: usize = 31;
+
+/// One element of a pipeline's input layout, in D3D12's terms
+/// (`D3D12_INPUT_ELEMENT_DESC`, which Metal Shader Converter's
+/// `IRInputElementDescriptor1` follows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputElement<'a> {
+    pub name: &'a str,
+    pub index: u32,
+    /// DXGI format (Metal Shader Converter's `IRFormat` has its numbers).
+    pub format: u32,
+    pub slot: u32,
+    /// The byte offset in its vertex buffer, worked out (never D3D12's
+    /// `D3D12_APPEND_ALIGNED_ELEMENT`).
+    pub offset: u32,
+    pub step_rate: u32,
+    /// 0 per vertex, 1 per instance.
+    pub class: u32,
+}
+
+/// The input elements of a [`Cmd::MakeComputeDxil`], as stored: 24 bytes
+/// each, and their names, each ended by a 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Inputs<'a> {
+    elements: &'a [u8],
+    names: &'a [u8],
+}
+
+impl<'a> Inputs<'a> {
+    pub fn len(&self) -> usize {
+        self.elements.len() / 24
+    }
+    pub fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = InputElement<'a>> + 'a {
+        let mut names = self.names.split(|&b| b == 0);
+        self.elements.as_chunks::<24>().0.iter().map(move |c| {
+            let name = names.next().unwrap_or_default();
+            InputElement {
+                name: std::str::from_utf8(name).unwrap_or_default(),
+                index: u32_at(c, 0),
+                format: u32_at(c, 4),
+                slot: u32_at(c, 8),
+                offset: u32_at(c, 12),
+                step_rate: u32_at(c, 16),
+                class: u32_at(c, 20),
+            }
+        })
+    }
+}
 
 /// The root parameters of a [`Cmd::MakeComputeDxil`], as stored.
 pub fn root_params(b: &[u8]) -> impl Iterator<Item = RootParam> + '_ {
@@ -367,6 +428,42 @@ impl Record {
         dxil: &[u8],
         reply: u64,
     ) -> Record {
+        Record::stage_dxil(id, stage, flags, params, samplers, &[], dxil, reply)
+    }
+    /// A vertex stage with its pipeline's input layout (at most
+    /// [`MAX_INPUTS`] elements; names without a 0 byte).
+    pub fn make_vertex_dxil(
+        id: u32,
+        flags: u32,
+        params: &[RootParam],
+        samplers: &[[u32; 13]],
+        inputs: &[InputElement<'_>],
+        dxil: &[u8],
+        reply: u64,
+    ) -> Record {
+        Record::stage_dxil(
+            id,
+            STAGE_VERTEX,
+            flags,
+            params,
+            samplers,
+            inputs,
+            dxil,
+            reply,
+        )
+    }
+    #[allow(clippy::too_many_arguments)] // the command's fields
+    fn stage_dxil(
+        id: u32,
+        stage: u32,
+        flags: u32,
+        params: &[RootParam],
+        samplers: &[[u32; 13]],
+        inputs: &[InputElement<'_>],
+        dxil: &[u8],
+        reply: u64,
+    ) -> Record {
+        let names: usize = inputs.iter().map(|e| e.name.len() + 1).sum();
         let mut r = Record::new(Op::MakeComputeDxil)
             .u32(id)
             .u32(flags)
@@ -374,7 +471,9 @@ impl Record {
             .u32(samplers.len() as u32)
             .u32(dxil.len() as u32)
             .u32(stage)
-            .u64(reply);
+            .u64(reply)
+            .u32(inputs.len() as u32)
+            .u32(names as u32);
         for p in params {
             r = r
                 .u32(p.kind)
@@ -387,6 +486,18 @@ impl Record {
             for &w in s {
                 r = r.u32(w);
             }
+        }
+        for e in inputs {
+            r = r
+                .u32(e.index)
+                .u32(e.format)
+                .u32(e.slot)
+                .u32(e.offset)
+                .u32(e.step_rate)
+                .u32(e.class);
+        }
+        for e in inputs {
+            r = r.raw(e.name.as_bytes()).raw(&[0]);
         }
         r.raw(dxil)
     }
@@ -555,14 +666,18 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
         }
         Op::Barrier => Some(Cmd::Barrier),
         Op::MakeComputeDxil => {
-            need(32)?;
-            let (np, ns, nd) = (
+            need(40)?;
+            let (np, ns, nd, ni, nn) = (
                 u32_at(p, 8) as usize,
                 u32_at(p, 12) as usize,
                 u32_at(p, 16) as usize,
+                u32_at(p, 32) as usize,
+                u32_at(p, 36) as usize,
             );
-            let (a, b) = (32 + 20 * np, 32 + 20 * np + 52 * ns);
-            need(b + nd)?;
+            let a = 40 + 20 * np;
+            let b = a + 52 * ns;
+            let (c, d) = (b + 24 * ni, b + 24 * ni + nn);
+            need(d + nd)?;
             Some(Cmd::MakeComputeDxil {
                 id: u32_at(p, 0),
                 stage: match u32_at(p, 20) {
@@ -570,9 +685,13 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                     s => s,
                 },
                 flags: u32_at(p, 4),
-                params: &p[32..a],
+                params: &p[40..a],
                 samplers: &p[a..b],
-                dxil: &p[b..b + nd],
+                inputs: Inputs {
+                    elements: &p[b..c],
+                    names: &p[c..d],
+                },
+                dxil: &p[d..d + nd],
                 reply: u64_at(p, 24),
             })
         }
@@ -949,10 +1068,12 @@ mod tests {
                         flags: 3072,
                         params,
                         samplers,
+                        inputs,
                         dxil,
                         reply: 0xa000,
                     },
                 ) => {
+                    assert!(inputs.is_empty());
                     assert_eq!(root_params(params).collect::<Vec<_>>(), rp);
                     assert_eq!(
                         (samplers.len(), samplers[0], dxil),
