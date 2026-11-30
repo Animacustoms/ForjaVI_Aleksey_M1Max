@@ -921,6 +921,14 @@ impl HostHeap {
     #[allow(dead_code)] // for the native list encoder (#35, #42)
     pub(crate) fn native_heap(&self) -> Option<(u32, u64)> {
         self.mirror.as_ref().map(|m| m.native_buffer())
+}
+
+    /// Whether slot `index` has a native entry in the heap's mirror (a
+    /// buffer, or a texture view of a whole bridge texture): `None` without
+    /// a mirror. For the recorder's per-bind rules.
+    #[allow(dead_code)] // for the recorder (#21 rules, Stefa008)
+    pub(crate) fn native_slot_written(&self, index: u32) -> Option<bool> {
+        self.mirror.as_ref().map(|m| m.written(index))
     }
 
     /// The native slot and offset of title address `at` for a root view the

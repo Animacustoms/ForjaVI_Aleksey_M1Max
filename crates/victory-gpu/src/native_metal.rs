@@ -2145,6 +2145,20 @@ pub(crate) mod mirror {
         }
 
         /// Writes slot `index`'s entry from `view` (none: cleared).
+        /// Whether slot `index` has a native entry now (a buffer or a
+        /// texture, anything but the zero entry): for the recorder, a bind
+        /// whose slots all have one reads nothing natively missing.
+        pub(crate) fn written(&self, index: u32) -> bool {
+            if (index as usize + 1) * ENTRY > self.len {
+                return false;
+            }
+            // SAFETY: the slot is inside our committed memory; a plain read.
+            let entry = unsafe {
+                ((self.base + index as usize * ENTRY) as *const [u64; 3]).read_volatile()
+            };
+            entry != [0; 3]
+        }
+
         pub(crate) fn write(&self, index: u32, view: Option<&View>) {
             if (index as usize + 1) * ENTRY > self.len {
                 return;
