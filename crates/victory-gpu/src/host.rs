@@ -1579,6 +1579,9 @@ struct Deferred {
     /// shaders read title memory with no copy (`crate::memory`); then what
     /// they wrote through views does not go back either.
     missed: Vec<Box<dyn Fn() -> bool + Send>>,
+    /// Native Metal: the list's native page bitmaps, by view heap
+    /// (`crate::memory::NativeMarks`).
+    native_marks: Vec<(usize, std::sync::Arc<crate::memory::NativeMarks>)>,
     /// With `VICTORY_COPY_ORDER=split` (else all empty): the buffer ranges
     /// (title addresses) the list's commands read so far, as their
     /// refreshes name them ([`HostList::defer_refresh`]: table views,
@@ -4165,6 +4168,34 @@ impl HostList {
             slots.dedup();
         }
         slots
+}
+
+    /// Native Metal: the list's native page bitmap for view heap `heap`,
+    /// kept until the list is reset.
+    pub(crate) fn defer_native_marks(
+        &self,
+        heap: usize,
+        marks: std::sync::Arc<crate::memory::NativeMarks>,
+    ) {
+        self.deferred().native_marks.push((heap, marks));
+    }
+
+    /// Native Metal: the title memory the list's native run marked as
+    /// written (start, bytes; 64 KiB pages, or 256 MiB regions with no page
+    /// table block), read once that run is done and before the next
+    /// submission writes the page tables again. For comparing a native run
+    /// against D3D12: shaders that use title memory write where their
+    /// pointers land, which no declared range holds.
+    #[allow(dead_code)] // for the native compare (ottco-dev#35, step 2)
+    pub(crate) fn native_written(&self) -> Vec<(u64, u64)> {
+        let marks = self.deferred().native_marks.clone();
+        let mut out: Vec<(u64, u64)> = marks
+            .iter()
+            .flat_map(|(heap, m)| crate::memory::native_written(*heap, m))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Runs `work` once the list has run (each submission), before its

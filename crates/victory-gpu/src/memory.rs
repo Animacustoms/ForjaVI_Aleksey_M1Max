@@ -55,7 +55,8 @@ const BITMAP_POOL_CAP: usize = 64;
 /// The key of our own view heap ([`heap`]) among the title's.
 pub(crate) const OURS: usize = usize::MAX;
 
-/// The GPU addresses of a native page table and its bitmap ([`Native`]).
+/// The GPU addresses of a native page table and a list's native page
+/// bitmap ([`Native`], [`NativeMarks`]).
 pub(crate) type NativeMap = (u64, u64);
 
 /// A list's use of title memory with a view heap bound.
@@ -229,15 +230,15 @@ struct Shared {
 /// (`Mirror::run_pair`) and that run's start. It names the runs under the
 /// copies the host's table names, so the same pages are reachable on both
 /// sides; rewritten with it.
-/// shortcut: natively nothing reads the page bitmap (shaders write title
-/// memory itself, nothing goes back), so one bitmap per heap takes every
-/// list's marks.
+/// Each list using it has a native page bitmap of its own ([`NativeMarks`],
+/// zeroed): natively nothing goes back (shaders write title memory itself),
+/// but the pages it marks say where a native run wrote
+/// ([`HostList::native_written`]), for comparing against D3D12.
 /// shortcut: a run's pair keeps the run's address and length from its
 /// first use; a run that grows or goes is named as it was (as root views'
 /// native slots).
 struct Native {
     table: crate::native_metal::args::Table,
-    bitmap: crate::native_metal::args::Table,
     null: u32,
     scratch: pagetable::Scratch,
     out: pagetable::Outputs,
@@ -254,6 +255,104 @@ struct Native {
     walked: HashMap<(u64, u64), Walked>,
 }
 
+/// A list's native page bitmap (`VICTORY_METAL_ARGS=1`): where its native
+/// shaders mark the pages they write, as the host's bitmap, laid out by the
+/// heap's native page table. Zeroed, taken from [`NATIVE_MARKS`] for a list
+/// and given back zeroed when the list is reset.
+pub(crate) struct NativeMarks {
+    table: Option<crate::native_metal::args::Table>,
+}
+
+/// Zeroed native page bitmaps, at most [`BITMAP_POOL_CAP`].
+static NATIVE_MARKS: Mutex<Vec<crate::native_metal::args::Table>> = Mutex::new(Vec::new());
+
+impl NativeMarks {
+    fn acquire() -> Option<NativeMarks> {
+        let pooled = NATIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let table = match pooled {
+            Some(t) => t,
+            None => {
+                static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if made.is_power_of_two() {
+                    tracing::info!(made, "native Metal: native page bitmaps made");
+                }
+                crate::native_metal::args::Table::new(BITMAP_BYTES as usize, 0)?
+            }
+        };
+        Some(NativeMarks { table: Some(table) })
+    }
+
+    fn gpu(&self) -> u64 {
+        self.table.as_ref().map_or(0, |t| t.gpu())
+    }
+
+    /// The bitmap's words (read once the list's native run is done).
+    pub(crate) fn words(&self) -> &[u32] {
+        self.table
+            .as_ref()
+            .map_or(&[], |t| &t.words()[..BITMAP_WORDS])
+    }
+}
+
+impl Drop for NativeMarks {
+    fn drop(&mut self) {
+        let Some(t) = self.table.take() else { return };
+        t.clear();
+        let mut pool = NATIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < BITMAP_POOL_CAP {
+            pool.push(t);
+        }
+    }
+}
+
+/// The title memory a page bitmap marks, laid out by a page table whose
+/// blocks are `blocks` (their level-1 indexes, block 0 the null one): 64 KiB
+/// pages of named blocks, and whole 256 MiB regions for block 0's bits
+/// (regions with no block); adjacent ones joined (start, bytes).
+pub(crate) fn marked_ranges(blocks: &[usize], marks: &[u32]) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    for (w, &mark) in marks.iter().enumerate() {
+        let mut bits = mark;
+        while bits != 0 {
+            let entry = w * 32 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let (block, page) = (entry / BLOCK, entry % BLOCK);
+            ranges.push(match block {
+                0 => ((entry as u64) << 28, 1u64 << 28),
+                b => match blocks.get(b) {
+                    Some(&l1) => (((l1 as u64) << 28) | ((page as u64) << 16), 1 << 16),
+                    None => continue,
+                },
+            });
+        }
+    }
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 >= r.0 => last.1 = last.1.max(r.0 + r.1 - last.0),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The title memory `marks` (a list's [`NativeMarks`]) says native shaders
+/// wrote, laid out by heap `key`'s native page table as it is now: valid
+/// until the next submission writes the table again.
+pub(crate) fn native_written(key: usize, marks: &NativeMarks) -> Vec<(u64, u64)> {
+    let shared = shared();
+    let Some(n) = shared
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, s)| s.native.as_ref())
+    else {
+        return Vec::new();
+    };
+    marked_ranges(&n.out.blocks, marks.words())
+}
+
 /// One host copy's registry runs (start, length, GPU address), and its
 /// bytes in no run and in runs without an address yet.
 struct Walked {
@@ -267,7 +366,6 @@ impl Native {
         let null = heap.native_null_pair()?;
         Some(Native {
             table: crate::native_metal::args::Table::new(bytes as usize, 0)?,
-            bitmap: crate::native_metal::args::Table::new(BITMAP_BYTES as usize, 0)?,
             null,
             scratch: pagetable::Scratch::default(),
             out: pagetable::Outputs::default(),
@@ -856,7 +954,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let table = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
-        let native = |s: &Shared| s.native.as_ref().map(|n| (n.table.gpu(), n.bitmap.gpu()));
+        let native = |s: &Shared| s.native.as_ref().map(|n| n.table.gpu());
         if let Some((_, s)) = shared.iter().find(|(k, s)| *k == key && s.host == host) {
             list.keep(&s.table);
             return Some((s.gpu, native(s)));
@@ -871,6 +969,14 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     })
     .flatten();
     let (table, native) = table?;
+    // Natively the list's own page bitmap, kept with the list until it is
+    // reset (`HostList::native_written` reads it).
+    let native = native.and_then(|table| {
+        let marks = Arc::new(NativeMarks::acquire()?);
+        let gpu = marks.gpu();
+        list.defer_native_marks(key, marks);
+        Some((table, gpu))
+    });
     let pooled = Arc::new(PooledBitmap::new(Bitmap::acquire()?));
     let dirty = pooled.gpu();
     list.defer_memory(key);
@@ -998,6 +1104,36 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
 mod tests {
     use super::*;
     use victory_formats::pagetable::table;
+
+    /// A native page bitmap's marks name 64 KiB pages of the table's
+    /// blocks (joined when adjacent, across blocks too) and whole 256 MiB
+    /// regions for block 0.
+    #[test]
+    fn marked_ranges_name_pages_and_regions() {
+        // Block 1 is level-1 index 5 (0x5000_0000), block 2 index 6.
+        let blocks = [usize::MAX, 5, 6];
+        let mut marks = vec![0u32; 3 * BLOCK / 32];
+        let mut mark = |entry: usize| marks[entry / 32] |= 1 << (entry % 32);
+        mark(BLOCK + 3);
+        mark(BLOCK + 4);
+        mark(BLOCK + 4095);
+        mark(2 * BLOCK);
+        mark(2 * BLOCK + 10);
+        mark(7);
+        assert_eq!(
+            marked_ranges(&blocks, &marks),
+            [
+                (0x5003_0000, 0x2_0000),
+                (0x5fff_0000, 0x2_0000),
+                (0x600a_0000, 0x1_0000),
+                (7 << 28, 1 << 28),
+            ]
+        );
+        // Bits of blocks the table does not have are no memory.
+        let mut past = vec![0u32; 2 * BLOCK / 32];
+        past[(BLOCK + 3) / 32] |= 1 << ((BLOCK + 3) % 32);
+        assert!(marked_ranges(&blocks[..1], &past).is_empty());
+    }
 
     #[test]
     fn memory_stats_follow_the_frame_report_filter() {

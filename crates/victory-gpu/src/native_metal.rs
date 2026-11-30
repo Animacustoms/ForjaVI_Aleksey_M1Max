@@ -2770,6 +2770,19 @@ pub(crate) mod args {
         pub(crate) fn gpu(&self) -> u64 {
             self.gpu
         }
+
+        /// Its dwords, for reading what the GPU wrote once its work is done.
+        pub(crate) fn words(&self) -> &[u32] {
+            // SAFETY: our committed memory of `len` bytes, 4-aligned, alive
+            // with `self`.
+            unsafe { std::slice::from_raw_parts(self.base as *const u32, self.len / 4) }
+        }
+
+        /// Sets every byte to 0.
+        pub(crate) fn clear(&self) {
+            // SAFETY: our committed memory of `len` bytes; nothing reads it now.
+            unsafe { std::ptr::write_bytes(self.base as *mut u8, 0, self.len) };
+        }
     }
 
     impl Drop for Table {
