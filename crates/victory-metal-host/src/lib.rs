@@ -18,6 +18,8 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub mod msc;
 #[cfg(target_os = "macos")]
+pub mod pass;
+#[cfg(target_os = "macos")]
 pub mod render;
 #[cfg(target_os = "macos")]
 pub mod sampler;

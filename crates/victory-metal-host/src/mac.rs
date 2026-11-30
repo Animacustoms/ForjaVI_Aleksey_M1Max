@@ -9,7 +9,8 @@ use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLLibrary, MTLResource,
-    MTLResourceOptions, MTLResourceUsage, MTLSharedEvent, MTLSize,
+    MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder, MTLResourceOptions, MTLResourceUsage,
+    MTLSharedEvent, MTLSize, MTLTexture,
 };
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
@@ -190,6 +191,8 @@ fn serve(shared: Shared) {
         clamp: None,
         clamp_run: None,
         compute_threads: HashMap::new(),
+        textures: HashMap::new(),
+        render: None,
         budget: None,
     };
     shared.header().alive.store(1, Ordering::Release);
@@ -274,6 +277,10 @@ struct Server {
     /// Converted compute pipelines' threadgroup sizes: what a dispatch
     /// asking for none (`threads` all 0) runs per group.
     compute_threads: HashMap<u32, [u32; 3]>,
+    /// The bridge's own textures ([`Cmd::MakeTexture`]).
+    textures: HashMap<u32, crate::pass::Texture>,
+    /// The open render pass's encoder ([`Cmd::BeginPass`]).
+    render: Option<crate::pass::RenderEncoder>,
     /// The open command buffer's indirect budget word, by that buffer's
     /// address (`Cmd::ClampIndirect`).
     budget: Option<(usize, Buffer)>,
@@ -345,7 +352,16 @@ static AFTER_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 impl Server {
     /// The open command buffer, opened when there is none; its encoder ended.
+    /// Ends the open render pass, if any: anything else in the command
+    /// buffer runs after it (the pass plan's breaks).
+    fn end_pass(&mut self) {
+        if let Some(r) = self.render.take() {
+            r.endEncoding();
+        }
+    }
+
     fn open_buffer(&mut self, shared: &Shared) -> Option<&CommandBuffer> {
+        self.end_pass();
         if let Some((_, enc)) = &mut self.open
             && let Some(e) = enc.take()
         {
@@ -363,6 +379,7 @@ impl Server {
 
     /// An open command buffer with a compute encoder; false if Metal made none.
     fn open_encoder(&mut self, shared: &Shared) -> bool {
+        self.end_pass();
         if self.open.is_none() {
             let Some(cb) = self.queue.commandBuffer() else {
                 shared.fail("no command buffer");
@@ -805,6 +822,7 @@ impl Server {
     /// Commits the work so far as `fence` (`completed` reaches it when the GPU
     /// is done); with `signal`, our event reaches it too.
     fn commit(&mut self, shared: &Shared, fence: u64, signal: bool) {
+        self.end_pass();
         let cb = match self.open.take() {
             Some((cb, enc)) => {
                 if let Some(e) = enc {
@@ -1278,6 +1296,179 @@ impl Server {
                 dest,
             } => self.clamp_indirect(shared, [kind, stride, records, widest], args, count, dest),
             Cmd::ClampIndirectRun { widest, calls } => self.clamp_indirect_run(shared, widest, calls),
+            Cmd::MakeTexture { id, format, width, height } => {
+                match crate::pass::make_texture(&self.device, format, width, height) {
+                    Ok(t) => {
+                        self.textures.insert(id, t);
+                    }
+                    Err(e) => shared.fail(&format!("texture {id}: {e}")),
+                }
+            }
+            Cmd::ReadTexture {
+                texture,
+                buffer,
+                offset,
+                bytes_per_row,
+            } => {
+                let (Some(t), Some(b)) = (self.textures.get(&texture).cloned(), self.buffers.get(&buffer).cloned()) else {
+                    shared.fail(&format!("texture read of unknown texture {texture} or buffer {buffer}"));
+                    return;
+                };
+                let (w, h) = (t.width(), t.height());
+                if offset as usize + bytes_per_row as usize * h > b.length() {
+                    shared.fail("texture read past its buffer");
+                    return;
+                }
+                let Some(cb) = self.open_buffer(shared).cloned() else {
+                    return;
+                };
+                let Some(blit) = cb.blitCommandEncoder() else {
+                    shared.fail("no blit encoder");
+                    return;
+                };
+                let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+                let size = MTLSize { width: w, height: h, depth: 1 };
+                // SAFETY: live objects; the buffer range checked above.
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                        &t,
+                        0,
+                        0,
+                        origin,
+                        size,
+                        &b,
+                        offset as usize,
+                        bytes_per_row as usize,
+                        bytes_per_row as usize * h,
+                    )
+                };
+                blit.endEncoding();
+            }
+            Cmd::MakeRenderSource {
+                id,
+                library,
+                formats,
+                depth,
+                vertex,
+                fragment,
+            } => {
+                let Some(lib) = self.libraries.get(&library) else {
+                    shared.fail(&format!("render pipeline {id}: no library {library}"));
+                    return;
+                };
+                match crate::pass::make_pipeline(&self.device, lib, formats, depth, vertex, fragment) {
+                    Ok(p) => {
+                        self.render_pipelines.insert(id, p);
+                    }
+                    Err(e) => shared.fail(&format!("render pipeline {id}: {e}")),
+                }
+            }
+            Cmd::BeginPass { colors, depth } => {
+                let d = match crate::pass::descriptor(colors, depth, &self.textures) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        shared.fail(&format!("render pass: {e}"));
+                        return;
+                    }
+                };
+                let Some(cb) = self.open_buffer(shared).cloned() else {
+                    return;
+                };
+                match cb.renderCommandEncoderWithDescriptor(&d) {
+                    Some(r) => self.render = Some(r),
+                    None => shared.fail("no render encoder"),
+                }
+            }
+            Cmd::EndPass => self.end_pass(),
+            Cmd::RenderState(st) => {
+                let Some(enc) = &self.render else {
+                    shared.fail("render state outside a pass");
+                    return;
+                };
+                let Some(p) = self.render_pipelines.get(&st.pipeline) else {
+                    shared.fail(&format!("render state with unknown pipeline {}", st.pipeline));
+                    return;
+                };
+                let depth = (st.depth_stencil != 0).then(|| self.depth.get(st.depth_stencil)).flatten();
+                if st.depth_stencil != 0 && depth.is_none() {
+                    shared.fail(&format!("unknown depth and stencil state {}", st.depth_stencil));
+                    return;
+                }
+                crate::pass::set_state(enc, &st, p, depth);
+            }
+            Cmd::Draw {
+                primitive,
+                vertices,
+                instances,
+                first_vertex,
+                first_instance,
+                buffers,
+            } => {
+                let Some(enc) = &self.render else {
+                    shared.fail("draw outside a pass");
+                    return;
+                };
+                for b in buffers.iter() {
+                    let Some(buf) = self.buffers.get(&b.buffer) else {
+                        shared.fail(&format!("draw binds unknown buffer {}", b.buffer));
+                        return;
+                    };
+                    // SAFETY: a live buffer.
+                    unsafe { enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize) };
+                }
+                // Metal Shader Converter's draw arguments and index type
+                // (`IRRuntimeDrawPrimitives`): `IRRuntimeDrawParams`, then
+                // `kIRNonIndexedDraw`.
+                let params: [u32; 5] = [vertices, instances, first_vertex, first_instance, 0];
+                let non_indexed: u16 = 0;
+                // SAFETY: Metal copies the bytes during the calls.
+                unsafe {
+                    enc.setVertexBytes_length_atIndex(NonNull::from(&params).cast(), 20, 4);
+                    enc.setVertexBytes_length_atIndex(NonNull::from(&non_indexed).cast(), 2, 5);
+                    enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        MTLPrimitiveType(primitive as usize),
+                        first_vertex as usize,
+                        vertices as usize,
+                        instances as usize,
+                        first_instance as usize,
+                    );
+                }
+            }
+            Cmd::DrawIndirect {
+                primitive,
+                indirect,
+                buffers,
+            } => {
+                let Some(enc) = &self.render else {
+                    shared.fail("indirect draw outside a pass");
+                    return;
+                };
+                let Some(args) = self.buffers.get(&indirect.buffer) else {
+                    shared.fail(&format!("indirect draw reads unknown buffer {}", indirect.buffer));
+                    return;
+                };
+                for b in buffers.iter() {
+                    let Some(buf) = self.buffers.get(&b.buffer) else {
+                        shared.fail(&format!("draw binds unknown buffer {}", b.buffer));
+                        return;
+                    };
+                    // SAFETY: a live buffer.
+                    unsafe { enc.setVertexBuffer_offset_atIndex(Some(buf), b.offset as usize, b.index as usize) };
+                }
+                let non_indexed: u16 = 0;
+                // SAFETY: a live buffer; the clamp wrote the arguments there.
+                // The converter reads the record itself as its draw
+                // arguments, as `IRRuntimeDrawPrimitives` binds it.
+                unsafe {
+                    enc.setVertexBuffer_offset_atIndex(Some(args), indirect.offset as usize, 4);
+                    enc.setVertexBytes_length_atIndex(NonNull::from(&non_indexed).cast(), 2, 5);
+                    enc.drawPrimitives_indirectBuffer_indirectBufferOffset(
+                        MTLPrimitiveType(primitive as usize),
+                        args,
+                        indirect.offset as usize,
+                    );
+                }
+            }
             Cmd::MakeLibrarySource { id, source } => match self
                 .device
                 .newLibraryWithSource_options_error(&NSString::from_str(source), None)

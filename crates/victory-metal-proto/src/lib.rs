@@ -171,6 +171,14 @@ pub enum Op {
     MakeLibrarySource = 19,
     ClampIndirectRun = 20,
     ForgetTexture = 21,
+    MakeTexture = 22,
+    ReadTexture = 23,
+    MakeRenderSource = 24,
+    BeginPass = 25,
+    EndPass = 26,
+    RenderState = 27,
+    Draw = 28,
+    DrawIndirect = 29,
     MakeTextureView = 34,
 }
 
@@ -199,6 +207,14 @@ impl Op {
             19 => Op::MakeLibrarySource,
             20 => Op::ClampIndirectRun,
             21 => Op::ForgetTexture,
+            22 => Op::MakeTexture,
+            23 => Op::ReadTexture,
+            24 => Op::MakeRenderSource,
+            25 => Op::BeginPass,
+            26 => Op::EndPass,
+            27 => Op::RenderState,
+            28 => Op::Draw,
+            29 => Op::DrawIndirect,
             34 => Op::MakeTextureView,
             _ => return None,
         })
@@ -288,7 +304,7 @@ impl TopLevel {
 }
 
 /// A decoded record.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Cmd<'a> {
     /// Wrap `len` bytes at `addr` (title memory) as buffer `id`, without a
     /// copy. When `reply` is not 0, the buffer's GPU address (`u64`, 0 when it
@@ -473,12 +489,129 @@ pub enum Cmd<'a> {
         widest: u32,
         calls: IndirectCalls<'a>,
     },
+    /// Texture `id`, 2D, private, as a render target and shader resource:
+    /// DXGI `format`, a color or a depth one (the bridge's own, for tests
+    /// until title textures have native identity, #29).
+    MakeTexture {
+        id: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Texture `texture`'s first mip copied into buffer `buffer` at
+    /// `offset`, `bytes_per_row` apart, after the work before it.
+    ReadTexture {
+        texture: u32,
+        buffer: u32,
+        offset: u64,
+        bytes_per_row: u32,
+    },
+    /// Render pipeline `id` from library `library`'s functions `vertex` and
+    /// `fragment` (Metal source, `MakeLibrarySource`), for color targets of
+    /// DXGI `formats` and depth `depth` (0: none). For tests.
+    MakeRenderSource {
+        id: u32,
+        library: u32,
+        formats: &'a [u8],
+        depth: u32,
+        vertex: &'a str,
+        fragment: &'a str,
+    },
+    /// Ends the compute encoder and opens a render pass on `colors` and
+    /// `depth` (docs/metal/RENDER_PATH.md: the pass plan's load and store
+    /// actions, a clear before the first draw as the load action).
+    BeginPass {
+        colors: PassColors<'a>,
+        depth: Option<PassDepth>,
+    },
+    /// Ends the render pass.
+    EndPass,
+    /// The render encoder's state before a draw: render pipeline
+    /// `pipeline`, depth and stencil state `depth_stencil` (0: Metal's
+    /// default), the rasterizer settings, viewport (x, y, width, height,
+    /// min and max depth), scissor (x, y, width, height), stencil
+    /// reference and blend color.
+    RenderState(RenderState),
+    /// A draw of `vertices` vertices and `instances` instances of
+    /// `MTLPrimitiveType` `primitive`, its vertex stage's buffers bound,
+    /// and Metal Shader Converter's draw arguments (`IRRuntimeDrawPrimitives`).
+    Draw {
+        primitive: u32,
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        buffers: Bindings<'a>,
+    },
+    /// A draw whose arguments the GPU reads from `indirect`
+    /// (`MTLDrawPrimitivesIndirectArguments`, as `ClampIndirect` writes
+    /// them), bound as the converter's draw arguments too.
+    DrawIndirect {
+        primitive: u32,
+        indirect: Binding,
+        buffers: Bindings<'a>,
+    },
     /// Library `id` from Metal source, compiled by Metal at run time (no
     /// toolchain), for [`Cmd::MakeCompute`].
     MakeLibrarySource {
         id: u32,
         source: &'a str,
     },
+}
+
+/// A color target of a [`Cmd::BeginPass`]: `load` 0 load, 1 clear, 2
+/// don't care; `store` 0 store, 1 don't care.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassColor {
+    pub texture: u32,
+    pub load: u32,
+    pub store: u32,
+    pub clear: [f32; 4],
+}
+
+/// The color targets of a [`Cmd::BeginPass`], as stored: 32 bytes each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassColors<'a>(&'a [u8]);
+
+impl<'a> PassColors<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len() / 32
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = PassColor> + 'a {
+        self.0.as_chunks::<32>().0.iter().map(|c| PassColor {
+            texture: u32_at(c, 0),
+            load: u32_at(c, 4),
+            store: u32_at(c, 8),
+            clear: std::array::from_fn(|k| f32::from_bits(u32_at(c, 12 + 4 * k))),
+        })
+    }
+}
+
+/// The depth and stencil target of a [`Cmd::BeginPass`], with the loads
+/// and stores of [`PassColor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassDepth {
+    pub texture: u32,
+    pub load: u32,
+    pub store: u32,
+    pub clear: f32,
+    pub stencil_load: u32,
+    pub stencil_clear: u32,
+}
+
+/// [`Cmd::RenderState`]'s contents.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct RenderState {
+    pub pipeline: u32,
+    pub depth_stencil: u32,
+    pub raster: Raster,
+    pub viewport: [f32; 6],
+    pub scissor: [u32; 4],
+    pub stencil_ref: u32,
+    pub blend: [f32; 4],
 }
 
 /// One call of a [`Cmd::ClampIndirectRun`]; the bindings' `index` is not
@@ -1054,6 +1187,120 @@ impl Record {
         }
         r
     }
+    pub fn make_texture(id: u32, format: u32, width: u32, height: u32) -> Record {
+        Record::new(Op::MakeTexture).u32(id).u32(format).u32(width).u32(height)
+    }
+    pub fn read_texture(texture: u32, buffer: u32, offset: u64, bytes_per_row: u32) -> Record {
+        Record::new(Op::ReadTexture)
+            .u32(texture)
+            .u32(buffer)
+            .u64(offset)
+            .u32(bytes_per_row)
+            .u32(0)
+    }
+    pub fn make_render_source(
+        id: u32,
+        library: u32,
+        formats: &[u32],
+        depth: u32,
+        vertex: &str,
+        fragment: &str,
+    ) -> Record {
+        let mut r = Record::new(Op::MakeRenderSource)
+            .u32(id)
+            .u32(library)
+            .u32(formats.len() as u32)
+            .u32(depth)
+            .u32(vertex.len() as u32)
+            .u32(fragment.len() as u32);
+        for f in formats {
+            r = r.u32(*f);
+        }
+        r.raw(vertex.as_bytes()).raw(fragment.as_bytes())
+    }
+    pub fn begin_pass(colors: &[PassColor], depth: Option<PassDepth>) -> Record {
+        let d = depth.unwrap_or(PassDepth {
+            texture: 0,
+            load: 0,
+            store: 0,
+            clear: 0.0,
+            stencil_load: 0,
+            stencil_clear: 0,
+        });
+        let mut r = Record::new(Op::BeginPass)
+            .u32(colors.len() as u32)
+            .u32(depth.is_some() as u32)
+            .u32(d.texture)
+            .u32(d.load)
+            .u32(d.store)
+            .u32(d.clear.to_bits())
+            .u32(d.stencil_load)
+            .u32(d.stencil_clear);
+        for c in colors {
+            r = r.u32(c.texture).u32(c.load).u32(c.store);
+            for v in c.clear {
+                r = r.u32(v.to_bits());
+            }
+            r = r.u32(0);
+        }
+        r
+    }
+    pub fn end_pass() -> Record {
+        Record::new(Op::EndPass)
+    }
+    pub fn render_state(s: &RenderState) -> Record {
+        let x = &s.raster;
+        let mut r = Record::new(Op::RenderState)
+            .u32(s.pipeline)
+            .u32(s.depth_stencil)
+            .u32(x.fill)
+            .u32(x.cull)
+            .u32(x.winding)
+            .u32(x.clip)
+            .u32(x.bias.to_bits())
+            .u32(x.slope.to_bits())
+            .u32(x.clamp.to_bits());
+        for v in s.viewport {
+            r = r.u32(v.to_bits());
+        }
+        for v in s.scissor {
+            r = r.u32(v);
+        }
+        r = r.u32(s.stencil_ref);
+        for v in s.blend {
+            r = r.u32(v.to_bits());
+        }
+        r
+    }
+    pub fn draw(
+        primitive: u32,
+        [vertices, instances, first_vertex, first_instance]: [u32; 4],
+        buffers: &[Binding],
+    ) -> Record {
+        let mut r = Record::new(Op::Draw)
+            .u32(primitive)
+            .u32(vertices)
+            .u32(instances)
+            .u32(first_vertex)
+            .u32(first_instance)
+            .u32(buffers.len() as u32);
+        for b in buffers {
+            r = r.u32(b.buffer).u32(b.index).u64(b.offset);
+        }
+        r
+    }
+    pub fn draw_indirect(primitive: u32, indirect: Binding, buffers: &[Binding]) -> Record {
+        let mut r = Record::new(Op::DrawIndirect)
+            .u32(primitive)
+            .u32(indirect.buffer)
+            .u32(buffers.len() as u32)
+            .u32(0)
+            .u64(indirect.offset);
+        for b in buffers {
+            r = r.u32(b.buffer).u32(b.index).u64(b.offset);
+        }
+        r
+    }
     pub fn make_library_source(id: u32, source: &str) -> Record {
         Record::new(Op::MakeLibrarySource)
             .u32(id)
@@ -1332,6 +1579,105 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
             Some(Cmd::ClampIndirectRun {
                 widest: u32_at(p, 4),
                 calls: IndirectCalls(&p[8..8 + 32 * n]),
+            })
+        }
+        Op::MakeTexture => {
+            need(16)?;
+            Some(Cmd::MakeTexture {
+                id: u32_at(p, 0),
+                format: u32_at(p, 4),
+                width: u32_at(p, 8),
+                height: u32_at(p, 12),
+            })
+        }
+        Op::ReadTexture => {
+            need(24)?;
+            Some(Cmd::ReadTexture {
+                texture: u32_at(p, 0),
+                buffer: u32_at(p, 4),
+                offset: u64_at(p, 8),
+                bytes_per_row: u32_at(p, 16),
+            })
+        }
+        Op::MakeRenderSource => {
+            need(24)?;
+            let (n, vl, fl) = (u32_at(p, 8) as usize, u32_at(p, 16) as usize, u32_at(p, 20) as usize);
+            need(24 + 4 * n + vl + fl)?;
+            let names = 24 + 4 * n;
+            let text = |a: usize, b: usize| std::str::from_utf8(&p[a..b]).map_err(|_| DecodeError::Short(op));
+            Some(Cmd::MakeRenderSource {
+                id: u32_at(p, 0),
+                library: u32_at(p, 4),
+                formats: &p[24..names],
+                depth: u32_at(p, 12),
+                vertex: text(names, names + vl)?,
+                fragment: text(names + vl, names + vl + fl)?,
+            })
+        }
+        Op::BeginPass => {
+            need(32)?;
+            let n = u32_at(p, 0) as usize;
+            need(32 + 32 * n)?;
+            Some(Cmd::BeginPass {
+                colors: PassColors(&p[32..32 + 32 * n]),
+                depth: (u32_at(p, 4) != 0).then(|| PassDepth {
+                    texture: u32_at(p, 8),
+                    load: u32_at(p, 12),
+                    store: u32_at(p, 16),
+                    clear: f32::from_bits(u32_at(p, 20)),
+                    stencil_load: u32_at(p, 24),
+                    stencil_clear: u32_at(p, 28),
+                }),
+            })
+        }
+        Op::EndPass => Some(Cmd::EndPass),
+        Op::RenderState => {
+            need(96)?;
+            let w = |k: usize| u32_at(p, 4 * k);
+            let f = |k: usize| f32::from_bits(w(k));
+            Some(Cmd::RenderState(RenderState {
+                pipeline: w(0),
+                depth_stencil: w(1),
+                raster: Raster {
+                    fill: w(2),
+                    cull: w(3),
+                    winding: w(4),
+                    clip: w(5),
+                    bias: f(6),
+                    slope: f(7),
+                    clamp: f(8),
+                },
+                viewport: std::array::from_fn(|k| f(9 + k)),
+                scissor: std::array::from_fn(|k| w(15 + k)),
+                stencil_ref: w(19),
+                blend: std::array::from_fn(|k| f(20 + k)),
+            }))
+        }
+        Op::Draw => {
+            need(24)?;
+            let n = u32_at(p, 20) as usize;
+            need(24 + 16 * n)?;
+            Some(Cmd::Draw {
+                primitive: u32_at(p, 0),
+                vertices: u32_at(p, 4),
+                instances: u32_at(p, 8),
+                first_vertex: u32_at(p, 12),
+                first_instance: u32_at(p, 16),
+                buffers: Bindings(&p[24..24 + 16 * n]),
+            })
+        }
+        Op::DrawIndirect => {
+            need(24)?;
+            let n = u32_at(p, 8) as usize;
+            need(24 + 16 * n)?;
+            Some(Cmd::DrawIndirect {
+                primitive: u32_at(p, 0),
+                indirect: Binding {
+                    buffer: u32_at(p, 4),
+                    index: 0,
+                    offset: u64_at(p, 16),
+                },
+                buffers: Bindings(&p[24..24 + 16 * n]),
             })
         }
         Op::MakeLibrarySource => {
@@ -2058,4 +2404,58 @@ mod tests {
         assert_eq!(s.error().as_deref(), Some("first"));
         assert_eq!(s.header().errors.load(Ordering::Relaxed), 2);
     }
+
+    /// Encodes `r` with its record header, as the ring holds it.
+    fn framed(r: &Record) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&r.op.to_le_bytes());
+        v.extend_from_slice(&(r.size() as u32).to_le_bytes());
+        v.extend_from_slice(&r.bytes);
+        v.resize(r.size(), 0);
+        v
+    }
+
+    #[test]
+    fn render_pass_records_round_trip() {
+        let b = |buffer, index, offset| Binding { buffer, index, offset };
+        let dec = |r: &Record| framed(r);
+        let r = dec(&Record::make_texture(4, 28, 64, 32));
+        assert!(matches!(decode(&r).unwrap().0, Some(Cmd::MakeTexture { id: 4, format: 28, width: 64, height: 32 })));
+        let r = dec(&Record::read_texture(4, 2, 0x100, 256));
+        assert!(matches!(decode(&r).unwrap().0, Some(Cmd::ReadTexture { texture: 4, buffer: 2, offset: 0x100, bytes_per_row: 256 })));
+        let r = dec(&Record::make_render_source(5, 1, &[28, 10], 40, "vs", "fsx"));
+        let Some(Cmd::MakeRenderSource { id: 5, library: 1, formats, depth: 40, vertex: "vs", fragment: "fsx" }) = decode(&r).unwrap().0 else {
+            panic!()
+        };
+        assert_eq!(formats, [28, 0, 0, 0, 10, 0, 0, 0]);
+        let colors = [
+            PassColor { texture: 4, load: 1, store: 0, clear: [0.25, 0.5, 0.75, 1.0] },
+            PassColor { texture: 6, load: 0, store: 1, clear: [0.0; 4] },
+        ];
+        let depth = PassDepth { texture: 7, load: 1, store: 1, clear: 0.5, stencil_load: 1, stencil_clear: 3 };
+        let r = dec(&Record::begin_pass(&colors, Some(depth)));
+        let Some(Cmd::BeginPass { colors: got, depth: Some(d) }) = decode(&r).unwrap().0 else { panic!() };
+        assert_eq!((got.iter().collect::<Vec<_>>(), d), (colors.to_vec(), depth));
+        let r = dec(&Record::begin_pass(&colors[..1], None));
+        assert!(matches!(decode(&r).unwrap().0, Some(Cmd::BeginPass { depth: None, .. })));
+        assert!(matches!(decode(&dec(&Record::end_pass())).unwrap().0, Some(Cmd::EndPass)));
+        let s = RenderState {
+            pipeline: 9,
+            depth_stencil: 3,
+            raster: Raster { fill: 0, cull: 2, winding: 1, clip: 1, bias: -2.0, slope: 1.5, clamp: 0.25 },
+            viewport: [0.0, 0.0, 64.0, 32.0, 0.0, 1.0],
+            scissor: [1, 2, 60, 30],
+            stencil_ref: 7,
+            blend: [0.1, 0.2, 0.3, 0.4],
+        };
+        assert_eq!(decode(&dec(&Record::render_state(&s))).unwrap().0, Some(Cmd::RenderState(s)));
+        let bb = [b(2, 0, 0x40)];
+        let r = dec(&Record::draw(3, [3, 1, 0, 0], &bb));
+        let Some(Cmd::Draw { primitive: 3, vertices: 3, instances: 1, buffers, .. }) = decode(&r).unwrap().0 else { panic!() };
+        assert_eq!(buffers.iter().collect::<Vec<_>>(), bb);
+        let r = dec(&Record::draw_indirect(4, b(2, 0, 0x80), &bb));
+        let Some(Cmd::DrawIndirect { primitive: 4, indirect, buffers }) = decode(&r).unwrap().0 else { panic!() };
+        assert_eq!((indirect.buffer, indirect.offset, buffers.len()), (2, 0x80, 1));
+    }
+
 }

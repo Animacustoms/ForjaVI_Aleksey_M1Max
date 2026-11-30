@@ -111,7 +111,6 @@ impl DepthStates {
     }
 
     /// Depth and stencil state `id`, once made.
-    #[allow(dead_code)] // read by the native recorder's render passes (M3)
     pub fn get(&self, id: u32) -> Option<&State> {
         self.made.get(&id)
     }

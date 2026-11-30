@@ -97,7 +97,7 @@ impl Refused {
 }
 
 /// Metal's pixel format for a DXGI render target format.
-fn color_format(dxgi: u32) -> Option<MTLPixelFormat> {
+pub(crate) fn color_format(dxgi: u32) -> Option<MTLPixelFormat> {
     use MTLPixelFormat as F;
     Some(match dxgi {
         2 => F::RGBA32Float,
@@ -151,7 +151,7 @@ fn color_format(dxgi: u32) -> Option<MTLPixelFormat> {
 
 /// Metal's depth and stencil formats for a DXGI depth format. Apple GPUs have
 /// no 24-bit depth: D24S8 becomes 32-bit float depth with 8-bit stencil.
-fn depth_format(dxgi: u32) -> Option<(MTLPixelFormat, MTLPixelFormat)> {
+pub(crate) fn depth_format(dxgi: u32) -> Option<(MTLPixelFormat, MTLPixelFormat)> {
     use MTLPixelFormat as F;
     Some(match dxgi {
         0 => (F::Invalid, F::Invalid),

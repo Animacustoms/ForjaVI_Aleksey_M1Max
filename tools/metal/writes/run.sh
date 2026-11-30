@@ -1,15 +1,15 @@
 #!/bin/bash
 # Builds victory-metal-host (x86_64 Mac dylib) and the bridge's write_values,
-# copy_buffers, indirect and native_list tests (PE), and runs them under VIctory's Wine with the
+# copy_buffers, indirect, native_list and render_pass tests (PE), and runs them under VIctory's Wine with the
 # dylib injected, in a Wine prefix of its own (it never touches the game's).
-# No metallib needed. Arguments name the tests to run (default: all three).
+# No metallib needed. Arguments name the tests to run (default: all).
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 OUT=${WRITES_OUT:-$ROOT/target/metal-writes}; mkdir -p "$OUT"
 cargo build -q --release -p victory-metal-host --target x86_64-apple-darwin
-TESTS=${*:-write_values copy_buffers indirect}
+TESTS=${*:-write_values copy_buffers indirect render_pass}
 # native_list runs the smoke shader's DXIL, which tools/metal/msc-smoke's
 # Mac-side tool makes.
 SMOKE=$ROOT/target/msc-smoke/out
