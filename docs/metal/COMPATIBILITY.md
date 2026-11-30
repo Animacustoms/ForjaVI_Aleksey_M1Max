@@ -14,3 +14,137 @@
 
 ## Rosetta limits that stay without Wine
 Masked and cross-page stores that fault cannot be resumed (`masked.rs` patching stays); `clzero`, `clwb` and SSE4a are emulated by exception (`crash.rs`).
+
+## Native compatibility metrics
+
+Measured 30 Nov 2026 on `78a1c25a` (the `integration` head; no code changed for the measurement). This section says how much of the title's work the native Metal path could take today according to VIctory's own counters, and what blocks the rest.
+
+**What this is not.** Every number here is a count taken beside the D3D12 path: no frame has been drawn natively, nothing the game records is pushed to the GPU, and no native result has been compared with D3D12 (`VICTORY_METAL_SHADOW` was not run). "Ready" below means "the counters found no blocker", never "runs and draws correctly". Descriptor compatibility (can a descriptor slot be written into the native table?) and submission compatibility (could a whole submission be encoded?) are different questions, and neither is game execution.
+
+### Classes and the counters they stand on
+
+| Class | Meaning | Slot level (`census of descriptor slots made`, `mirror ...` lines) | Submission, bind and view level (`recorder` lines) |
+|---|---|---|---|
+| NATIVE_READY | Needs nothing the tree does not do already, with the switches on | `buffers resolved`: a raw, structured or constant buffer view whose bytes resolve in the registry; its entry is `{gpuVA, 0, length}` | A submission with no reason bit (`could run natively whole`); a bind with a native pipeline made and no per-bind reason |
+| NATIVE_WITH_ADAPTATION | Works through a layer that exists but sits behind a switch or has only run in encode tests | `typed buffers` (texture buffer view, `VICTORY_METAL_TYPED`, gap fold `_TYPED_FOLD`); `textures` that got a native entry (bridge texture or texture view, `mirror texture views`); samplers (static sampler entries) | A texture bind served by the per-bind check (`served natively`, residency by `UseTextures`); a render target or depth view attached through a bridge texture or mip/slice view |
+| TRANSLATION_REQUIRED | Only works through VIctory's own copy and translation path today (the D3D12 path stays) | `buffers outside the registry`; `textures` with no native entry (`another format`, `view refused`) | Pipeline with no native copy (`pipeline`); title copies or root arguments the native side cannot take (`title copies`, `root arguments`, `host values in constants`) |
+| UNSUPPORTED | A limit of Metal or the converter recorded in this repository | Not separable in the census: RGB32 typed formats are inside `typed buffers` and not counted apart | `rasterizer states: refused ... conservative`; `graphics pipelines with the depth bounds test`; mesh outputs over 32 KiB (a log warning); partial clears and rectangles (`render state`) |
+| UNKNOWN | The counters cannot say | `other` (a resource with neither buffer bytes nor a texture copy) | A blocker whose cause is not split: texture slots `outside the bound heaps`, textures reached by indexing the heap (`bindless`), `immediate writes`, the part of `render targets` that no view counter explains |
+
+A submission is as bad as its worst reason, and the census keeps only per-reason counts ("in" the submission, and "alone" stopping it), not combinations. So only NATIVE_READY is exact at submission level; the other classes are given per reason, bind or slot.
+
+### Setup
+
+| | |
+|---|---|
+| Commit | `78a1c25a` (`integration`), built from source; shader cache key `fab84ba97782440f` (warm-up: 25,985 shaders translated, pipeline library found; no shader translated live in any run) |
+| Machine | Mac mini (Mac17,16), Apple M5 Pro, 24 GB, macOS 27.2.1; CrossOver Wine 11.0 + D3DMetal 4.0 beta 3, prefix `wineprefix-play` |
+| Scene | Prison cell, a fresh game start per run, camera still. "Cell" = from the first frame line with 3000 draws or more to the 66th such line (66 lines, 7.2 to 7.5 minutes), 4,300-4,800 draws a frame |
+| Game settings | `play-24gb.sh` (Series X profile, 1920x1080 at render scale 0.5, GPU budget 4500 MB, aliasing off) |
+| Switch set S1 | `VICTORY_METAL=1 VICTORY_METAL_CENSUS=1` |
+| Switch set S2 | S1 + `_ARGS=1 _MIRROR=1 _TEXTURES=1 _TYPED=1 _RECORD=1 _PIPELINES=1` and `_CACHE=1` (the converter's disk cache: it shortens loading, it changes no counter). The first S2 run (C2a) had a cold converter cache and is not used for pipeline counts |
+| Switch set S3a / S3b | S2 + `_NATIVE_EXEC=1 _NATIVE_DRAWS=census` / `=1`. In `census` texture and sampler descriptors never stop a list (encoder coverage only); in `1` each texture bind is checked slot by slot |
+| Not on | `_TYPED_FOLD`, `_LIFT`, `_SHADOW`, `_SUBMIT` |
+| Runs | P0 (no native switch), C1 (S1), C2a and C2b (S2), C3a (S3a), C3b (S3b): one measured run per set, two for S2. All six ended without a crash and with the right, lit picture (cropped window shots outside git) |
+| Counting | Counters are cumulative since process start, loading included. "Cell" values are the last census line minus the last line before the cell, to the 5 s print interval of the census lines. Slots and binds are almost all made in the cell (the cell part is 99 % of the slot total); submissions are not: about 2,800 loading-time submissions with little work are "whole", so the recorder's run total (6.2 % in C3b) says more about loading than about the scene. Cell values are the ones to use |
+
+### Descriptor slots (cell) against the 28 Nov baseline
+
+| Kind of slot made | 28 Nov (N4, 59.3 M slots) | C1 (91.1 M) | C2b (78.4 M) | C3a (74.3 M) | C3b (72.9 M) |
+|---|---:|---:|---:|---:|---:|
+| Raw/structured/constant buffer, resolved in the registry | 70.8 % | 65.0 % | 64.9 % | 65.1 % | 66.3 % |
+| Buffer outside the registry | 3.4 % | 2.5 % | 2.3 % | 2.3 % | 2.3 % |
+| Typed buffer | 6.1 % | 13.7 % | 14.1 % | 13.9 % | 13.5 % |
+| Texture | 8.8 % | 8.7 % | 8.7 % | 8.6 % | 8.5 % |
+| Other (neither buffer bytes nor a texture copy) | 10.8 % | 10.1 % | 10.0 % | 10.2 % | 9.5 % |
+| Samplers, buffers in their own default view | not counted apart | 54 in all, 0 | same | same | same |
+| Buffer views that resolve (resolved / resolved + outside) | 95 % | 96.3 % | 96.6 % | 96.5 % | 96.7 % |
+
+- The four runs agree within 1.4 points per kind, so one run is enough for the shares.
+- The 28 Nov figure is not comparable for raw/structured against typed: commit `b75d1ed1` (#19) fixed the census and the mirror reading an SRV's stride from the wrong word, which had counted every non-empty buffer SRV as raw or structured. The shift (raw/structured -5.8, outside -0.9, other -0.8 points; typed +7.6) is consistent with that fix; it was not run on the old code to prove it.
+- Descriptor-level reading: 65-66 % of slots could be written natively as they are (NATIVE_READY), not 70.8 %.
+
+### Slots by class (C3b cell, 72.9 M slots)
+
+| Class | Share | How it is read |
+|---|---:|---|
+| NATIVE_READY | 66.3 % | buffers resolved |
+| NATIVE_WITH_ADAPTATION | 21.1 % | typed buffers 13.5 % (run totals: 9,858,079 of 9,861,033 typed slots, 99.97 %, got an entry with a buffer address; the texture buffer views asked of the Mac side: 9,640 asked, 9,640 served, 0 refused, 11 left alone because they need the fold) + textures with a native entry 7.6 % (run totals: 83.4 % bridge texture, 5.7 % texture view of a mip or slice) |
+| TRANSLATION_REQUIRED | 3.2 % | buffers outside the registry 2.3 % + textures with no native entry 0.9 % (run totals: 4.8 % another format, 6.1 % view refused by Metal; no bridge texture, mip, slice, swizzle or dimension reason occurred) |
+| UNSUPPORTED | not measured | RGB32 typed slots are inside the typed share |
+| UNKNOWN | 9.5 % | other; the mirror writes 8.1 M entries as zero for "none" views (null descriptors) in C2b, against 7.9 M "other" slots, so most of it is probably null descriptors, but the census cannot tell |
+
+### Whole submissions (cell)
+
+| | C2b: recorder only | C3a: draws `census` | C3b: draws `1` |
+|---|---:|---:|---:|
+| Submissions with work | 47,511 | 42,147 | 41,197 |
+| **Whole, no blocker (NATIVE_READY)** | **67 (0.14 %)** | **4,561 (10.8 %)** | **124 (0.30 %)** |
+| Draws + dispatches in the whole ones | 244 of 6.83 M (0.004 %) | 30,126 of 6.33 M (0.48 %) | 460 of 5.89 M (0.008 %) |
+
+Reasons, as share of submissions "in" (and "alone" stopping):
+
+| Reason | C2b | C3a | C3b |
+|---|---:|---:|---:|
+| pipeline | 0.01 % (0) | 0.00 % (0) | 0.02 % (0) |
+| render targets | 49.0 % (0) | 14.3 % (0) | 14.3 % (0) |
+| textures | 85.8 % (2.1 %) | not checked in `census` | 78.6 % (1.7 %) |
+| indirect, UAV clears | 0 | 0 | 0 |
+| title copies | 7.1 % (0.01 %) | 0 (see note) | 7.1 % (0.05 %) |
+| immediate writes | 60.6 % (10.8 %) | 53.5 % (5.3 %) | 60.4 % (10.7 %) |
+| root arguments | 3.6 % (0) | 0 (see note) | 3.6 % (0) |
+| VIctory's own passes | 7.1 % (0) | 7.1 % (0) | 7.2 % (0) |
+| format reads | 80.1 % (0) | 80.3 % (**32.2 %**) | 80.4 % (0.01 %) |
+| render state | not evaluated | 30.2 % (0) | 34.2 % (0) |
+
+- In C2b (recorder alone) any stage reading textures stops a list, and any target stops a draw list, so `textures` and `render targets` there are the old blunt blockers, and `render state` is not evaluated. C3b is the most complete configuration.
+- C3a read 0 for `title copies` and `root arguments`: its census of title copies found every range resolvable (run totals: 0 of 17,455 submissions with copies unresolved, against 3,377 in C2b and 2,949 in C3b). The code of those two counters does not depend on `NATIVE_DRAWS`, so this is run-to-run state of the registry, not the mode; it is unexplained and happened in one run of four. C3a's 10.8 % is therefore an upper bound, and is the share that would be whole if every texture bind resolved.
+- "Alone" is what solving that reason alone would free now. In C3b no reason is alone for more than 10.7 % because the reasons overlap. With textures not stopping (C3a), `format reads` alone stop 32.2 % of the cell's submissions.
+- Mix of the cell's submissions (C1): 54,010 with work and 5,857 empty; 85.1 % have draws and dispatches (about 122 dispatches each), 14.8 % draws only, 18 (0.03 %) compute only (C2b: 92, 0.19 %). Native whole-submission execution therefore means draws, as on 28 Nov (0 compute only then).
+
+### Binds, pipelines and arguments (cell unless noted)
+
+| | C2b | C3a | C3b |
+|---|---:|---:|---:|
+| Draws with no per-bind blocker | 0 of 6.91 M | 832,136 of 6.65 M (12.5 %) | 353,799 of 6.43 M (5.5 %) |
+| Dispatches with no per-bind blocker | 976,762 of 6.55 M (14.9 %) | 1,366,262 of 6.06 M (22.5 %) | 1,085,290 of 5.65 M (19.2 %) |
+| Draws stopped by `format reads` / by `textures` | 87.2 % / 49.2 % | 87.5 % / - | 87.8 % / 44.4 % |
+| Dispatches stopped by `format reads` / by `textures` | 77.2 % / 41.3 % | 77.5 % / - | 77.4 % / 36.1 % |
+
+- **Pipelines are not a blocker.** C3b run: draws with a native pipeline made 6,536,128 of 6,536,167 (99.9994 %), dispatches 5,730,978 of 5,730,978; 1,078 compute and 1,266 render pipelines sent, all made, 0 refused (stages: 498 vertex, 1,055 pixel, 768 mesh, 0 amplification, since the host refuses the title's amplification shaders). Cold converter cache (C2a): 176 cell submissions and 55,104 draw binds in the run still lacked a pipeline.
+- **Arguments:** 12,298,221 binds with a native pipeline, 12,296,763 with a whole top-level argument buffer (99.988 %); the 1,497 that are not need a host value in constants; 1.1 GB of argument buffers written in the run.
+- **Texture binds** (C3b cell, `NATIVE_DRAWS=1`): 5,627,635 binds read textures or samplers (46.6 % of 12.09 M binds); 730,214 (13.0 %) are served natively (1,550,462 textures declared in use); refused: **a slot outside the bound heaps 4,766,484 (84.7 %)**, a texture slot with no native texture 130,937 (2.3 %), a heap with no mirror 0, a sampler slot with no native sampler 0. In addition **9,070,881 binds (75.1 % of all binds) are of shaders that index the heap themselves**: their textures are not named by any table and are not declared resident, so a "served" bind can still read a texture the native encoder never made resident. Served is an upper bound.
+- **Render target and depth views** (C3b run, 560,434 checked): 541,386 attached as the whole bridge texture, 19,048 as a texture view of one mip or slice, 0 refused for any reason (no bridge texture, layers, samples, volume, other dimension, view refused). C3a: 580,090 and 24,227, 0 refused. The `render targets` reason still stops 14.3 % of submissions, so its cause is a target set the view counters do not see (a draw with only unordered views, which `native_targets` refuses, or a handle without a record): not measured.
+- **Typed views asked / served / refused:** C3b 9,640 / 9,640 / 0 (11 left alone for the fold; 6,414 round trips); C3a 9,166 / 9,166 / 0 (11; 6,127); C2b 9,814 / 0 / 0 (nothing read the mirror, so no round trip settled the asks). `format reads` does not look at these: `Translated::format` is a static flag of the shader (`pipeline.rs`, comment: "the mirror does not give the typed view's texture"), and it is not lifted when `VICTORY_METAL_TYPED` serves the views.
+- **Rasterizer and render state:** 16 pipelines refused for conservative rasterization, 2 with a depth bounds test (the host has none; bounds are ignored), 1 mesh pipeline over Metal's 32 KiB output limit (log warning); 76,660 draws of a refused rasterizer state, in 6,551 of 73,550 lists with draws (C3b run).
+- **Value writes and copies (S2 and up):** the "value writes" census finds 41,186 of 42,568 submissions with writes all storable by registry presence (96.8 %, C3b run), yet the recorder's `immediate writes` reason stops 60.4 % of the cell's submissions. The recorder uses `resolve_buffer`, which also needs the Mac side to have answered the buffer's GPU address; the census uses the registry only. So the destination of those writes is in the registry but has no answered Mac-side buffer. Which memory it is, is not measured.
+
+### Top 3 blockers by share of submissions (C3b cell, 41,197 submissions with work)
+
+| | Reason | In | Alone | What it is |
+|---|---|---:|---:|---|
+| 1 | `format reads` | 80.4 % | 0.01 % (32.2 % in C3a, textures unchecked) | Static per-shader flag for any stage that reads or writes a buffer with a format; not lifted by the served typed views |
+| 2 | `textures` | 78.6 % | 1.7 % | 84.7 % of texture binds refused as a slot outside the bound heaps; 75 % of binds index the heap themselves |
+| 3 | `immediate writes` | 60.4 % | 10.7 % | Destination without an answered Mac-side buffer |
+
+Next are `render state` (34.2 %), `render targets` (14.3 %), `title copies` (7.1 %), VIctory's own passes (7.2 %) and `root arguments` (3.6 %); `pipeline` is 0.02 %. Order by "alone" instead and `immediate writes` leads (10.7 %), then `textures` (1.7 %).
+
+### Frame time of these runs (prison cell, medians of 30 frame lines, spread of one setting about 6 ms)
+
+| Run | Switches | ms/frame | fps | Preparing | GPU | Copy back | Draws | ms per 1,000 draws |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| P0 | none | 191 | 5.24 | 82 | 60 | 29 | 4,417 | 43.4 |
+| C1 | S1 | 198 | 5.06 | 86 | 62 | 29 | 4,466 | 44.3 |
+| C2a | S2 (cold converter cache) | 230 | 4.34 | 89 | 66 | 26 | 4,372 | 52.8 |
+| C2b | S2 | 237 | 4.22 | 91 | 67 | 27 | 4,458 | 52.8 |
+| C3a | S3a | 234 | 4.27 | 90 | 67 | 27 | 4,476 | 52.4 |
+| C3b | S3b | 253 | 3.95 | 93 | 71 | 27 | 4,780 | 52.8 |
+
+The census alone costs about 7 ms (inside the spread). S2 costs 39-46 ms (+20-24 %) and the per-bind texture check another 17 ms; which of the six switches of S2 costs it was not measured. Nothing runs natively in any of them.
+
+### Not measured
+
+- Execution: nothing drawn natively, no shadow compare, no native frame time.
+- Other scenes (the boat, the opening, the yard) and other Macs; one scene on one 24 GB M5 Pro.
+- Combinations of reasons per submission; the destination memory of `immediate writes`; the cause of the 14.3 % `render targets` stops; the share of RGB32 typed slots; textures a bindless shader reaches; the cause of "a slot outside the bound heaps"; the cost of `useResource` per pass; the effect of `VICTORY_METAL_TYPED_FOLD` and `VICTORY_METAL_LIFT`.
+- Repeat runs for S1, S3a and S3b (one each); C3a's title copy and root argument counters are not reproduced.
