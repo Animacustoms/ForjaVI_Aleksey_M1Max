@@ -7,6 +7,12 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 use victory_metal_proto::RootParam;
 
+/// Metal Shader Converter's geometry stage (`IRShaderStageGeometry`).
+pub const STAGE_GEOMETRY: u32 = 7;
+
+/// `flags` value of [`convert`]: no root signature.
+pub const NO_ROOT_SIGNATURE: u32 = u32::MAX;
+
 /// The entry point every converted shader gets.
 pub const ENTRY: &str = "victory_main";
 const ENTRY_C: &CStr = c"victory_main";
@@ -68,6 +74,11 @@ struct Api {
     reflection_destroy: unsafe extern "C" fn(P),
     get_reflection: unsafe extern "C" fn(P, u32, P) -> bool,
     set_stage_in_mode: unsafe extern "C" fn(P, u32),
+    enable_emulation: unsafe extern "C" fn(P, bool),
+    copy_vertex_info: unsafe extern "C" fn(P, u32, *mut VersionedVs) -> bool,
+    release_vertex_info: unsafe extern "C" fn(*mut VersionedVs) -> bool,
+    copy_geometry_info: unsafe extern "C" fn(P, u32, *mut VersionedGs) -> bool,
+    release_geometry_info: unsafe extern "C" fn(*mut VersionedGs) -> bool,
     synthesize_stage_in: unsafe extern "C" fn(P, P, *const VersionedLayout, P) -> bool,
 }
 
@@ -103,6 +114,48 @@ struct VersionedLayout {
     names: [*const c_char; 31],
     elements: [InputElement; 31],
     count: u32,
+}
+
+/// `IRVersionedVSInfo` (version 1.0): the parts of a vertex stage's
+/// reflection that geometry emulation needs.
+#[repr(C)]
+struct VersionedVs {
+    version: u32,
+    instance_id_index: i32,
+    vertex_id_index: i32,
+    vertex_output_size_in_bytes: u32,
+    needs_draw_params: bool,
+    vertex_inputs: *mut c_void,
+    num_vertex_inputs: usize,
+}
+
+/// `IRVersionedGSInfo` (version 1.0).
+#[repr(C)]
+struct VersionedGs {
+    version: u32,
+    vertex_outputs: *mut c_void,
+    num_vertex_outputs: usize,
+    is_passthrough: bool,
+    rt_array_index_record_id: i32,
+    viewport_array_index_record_id: i32,
+    input_primitive: u32,
+    max_input_primitives_per_mesh_threadgroup: u32,
+    max_payload_size_in_bytes: u32,
+    instance_count: u32,
+}
+
+/// What a converted vertex or geometry stage says about its emulation
+/// pipeline (`IRRuntimeGeometryPipelineConfig`'s inputs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Emulation {
+    /// A vertex stage's output size per vertex.
+    pub vertex_output_bytes: u32,
+    /// A geometry stage's most input primitives per mesh threadgroup.
+    pub max_primitives: u32,
+    /// A geometry stage's payload size.
+    pub payload_bytes: u32,
+    /// A geometry stage's input primitive (`IRInputPrimitive`).
+    pub input_primitive: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<InputElement>() == 24);
@@ -167,6 +220,11 @@ fn api() -> Result<&'static Api, String> {
             reflection_destroy: sym!(c"IRShaderReflectionDestroy"),
             get_reflection: sym!(c"IRObjectGetReflection"),
             set_stage_in_mode: sym!(c"IRCompilerSetStageInGenerationMode"),
+            enable_emulation: sym!(c"IRCompilerEnableGeometryAndTessellationEmulation"),
+            copy_vertex_info: sym!(c"IRShaderReflectionCopyVertexInfo"),
+            release_vertex_info: sym!(c"IRShaderReflectionReleaseVertexInfo"),
+            copy_geometry_info: sym!(c"IRShaderReflectionCopyGeometryInfo"),
+            release_geometry_info: sym!(c"IRShaderReflectionReleaseGeometryInfo"),
             synthesize_stage_in: sym!(c"IRMetalLibSynthesizeStageInFunction"),
         })
     })
@@ -179,6 +237,8 @@ fn api() -> Result<&'static Api, String> {
 pub struct Converted {
     pub metallib: Vec<u8>,
     pub stage_in: Option<Vec<u8>>,
+    /// With emulation on: the reflection values the emulation pipeline needs.
+    pub emulation: Emulation,
 }
 
 /// The metallib of shader `dxil` for `stage` (`IRShaderStage`) with this
@@ -190,6 +250,7 @@ pub fn convert(
     params: impl Iterator<Item = RootParam>,
     samplers: &[u8],
     inputs: &[Input],
+    emulation: bool,
 ) -> Result<Converted, String> {
     let api = api()?;
     let names: Vec<std::ffi::CString> = inputs
@@ -260,7 +321,13 @@ pub fn convert(
         }
         let input = (api.object_from_dxil)(dxil.as_ptr(), dxil.len(), 0);
         let compiler = (api.compiler_create)();
-        (api.set_root_signature)(compiler, root);
+        // `flags == NO_ROOT_SIGNATURE`: MSC's automatic layout (probes).
+        if flags != NO_ROOT_SIGNATURE {
+            (api.set_root_signature)(compiler, root);
+        }
+        // Geometry and tessellation emulation: a vertex stage becomes an
+        // object function, a geometry stage a mesh function.
+        (api.enable_emulation)(compiler, emulation);
         (api.set_gpu_family)(compiler, GPU_APPLE9);
         (api.set_deployment)(compiler, OS_MACOS, c"26.0.0".as_ptr());
         (api.set_entry)(compiler, ENTRY_C.as_ptr());
@@ -286,7 +353,30 @@ pub fn convert(
                 let mut made = Converted {
                     metallib: bytes,
                     stage_in: None,
+                    emulation: Emulation::default(),
                 };
+                if emulation {
+                    let reflection = (api.reflection_create)();
+                    if (api.get_reflection)(out, stage, reflection) {
+                        if stage == victory_metal_proto::STAGE_VERTEX {
+                            let mut v: VersionedVs = std::mem::zeroed();
+                            if (api.copy_vertex_info)(reflection, 1, &mut v) {
+                                made.emulation.vertex_output_bytes = v.vertex_output_size_in_bytes;
+                                (api.release_vertex_info)(&mut v);
+                            }
+                        } else if stage == STAGE_GEOMETRY {
+                            let mut g: VersionedGs = std::mem::zeroed();
+                            if (api.copy_geometry_info)(reflection, 1, &mut g) {
+                                made.emulation.max_primitives =
+                                    g.max_input_primitives_per_mesh_threadgroup;
+                                made.emulation.payload_bytes = g.max_payload_size_in_bytes;
+                                made.emulation.input_primitive = g.input_primitive;
+                                (api.release_geometry_info)(&mut g);
+                            }
+                        }
+                    }
+                    (api.reflection_destroy)(reflection);
+                }
                 if stage_in {
                     let reflection = (api.reflection_create)();
                     let stage_in_lib = (api.metallib_create)();

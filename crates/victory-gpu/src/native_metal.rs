@@ -285,6 +285,7 @@ pub(crate) fn graphics_stage(
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
     inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
     dxil: &[u8],
+    emulation: bool,
 ) -> Option<u32> {
     use windows::Win32::Graphics::Direct3D12::*;
     let stage = match visibility {
@@ -294,6 +295,34 @@ pub(crate) fn graphics_stage(
         D3D12_SHADER_VISIBILITY_AMPLIFICATION => 6,
         _ => return None,
     };
+    send_stage(stage, params, samplers, inputs, dxil, emulation)
+}
+
+/// Has the Mac side convert the geometry stage `dxil` of a pipeline (VIctory's
+/// rectangle or vertex-value geometry shaders) for emulation by a mesh pipeline.
+pub(crate) fn geometry_stage(
+    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
+    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+    dxil: &[u8],
+) -> Option<u32> {
+    send_stage(
+        victory_metal_proto::STAGE_GEOMETRY,
+        params,
+        samplers,
+        &[],
+        dxil,
+        true,
+    )
+}
+
+fn send_stage(
+    stage: u32,
+    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
+    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+    inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
+    dxil: &[u8],
+    emulation: bool,
+) -> Option<u32> {
     if !pipelines_on() {
         return None;
     }
@@ -319,10 +348,16 @@ pub(crate) fn graphics_stage(
         })
         .collect();
     let reply = &*answer as *const u64 as u64;
+    let flags = 0xc01
+        | if emulation {
+            victory_metal_proto::FLAG_EMULATION
+        } else {
+            0
+        };
     let record = if elements.is_empty() {
-        Record::make_stage_dxil(id, stage, 0xc01, &params, &samplers, dxil, reply)
+        Record::make_stage_dxil(id, stage, flags, &params, &samplers, dxil, reply)
     } else {
-        Record::make_vertex_dxil(id, 0xc01, &params, &samplers, &elements, dxil, reply)
+        Record::make_vertex_dxil(id, flags, &params, &samplers, &elements, dxil, reply)
     };
     if !s.client.try_push(&record) {
         LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -405,7 +440,7 @@ pub(crate) fn render_pipeline(
     samples: u32,
     topology: windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     inputs: bool,
-    geometry: bool,
+    geometry: Option<u32>,
 ) {
     let Some(first) = first.filter(|_| pipelines_on()) else {
         return;
@@ -421,7 +456,8 @@ pub(crate) fn render_pipeline(
         samples,
         topology: topology.0 as u32,
         inputs,
-        geometry,
+        geometry: geometry.is_some(),
+        gs: geometry.unwrap_or(0),
         ..Default::default()
     };
     s.next += 1;

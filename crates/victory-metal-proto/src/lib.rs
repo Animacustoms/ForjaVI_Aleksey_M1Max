@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -263,6 +263,9 @@ pub struct RenderDesc {
     /// geometry shader, which the native path does not take yet.
     pub inputs: bool,
     pub geometry: bool,
+    /// With `geometry`: the geometry stage's function id (`first` is the
+    /// vertex stage converted with [`FLAG_EMULATION`]).
+    pub gs: u32,
 }
 
 const RENDER_WORDS: usize = 9 + 8 + 64 + 3;
@@ -271,6 +274,12 @@ const RENDER_WORDS: usize = 9 + 8 + 64 + 3;
 pub const STAGE_COMPUTE: u32 = 8;
 /// Metal Shader Converter's vertex stage (`IRShaderStageVertex`).
 pub const STAGE_VERTEX: u32 = 1;
+/// Metal Shader Converter's geometry stage (`IRShaderStageGeometry`).
+pub const STAGE_GEOMETRY: u32 = 7;
+/// A `flags` bit of [`Cmd::MakeComputeDxil`]: convert with geometry and
+/// tessellation emulation on (a vertex stage becomes an object function, a
+/// geometry stage a mesh function). Not passed on to the root signature.
+pub const FLAG_EMULATION: u32 = 1 << 31;
 /// The most input elements an input layout has (D3D12's and Metal Shader
 /// Converter's `IRInputLayoutDescriptor1`).
 pub const MAX_INPUTS: usize = 31;
@@ -564,7 +573,7 @@ impl Record {
                 r = r.u32(v);
             }
         }
-        r.u32(0).u32(0).u32(0).u64(reply)
+        r.u32(d.gs).u32(0).u32(0).u64(reply)
     }
     pub fn after_d3d() -> Record {
         Record::new(Op::AfterD3D)
@@ -709,6 +718,7 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 topology: w(7),
                 inputs: w(8) & 1 != 0,
                 geometry: w(8) & 2 != 0,
+                gs: w(81),
                 ..Default::default()
             };
             for k in 0..8 {
@@ -1004,6 +1014,7 @@ mod tests {
             topology: 3,
             inputs: false,
             geometry: true,
+            gs: 9,
             ..Default::default()
         };
         rd.formats[1] = 28;

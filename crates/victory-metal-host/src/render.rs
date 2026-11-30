@@ -19,6 +19,58 @@ pub type Function = Retained<ProtocolObject<dyn MTLFunction>>;
 pub struct Stage {
     pub function: Function,
     pub stage_in: Option<Function>,
+    /// A stage converted with geometry emulation on: its library (the
+    /// emulation pipeline makes its functions with constant values) and what
+    /// its reflection says.
+    pub library: Option<Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>>,
+    pub emulation: crate::msc::Emulation,
+}
+
+/// The object function (from the vertex stage) and the mesh function (from
+/// the geometry stage) of a geometry emulation pipeline, made as
+/// `IRRuntimeNewGeometryEmulationPipeline` does.
+fn emulation_functions(vertex: &Stage, geometry: &Stage) -> Result<(Function, Function), Refused> {
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLDataType, MTLFunctionConstantValues, MTLLibrary};
+    use std::ptr::NonNull;
+    let (Some(vl), Some(gl)) = (&vertex.library, &geometry.library) else {
+        return Err(Refused::Function);
+    };
+    let constants = MTLFunctionConstantValues::new();
+    let mut off = false;
+    let mut size = vertex.emulation.vertex_output_bytes as i32;
+    let why = |e: Retained<objc2_foundation::NSError>| {
+        Refused::Metal(e.localizedDescription().to_string())
+    };
+    // SAFETY: the pointers name live locals of the types given.
+    unsafe {
+        constants.setConstantValue_type_withName(
+            NonNull::from(&mut off).cast(),
+            MTLDataType::Bool,
+            &NSString::from_str("tessellationEnabled"),
+        );
+    }
+    let object = vl
+        .newFunctionWithName_constantValues_error(
+            &NSString::from_str("main.dxil_irconverter_object_shader"),
+            &constants,
+        )
+        .map_err(why)?;
+    // SAFETY: as above.
+    unsafe {
+        constants.setConstantValue_type_withName(
+            NonNull::from(&mut size).cast(),
+            MTLDataType::Int,
+            &NSString::from_str("vertex_shader_output_size_fc"),
+        );
+    }
+    let mesh = gl
+        .newFunctionWithName_constantValues_error(
+            &NSString::from_str(crate::msc::ENTRY),
+            &constants,
+        )
+        .map_err(why)?;
+    Ok((object, mesh))
 }
 pub type RenderPipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
@@ -71,6 +123,26 @@ fn color_format(dxgi: u32) -> Option<MTLPixelFormat> {
         61 => F::R8Unorm,
         65 => F::A8Unorm,
         62 => F::R8Uint,
+        13 => F::RGBA16Snorm,
+        14 => F::RGBA16Sint,
+        25 => F::RGB10A2Uint,
+        27 => F::RGBA8Unorm,
+        31 => F::RGBA8Snorm,
+        32 => F::RGBA8Sint,
+        36 => F::RG16Uint,
+        37 => F::RG16Snorm,
+        38 => F::RG16Sint,
+        43 => F::R32Sint,
+        50 => F::RG8Uint,
+        51 => F::RG8Snorm,
+        52 => F::RG8Sint,
+        58 => F::R16Snorm,
+        59 => F::R16Sint,
+        63 => F::R8Snorm,
+        64 => F::R8Sint,
+        67 => F::RGB9E5Float,
+        85 => F::B5G6R5Unorm,
+        86 => F::A1BGR5Unorm,
         87 => F::BGRA8Unorm,
         91 => F::BGRA8Unorm_sRGB,
         _ => return None,
@@ -160,8 +232,9 @@ pub fn make(
     d: &RenderDesc,
     first: &Stage,
     fragment: Option<&Stage>,
+    gs: Option<&Stage>,
 ) -> Result<RenderPipeline, Refused> {
-    match make_once(device, d, first, fragment) {
+    match make_once(device, d, first, fragment, gs) {
         // Dual-source factors with a pixel shader that writes no second
         // output: D3D12 blends with an undefined second source, Metal
         // refuses. The plain source factors are what such a shader can give.
@@ -178,7 +251,7 @@ pub fn make(
                     };
                 }
             }
-            make_once(device, &plain, first, fragment)
+            make_once(device, &plain, first, fragment, gs)
         }
         other => other,
     }
@@ -189,10 +262,15 @@ fn make_once(
     d: &RenderDesc,
     first: &Stage,
     fragment: Option<&Stage>,
+    gs: Option<&Stage>,
 ) -> Result<RenderPipeline, Refused> {
-    if d.geometry {
-        return Err(Refused::Geometry);
-    }
+    // A geometry stage is emulated by a mesh pipeline: the vertex stage
+    // as its object function, the geometry stage as its mesh function.
+    let emulated = match (d.geometry, gs) {
+        (false, _) => None,
+        (true, None) => return Err(Refused::Geometry),
+        (true, Some(g)) => Some(emulation_functions(first, g)?),
+    };
     // A vertex stage with an input layout needs the stage-in function made
     // from it (Metal Shader Converter made none: refused).
     if d.inputs && !d.mesh && first.stage_in.is_none() {
@@ -211,9 +289,21 @@ fn make_once(
     // SAFETY: plain descriptor setters on fresh descriptors; the functions
     // are live, and attachment indices are below 8.
     unsafe {
-        if d.mesh {
+        if d.mesh || emulated.is_some() {
             let desc = MTLMeshRenderPipelineDescriptor::new();
-            desc.setMeshFunction(Some(&first.function));
+            if let Some((object, mesh)) = &emulated {
+                desc.setObjectFunction(Some(object));
+                desc.setMeshFunction(Some(mesh));
+                if let Some(stage_in) = &first.stage_in {
+                    let linked = MTLLinkedFunctions::new();
+                    linked.setFunctions(Some(&NSArray::from_retained_slice(std::slice::from_ref(
+                        stage_in,
+                    ))));
+                    desc.setObjectLinkedFunctions(Some(&linked));
+                }
+            } else {
+                desc.setMeshFunction(Some(&first.function));
+            }
             desc.setFragmentFunction(fragment.map(|f| &*f.function));
             for (i, &f) in formats.iter().enumerate() {
                 set_target(

@@ -8,9 +8,9 @@
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-mod msc;
+pub mod msc;
 #[cfg(target_os = "macos")]
-mod render;
+pub mod render;
 #[cfg(target_os = "macos")]
 mod spy;
 

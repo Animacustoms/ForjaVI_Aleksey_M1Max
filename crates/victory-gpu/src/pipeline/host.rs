@@ -119,6 +119,32 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
+/// The native Metal backend's functions of `stages` (`native_metal`): the
+/// first stage (vertex or mesh), the pixel stage and, when the pipeline has a
+/// geometry shader `gs`, its stage: by their ids. With `gs` the vertex stage is
+/// converted for geometry emulation (as an object function).
+fn native_stages(
+    stages: &[(&std::sync::Arc<super::Shader>, D3D12_SHADER_VISIBILITY)],
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    inputs: &[D3D12_INPUT_ELEMENT_DESC],
+    gs: &[u8],
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let (mut first, mut pixel) = (None, None);
+    for &(shader, visibility) in stages {
+        let Some(t) = shader.translated() else { continue };
+        let emulation = !gs.is_empty() && visibility == D3D12_SHADER_VISIBILITY_VERTEX;
+        let id = crate::native_metal::graphics_stage(visibility, params, samplers, inputs, &t.host.dxil, emulation);
+        if visibility == D3D12_SHADER_VISIBILITY_PIXEL {
+            pixel = id;
+        } else if first.is_none() {
+            first = id;
+        }
+    }
+    let geometry = (!gs.is_empty()).then(|| crate::native_metal::geometry_stage(params, samplers, gs)).flatten();
+    (first, pixel, geometry)
+}
+
 /// The title's blend state as the host takes it: blending off on integer
 /// render targets. The console ignores blending there, and titles leave it
 /// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
@@ -126,27 +152,6 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
-/// The native Metal backend's functions of `stages` (`native_metal`): the
-/// first stage (vertex or mesh) and the pixel stage, by their ids.
-fn native_stages(
-    stages: &[(&std::sync::Arc<super::Shader>, D3D12_SHADER_VISIBILITY)],
-    params: &[D3D12_ROOT_PARAMETER1],
-    samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    inputs: &[D3D12_INPUT_ELEMENT_DESC],
-) -> (Option<u32>, Option<u32>) {
-    let (mut first, mut pixel) = (None, None);
-    for &(shader, visibility) in stages {
-        let Some(t) = shader.translated() else { continue };
-        let id = crate::native_metal::graphics_stage(visibility, params, samplers, inputs, &t.host.dxil);
-        if visibility == D3D12_SHADER_VISIBILITY_PIXEL {
-            pixel = id;
-        } else if first.is_none() {
-            first = id;
-        }
-    }
-    (first, pixel)
-}
-
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -839,7 +844,7 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let ids = native_stages(&stages, &params, &samplers, &[]);
+            let ids = native_stages(&stages, &params, &samplers, &[], &[]);
             crate::native_metal::render_pipeline(
                 pso.as_raw() as usize,
                 true,
@@ -851,7 +856,7 @@ impl HostPipeline {
                 g.samples.Count,
                 g.topology,
                 false,
-                false,
+                None,
             );
             return Some(HostPipeline {
                 compute: false,
@@ -971,7 +976,7 @@ impl HostPipeline {
         );
         crate::host::name(&pso, || format!("{shaders:?}"));
         // The native Metal backend's copy of the pipeline (M3; counted only).
-        let ids = native_stages(&stages, &params, &samplers, &g.inputs);
+        let ids = native_stages(&stages, &params, &samplers, &g.inputs, &gs);
         crate::native_metal::render_pipeline(
             pso.as_raw() as usize,
             false,
@@ -983,7 +988,7 @@ impl HostPipeline {
             g.samples.Count,
             g.topology,
             !g.inputs.is_empty(),
-            !gs.is_empty(),
+            (!gs.is_empty()).then(|| ids.2.unwrap_or(0)),
         );
         tracing::debug!(
             ?shaders,

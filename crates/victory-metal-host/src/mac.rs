@@ -233,6 +233,8 @@ struct Job {
     id: u32,
     /// `IRShaderStage`: compute makes a pipeline, a graphics stage a function.
     stage: u32,
+    /// Convert with geometry emulation on (`FLAG_EMULATION`).
+    emulation: bool,
     flags: u32,
     params: Vec<u8>,
     samplers: Vec<u8>,
@@ -422,9 +424,16 @@ impl Server {
     /// Makes render pipeline `desc` from its stage functions and answers.
     fn make_render(&mut self, desc: &victory_metal_proto::RenderDesc, reply: u64) {
         let fragment = (desc.fragment != 0).then(|| self.functions.get(&desc.fragment));
+        let gs = if desc.geometry {
+            self.functions.get(&desc.gs)
+        } else {
+            None
+        };
         let made = match (self.functions.get(&desc.first), fragment) {
-            (Some(first), None) => crate::render::make(&self.device, desc, first, None),
-            (Some(first), Some(Some(f))) => crate::render::make(&self.device, desc, first, Some(f)),
+            (Some(first), None) => crate::render::make(&self.device, desc, first, None, gs),
+            (Some(first), Some(Some(f))) => {
+                crate::render::make(&self.device, desc, first, Some(f), gs)
+            }
             _ => Err(crate::render::Refused::Function),
         };
         let code = match made {
@@ -463,7 +472,10 @@ impl Server {
             return;
         }
         for (desc, reply) in std::mem::take(&mut self.parked) {
-            if self.pending.contains(&desc.first) || self.pending.contains(&desc.fragment) {
+            if self.pending.contains(&desc.first)
+                || self.pending.contains(&desc.fragment)
+                || self.pending.contains(&desc.gs)
+            {
                 self.parked.push((desc, reply));
             } else {
                 self.make_render(&desc, reply);
@@ -565,7 +577,8 @@ impl Server {
                 let job = Job {
                     id,
                     stage,
-                    flags,
+                    emulation: flags & victory_metal_proto::FLAG_EMULATION != 0,
+                    flags: flags & !victory_metal_proto::FLAG_EMULATION,
                     params: params.to_vec(),
                     samplers: samplers.to_vec(),
                     inputs: inputs
@@ -692,7 +705,10 @@ impl Server {
             Cmd::MakeRender { desc, reply } => {
                 // Its stages may still be converting: made when they are, so
                 // this thread (and the ring) never waits for them.
-                if self.pending.contains(&desc.first) || self.pending.contains(&desc.fragment) {
+                if self.pending.contains(&desc.first)
+                    || self.pending.contains(&desc.fragment)
+                    || self.pending.contains(&desc.gs)
+                {
                     self.parked.push((desc, reply));
                 } else {
                     self.make_render(&desc, reply);
@@ -747,6 +763,7 @@ fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Mad
         root_params(&job.params),
         &job.samplers,
         &job.inputs,
+        job.emulation,
     )?;
     let lib = device
         .newLibraryWithData_error(&DispatchData::from_bytes(&converted.metallib))
@@ -766,6 +783,8 @@ fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Mad
         return Ok(Made::Function(crate::render::Stage {
             function: f,
             stage_in,
+            library: job.emulation.then_some(lib),
+            emulation: converted.emulation,
         }));
     }
     device

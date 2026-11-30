@@ -174,7 +174,13 @@
   - The PE side sends the layout with offsets worked out.
   - **N23 (prison cell, 179 ms): 0 pipelines refused for an input layout (before: 70).** 1,437 of 1,765 render pipelines are made (81 %); draws with a native pipeline 91 % (4.54M of 4.99M).
   - 246 pipelines or stages were left out because the 8 MiB ring was full (thousands of shaders sent at once). The ring is 64 MiB now.
-- **Geometry shaders (327 pipelines) are next:** `rectangle_gs` and `vertex_delta_gs` both produce DXIL geometry stages. MSC emulates them through a mesh pipeline: vertex stage as object function (`IRCompilerEnableGeometryAndTessellationEmulation`), geometry stage as mesh function, plus a stage-in function. The runtime header's `IRRuntimeNewGeometryEmulationPipeline` is the recipe to port.
+- **Geometry shaders, emulated through mesh pipelines** (ring VERSION 7; `tools/metal/geometry-probe` is the Mac-native probe).
+  - MSC converts `rectangle_gs` as a mesh function and the vertex stage as an object function (`main.dxil_irconverter_object_shader`), with function constants from the reflection: `tessellationEnabled = false` and `vertex_shader_output_size_fc` = the vertex stage's output size.
+  - The pipeline is `setObjectFunction` + `setMeshFunction` + fragment, with the stage-in function linked to the object stage (`setObjectLinkedFunctions`).
+  - **N24 (prison cell, 182 ms): 1,764 of 1,765 render pipelines made, 0 refused by Metal, 0 left out of the ring.** The one left was a missing format: DXGI 67 (`R9G9B9E5`), now mapped along with 19 more render target formats.
+  - Draws with a native pipeline: 91 % (4.43M of 4.85M); the missing share was that one pipeline.
+  - Not done yet for geometry pipelines: the draw itself (`IRRuntimeDrawPrimitivesGeometryEmulation` with the `IRRuntimeGeometryPipelineConfig` from the reflection: vertex output size, `max_input_primitives_per_mesh_threadgroup` 32, payload 16,256 bytes).
+
 
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
