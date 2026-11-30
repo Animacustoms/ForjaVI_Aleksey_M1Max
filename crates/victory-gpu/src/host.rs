@@ -1967,6 +1967,7 @@ impl Host {
     /// empty): whether a UAV barrier goes before each of `runs`.
     fn run(&self, runs: &[&HostList], title: Option<(usize, &[std::sync::Arc<HostList>])>, barriers: &[bool]) -> bool {
         crate::native_metal::census::submission(runs.iter().map(|l| l.work_counts()));
+        crate::native_metal::census::writes(runs.iter().map(|l| l.native_writes()));
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         // The one before, if the host GPU was not waited for, is finished
@@ -4164,6 +4165,14 @@ impl HostList {
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.count_write();
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    /// The list's bottom-of-pipe value writes as the native backend stores
+    /// them (`native_metal::value_writes`), and how many it cannot: they are
+    /// on memory the bridge has no buffer over. Timestamps are neither: the
+    /// CPU writes those once the fence passes, as now.
+    pub(crate) fn native_writes(&self) -> (Vec<victory_metal_proto::ValueWrite>, usize) {
+        crate::native_metal::value_writes(&self.deferred().writes)
     }
 
     /// A memory value the list waits for before it starts.

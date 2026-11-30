@@ -268,6 +268,36 @@ pub(crate) fn pipeline_made(key: usize) -> bool {
     pipeline_answer(key) == Some(1)
 }
 
+/// Bottom-of-pipe value writes `(address, what, bytes)` (`HostList`'s
+/// deferred writes) as the native backend stores them (`Cmd::WriteValues`),
+/// in order, and how many it cannot (no registry buffer over the address).
+/// Timestamps are left out of both: the CPU writes them once the fence
+/// passes, as the D3D12 path does.
+pub(crate) fn value_writes(
+    writes: &[(usize, crate::queue::Written, usize)],
+) -> (Vec<victory_metal_proto::ValueWrite>, usize) {
+    let Some(s) = state() else {
+        return (Vec::new(), writes.len());
+    };
+    let mut out = Vec::with_capacity(writes.len());
+    let mut unresolved = 0;
+    for &(at, what, bytes) in writes {
+        let crate::queue::Written::Value(value) = what else {
+            continue;
+        };
+        match s.registry.resolve(at, bytes) {
+            Some(r) => out.push(victory_metal_proto::ValueWrite {
+                buffer: r.buffer,
+                bytes: bytes as u32,
+                offset: r.offset,
+                value,
+            }),
+            None => unresolved += 1,
+        }
+    }
+    (out, unresolved)
+}
+
 fn pipeline_answer(key: usize) -> Option<u64> {
     let at = *ANSWERS
         .lock()
@@ -805,6 +835,30 @@ pub(crate) mod census {
         WORK[kind].fetch_add(dispatches, Relaxed);
     }
 
+    /// Submissions with bottom-of-pipe value writes, those whose writes the
+    /// native side can all store (`Cmd::WriteValues`), and the writes:
+    /// stored natively, left out (no registry buffer).
+    static WRITES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// Counts a submission's lists' native value writes ([`super::value_writes`]).
+    pub(crate) fn writes(
+        lists: impl Iterator<Item = (Vec<victory_metal_proto::ValueWrite>, usize)>,
+    ) {
+        if !on() {
+            return;
+        }
+        let (native, left) = lists.fold((0, 0), |a, (w, n)| (a.0 + w.len(), a.1 + n));
+        if native + left == 0 {
+            return;
+        }
+        WRITES[0].fetch_add(1, Relaxed);
+        if left == 0 {
+            WRITES[1].fetch_add(1, Relaxed);
+        }
+        WRITES[2].fetch_add(native as u64, Relaxed);
+        WRITES[3].fetch_add(left as u64, Relaxed);
+    }
+
     /// Counts slot `view` (when the bridge is on).
     pub(crate) fn note(view: &View) {
         if !on() {
@@ -834,6 +888,13 @@ pub(crate) mod census {
                 s[2],
                 s[3],
                 w[3]
+            );
+            tracing::info!(
+                "native Metal census of value writes: {} submissions with writes, {} of them all storable natively; writes {} natively, {} without a registry buffer",
+                WRITES[0].load(Relaxed),
+                WRITES[1].load(Relaxed),
+                WRITES[2].load(Relaxed),
+                WRITES[3].load(Relaxed)
             );
             tracing::info!(
                 "native Metal census of passes: {} render target changes, {} color clears, {} depth clears",
