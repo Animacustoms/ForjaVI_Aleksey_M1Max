@@ -4347,6 +4347,12 @@ pub(crate) mod args {
     pub(crate) fn sampler_entry(desc: [u32; 13]) -> Option<[u64; 3]> {
         type Made = std::collections::HashMap<[u32; 13], Option<[u64; 3]>>;
         static ENTRIES: Mutex<Option<(Table, usize, Made)>> = Mutex::new(None);
+        // One wait that timed out is the bridge not answering: no sampler
+        // waits for it again (each would stall the title thread for `WAIT`).
+        static SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SILENT.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let mut entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         if entries.is_none() {
             *entries = Some((Table::new(SAMPLER_ENTRY_POOL, 0)?, 0, Made::new()));
@@ -4363,10 +4369,12 @@ pub(crate) mod args {
         let answer: &'static mut u64 = Box::leak(Box::new(0));
         let at = pool.base + *used;
         let record = victory_metal_proto::Record::make_samplers(&[desc], at as u64, std::ptr::from_mut(answer) as u64);
-        let entry = if super::push_and_wait(&record)
-            // SAFETY: the Mac side wrote the answer before the wait ended.
-            && unsafe { std::ptr::read_volatile(answer) } == 1
-        {
+        let waited = super::push_and_wait(&record);
+        if !waited {
+            SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the Mac side wrote the answer before the wait ended.
+        let entry = if waited && unsafe { std::ptr::read_volatile(answer) } == 1 {
             // SAFETY: the Mac side wrote the 24 bytes of the entry at `at`, in
             // our committed memory, before it answered.
             Some(unsafe { (at as *const [u64; 3]).read_volatile() })
