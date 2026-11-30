@@ -351,7 +351,7 @@ pub enum Cmd<'a> {
         reply: u64,
     },
     /// Bridge texture `view`: a texture buffer view of `buffer` for typed
-    /// buffer views (`texel::fold`): `format` is an `MTLPixelFormat`, the
+    /// buffer views (`texel::fold`): `format` is a `DXGI_FORMAT` (`texel::format`), the
     /// view's `elements` start at byte `offset` of the buffer (the Mac side
     /// rounds the start down to Metal's alignment and widens the view by the
     /// gap, in elements). Two words of PE memory at `reply` get the view's
@@ -2245,7 +2245,7 @@ mod tests {
             })
         });
         assert_eq!(got, [true, true]);
-        pe.push(&Record::make_buffer_view(11, 5, 55, 100, 0x1_0000_0014, 0xbeef_0000), || {});
+        pe.push(&Record::make_buffer_view(11, 5, 41, 100, 0x1_0000_0014, 0xbeef_0000), || {});
         let mut got = Vec::new();
         drain(&mac, |c| {
             got.push(matches!(
@@ -2253,7 +2253,7 @@ mod tests {
                 Cmd::MakeBufferView {
                     view: 11,
                     buffer: 5,
-                    format: 55,
+                    format: 41,
                     elements: 100,
                     offset: 0x1_0000_0014,
                     reply: 0xbeef_0000,
