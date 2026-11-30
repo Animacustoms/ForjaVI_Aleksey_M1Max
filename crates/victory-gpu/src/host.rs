@@ -4264,7 +4264,7 @@ impl HostList {
         self.count_write();
         if crate::native_metal::recorder::on()
             && matches!(what, crate::queue::Written::Value(_))
-            && crate::native_metal::resolve_buffer(dst as usize, bytes).is_none()
+            && !crate::native_metal::write_destination_usable(dst as usize, bytes)
         {
             self.block_native(crate::native_metal::recorder::WRITE);
         }
@@ -4272,10 +4272,11 @@ impl HostList {
     }
 
     /// The list's bottom-of-pipe value writes as the native backend stores
-    /// them (`native_metal::value_writes`), and how many it cannot: they are
-    /// on memory the bridge has no buffer over. Timestamps are neither: the
-    /// CPU writes those once the fence passes, as now.
-    pub(crate) fn native_writes(&self) -> (Vec<victory_metal_proto::ValueWrite>, usize) {
+    /// them (`native_metal::value_writes`), and how many it cannot: those on
+    /// memory the bridge has no buffer over, and those over a buffer the Mac
+    /// side has not answered or refused. Timestamps are none of them: the CPU
+    /// writes those once the fence passes, as now.
+    pub(crate) fn native_writes(&self) -> (Vec<victory_metal_proto::ValueWrite>, usize, usize) {
         crate::native_metal::value_writes(&self.deferred().writes)
     }
 

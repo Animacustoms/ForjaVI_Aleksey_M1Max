@@ -478,34 +478,75 @@ pub(crate) fn resolve_buffer(at: usize, len: usize) -> Option<(u32, u64)> {
     (gpu != 0).then_some((r.buffer, r.offset))
 }
 
+/// What the native side has over title range `[at, at + len)` for a value
+/// write: which memory it is and what became of its buffer
+/// (`native_write_dests`). Never waits; [`Dest::usable`] is
+/// [`resolve_buffer`] having an answer.
+///
+/// [`Dest::usable`]: crate::native_write_dests::Dest::usable
+pub(crate) fn write_destination(at: usize, len: usize) -> crate::native_write_dests::Dest {
+    use crate::native_write_dests::{Buffer, Dest, Memory};
+    let none = Dest { memory: Memory::Unregistered, buffer: Buffer::Missing, id: None, run: None };
+    let Some(s) = state() else { return none };
+    let Some(r) = s.registry.resolve(at, len) else {
+        return none;
+    };
+    let memory = if s.registry.is_region(at) {
+        Memory::Region
+    } else if s.registry.views_over(at, len).is_some() {
+        Memory::Span
+    } else {
+        Memory::Section
+    };
+    let buffer = s.gpu.get(&r.buffer).map_or(Buffer::Missing, |g| {
+        // SAFETY: the Mac side writes the word once (after the handshake).
+        Buffer::of_reply(unsafe { std::ptr::read_volatile(&**g) }, victory_metal_proto::LIFT_TAKEN)
+    });
+    Dest { memory, buffer, id: Some(r.buffer), run: s.registry.run(at) }
+}
+
+/// Whether a value write to `[at, at + len)` can be stored by the native
+/// side now (an answered Mac-side buffer over it), counted by destination
+/// (`native_write_dests`): the recorder's `immediate writes` reason.
+pub(crate) fn write_destination_usable(at: usize, len: usize) -> bool {
+    let dest = write_destination(at, len);
+    crate::native_write_dests::note(at, len, dest);
+    dest.usable()
+}
+
 /// Bottom-of-pipe value writes `(address, what, bytes)` (`HostList`'s
 /// deferred writes) as the native backend stores them (`Cmd::WriteValues`),
-/// in order, and how many it cannot (no registry buffer over the address).
-/// Timestamps are left out of both: the CPU writes them once the fence
-/// passes, as the D3D12 path does.
+/// in order, and how many it cannot: those with no registry buffer over the
+/// address, and those whose buffer the Mac side has not answered or refused
+/// (a write to it would name a buffer the Mac side does not have). Timestamps
+/// are left out of all three: the CPU writes them once the fence passes, as
+/// the D3D12 path does.
 pub(crate) fn value_writes(
     writes: &[(usize, crate::queue::Written, usize)],
-) -> (Vec<victory_metal_proto::ValueWrite>, usize) {
+) -> (Vec<victory_metal_proto::ValueWrite>, usize, usize) {
     let Some(s) = state() else {
-        return (Vec::new(), writes.len());
+        return (Vec::new(), writes.len(), 0);
     };
     let mut out = Vec::with_capacity(writes.len());
-    let mut unresolved = 0;
+    let (mut unresolved, mut unanswered) = (0, 0);
     for &(at, what, bytes) in writes {
         let crate::queue::Written::Value(value) = what else {
             continue;
         };
         match s.registry.resolve(at, bytes) {
-            Some(r) => out.push(victory_metal_proto::ValueWrite {
-                buffer: r.buffer,
-                bytes: bytes as u32,
-                offset: r.offset,
-                value,
-            }),
+            Some(r) if s.gpu.get(&r.buffer).is_some_and(|g| answer(g) != 0) => {
+                out.push(victory_metal_proto::ValueWrite {
+                    buffer: r.buffer,
+                    bytes: bytes as u32,
+                    offset: r.offset,
+                    value,
+                })
+            }
+            Some(_) => unanswered += 1,
             None => unresolved += 1,
         }
     }
-    (out, unresolved)
+    (out, unresolved, unanswered)
 }
 
 /// What became of host pipeline `key`'s native copy: 1 made, 2 or more
@@ -1792,27 +1833,34 @@ pub(crate) mod census {
     }
 
     /// Submissions with bottom-of-pipe value writes, those whose writes the
-    /// native side can all store (`Cmd::WriteValues`), and the writes:
-    /// stored natively, left out (no registry buffer).
-    static WRITES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// native side can all store (`Cmd::WriteValues`: each with an answered
+    /// Mac-side buffer), and the writes: stored natively, left out for no
+    /// registry buffer, left out for a registry buffer the Mac side has not
+    /// answered or refused; last, the submissions whose writes all have a
+    /// registry buffer (what the census counted before the answer was asked).
+    static WRITES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
     /// Counts a submission's lists' native value writes ([`super::value_writes`]).
     pub(crate) fn writes(
-        lists: impl Iterator<Item = (Vec<victory_metal_proto::ValueWrite>, usize)>,
+        lists: impl Iterator<Item = (Vec<victory_metal_proto::ValueWrite>, usize, usize)>,
     ) {
         if !on() {
             return;
         }
-        let (native, left) = lists.fold((0, 0), |a, (w, n)| (a.0 + w.len(), a.1 + n));
-        if native + left == 0 {
+        let (native, none, unanswered) = lists.fold((0, 0, 0), |a, (w, n, u)| (a.0 + w.len(), a.1 + n, a.2 + u));
+        if native + none + unanswered == 0 {
             return;
         }
         WRITES[0].fetch_add(1, Relaxed);
-        if left == 0 {
+        if none + unanswered == 0 {
             WRITES[1].fetch_add(1, Relaxed);
         }
         WRITES[2].fetch_add(native as u64, Relaxed);
-        WRITES[3].fetch_add(left as u64, Relaxed);
+        WRITES[3].fetch_add(none as u64, Relaxed);
+        WRITES[4].fetch_add(unanswered as u64, Relaxed);
+        if none == 0 {
+            WRITES[5].fetch_add(1, Relaxed);
+        }
     }
 
     /// Submissions with title copies, those whose copies the native side
@@ -1874,12 +1922,15 @@ pub(crate) mod census {
                 w[3]
             );
             tracing::info!(
-                "native Metal census of value writes: {} submissions with writes, {} of them all storable natively; writes {} natively, {} without a registry buffer",
+                "native Metal census of value writes: {} submissions with writes, {} of them all storable natively (an answered Mac-side buffer over each), {} with a registry buffer over each; writes {} natively, {} without a registry buffer, {} in the registry without an answered Mac-side buffer",
                 WRITES[0].load(Relaxed),
                 WRITES[1].load(Relaxed),
+                WRITES[5].load(Relaxed),
                 WRITES[2].load(Relaxed),
-                WRITES[3].load(Relaxed)
+                WRITES[3].load(Relaxed),
+                WRITES[4].load(Relaxed)
             );
+            tracing::info!("{}", crate::native_write_dests::line());
             tracing::info!(
                 "native Metal census of title copies: {} submissions with copies, {} of them all native-able; copies {} native-able, {} without a registry buffer; of the native-able {} not 4-byte aligned (byte-copy kernel)",
                 COPIES[0].load(Relaxed),

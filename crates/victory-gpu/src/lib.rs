@@ -112,6 +112,10 @@ mod native_metal;
 // (`VICTORY_METAL_TYPED`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_format_reads;
+// mac: where the recorder's value writes go and what became of the buffer
+// over it; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod native_write_dests;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
