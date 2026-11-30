@@ -53,6 +53,25 @@ pub extern "C" fn start() {
                             objc2::rc::Retained::as_ptr(&cb) as *mut std::ffi::c_void
                         );
                     }
+                    // The texture probe (hybrid native draws, M3): samples of
+                    // the classes D3DMetal makes its textures with.
+                    if std::env::var("VICTORY_METAL_SPY").is_ok_and(|v| v == "1") {
+                        let heap_desc = objc2_metal::MTLHeapDescriptor::new();
+                        heap_desc.setSize(1 << 20);
+                        heap_desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
+                        let heap = device.newHeapWithDescriptor(&heap_desc);
+                        let buffer = device.newBufferWithLength_options(
+                            4096,
+                            MTLResourceOptions::StorageModeShared,
+                        );
+                        if let (Some(heap), Some(buffer)) = (heap, buffer) {
+                            crate::spy::install_textures(
+                                objc2::rc::Retained::as_ptr(&device) as *mut std::ffi::c_void,
+                                objc2::rc::Retained::as_ptr(&heap) as *mut std::ffi::c_void,
+                                objc2::rc::Retained::as_ptr(&buffer) as *mut std::ffi::c_void,
+                            );
+                        }
+                    }
                     if let Some(q4) = device.newMTL4CommandQueue() {
                         crate::spy::install_queues(
                             objc2::rc::Retained::as_ptr(&q4) as *mut std::ffi::c_void,
@@ -523,6 +542,28 @@ impl Server {
         Some(enc)
     }
 
+    /// A NoCopy buffer over `[addr, addr + len)` of title memory.
+    fn make_buffer(&self, addr: u64, len: u64) -> Option<Buffer> {
+        NonNull::new(addr as *mut std::ffi::c_void).and_then(|p| {
+            // SAFETY: the PE side hands over title memory it keeps
+            // mapped while the buffer lives (until FreeBuffer).
+            unsafe {
+                self.device
+                    .newBufferWithBytesNoCopy_length_options_deallocator(
+                        p,
+                        len as usize,
+                        if self.untracked {
+                            MTLResourceOptions::StorageModeShared
+                                | MTLResourceOptions::HazardTrackingModeUntracked
+                        } else {
+                            MTLResourceOptions::StorageModeShared
+                        },
+                        None,
+                    )
+            }
+        })
+    }
+
     fn run(&mut self, shared: &Shared, cmd: Cmd<'_>) {
         match cmd {
             Cmd::MakeBuffer {
@@ -531,24 +572,7 @@ impl Server {
                 len,
                 reply,
             } => {
-                let made = NonNull::new(addr as *mut std::ffi::c_void).and_then(|p| {
-                    // SAFETY: the PE side hands over title memory it keeps
-                    // mapped while the buffer lives (until FreeBuffer).
-                    unsafe {
-                        self.device
-                            .newBufferWithBytesNoCopy_length_options_deallocator(
-                                p,
-                                len as usize,
-                                if self.untracked {
-                                    MTLResourceOptions::StorageModeShared
-                                        | MTLResourceOptions::HazardTrackingModeUntracked
-                                } else {
-                                    MTLResourceOptions::StorageModeShared
-                                },
-                                None,
-                            )
-                    }
-                });
+                let made = self.make_buffer(addr, len);
                 let gpu = made.as_ref().map_or(0, |b| b.gpuAddress());
                 if reply != 0 {
                     // SAFETY: the PE side names 8 bytes of its memory for the answer.
@@ -558,9 +582,15 @@ impl Server {
                     Some(b) => {
                         self.buffers.insert(id, b);
                     }
-                    None => shared.fail(&format!(
-                        "newBufferWithBytesNoCopy refused {len:#x} bytes at {addr:#x}"
-                    )),
+                    None => {
+                        let why = describe_range(addr, len);
+                        eprintln!(
+                            "victory-metal: NoCopy buffer refused: {len:#x} bytes at {addr:#x}: {why}"
+                        );
+                        shared.fail(&format!(
+                            "newBufferWithBytesNoCopy refused {len:#x} bytes at {addr:#x}: {why}"
+                        ));
+                    }
                 }
             }
             Cmd::MakeComputeDxil {
@@ -791,4 +821,61 @@ fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Mad
         .newComputePipelineStateWithFunction_error(&f)
         .map(Made::Pipeline)
         .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
+}
+
+unsafe extern "C" {
+    fn mach_vm_region_recurse(
+        task: u32,
+        address: *mut u64,
+        size: *mut u64,
+        depth: *mut u32,
+        info: *mut i32,
+        count: *mut u32,
+    ) -> i32;
+}
+
+/// What the Mac side's memory map says about `[addr, addr + len)`: whether it
+/// is mapped all through and how (the first gap or a range without read and
+/// write), for the log when Metal refuses a buffer over it.
+fn describe_range(addr: u64, len: u64) -> String {
+    let end = addr + len;
+    let mut at = addr;
+    let (mut mapped, mut parts, mut bad) = (0u64, 0u32, None);
+    while at < end {
+        let (mut a, mut size, mut depth) = (at, 0u64, 0u32);
+        // vm_region_submap_info_data_64_t is 19 words; its protection is word 2.
+        let mut info = [0i32; 24];
+        let mut count = 19u32;
+        // SAFETY: a documented Mach call on this task, with a buffer big enough for its info.
+        let kr = unsafe {
+            mach_vm_region_recurse(
+                mach_task_self_,
+                &mut a,
+                &mut size,
+                &mut depth,
+                info.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if kr != 0 || a >= end {
+            return format!("gap from {at:#x} ({mapped:#x} mapped in {parts} parts)");
+        }
+        if a > at {
+            return format!("gap {at:#x}..{a:#x} ({mapped:#x} mapped in {parts} parts)");
+        }
+        // vm_region_submap_info_64: protection, max_protection, inheritance, ...
+        let (prot, max) = (info[0], info[1]);
+        if (prot & 3 != 3 || max & 3 != 3) && bad.is_none() {
+            bad = Some((a, prot, max));
+        }
+        mapped += size.min(end - a);
+        parts += 1;
+        at = a + size;
+    }
+    match bad {
+        Some((a, prot, max)) => format!(
+            "mapped in {parts} parts, but {a:#x} has protection {prot:#x}, maximum {max:#x}"
+        ),
+        None => format!("fully mapped read-write in {parts} parts"),
+    }
 }

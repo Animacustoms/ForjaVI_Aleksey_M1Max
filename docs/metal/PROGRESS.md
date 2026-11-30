@@ -187,6 +187,12 @@
   - The cost is the ray-traced reflection and probe passes, which are left out.
 - **Why GPU copies in place of the refresh memcpy don't pay (assessed, not built):** after each copy the CPU reads the shadow again (`Tracked::refreshed`, snapshots for the copy-back diff), and there are about 4,800 copies a frame. Waiting for the GPU after each costs more than the memcpy. The large win needs whole submissions native: no refresh, guards or copy-back at all.
 
+- **Mirror descriptor heap** (`native_metal::mirror`, `VICTORY_METAL_MIRROR=1`): one MSC table entry per view slot in shared memory, filled from `set_stride` (every slot made or cleared). The heap's memory is a registered region, so the GPU address is known.
+- **Bug found and fixed on the way: a refused NoCopy buffer poisoned every later wait.** The Mac side's first failure stayed in the ring header, and `Client::wait` gave up on any error. Now only a failure that comes *during* the wait ends it. This also hid the mirror (no buffer) in N25.
+- **Why NoCopy is refused for 4 private regions** (0x23300000, 0x25400000, 0x1400000, 0x10000 bytes): from the second page on they are read-only (protection `0x1`, maximum `0x7`). These are VIctory's write watches (`VICTORY_FAULT_TRACKING`), and Metal refuses read-only pages. Open: release the pages for the creation only, and restore them exactly (a race for writes in that window).
+- **A mistake of mine, recorded:** I read `info[2]` (inheritance) of `vm_region_submap_info_64` as the protection (it is `info[0]`) and "restored" every segment to read-only after the creation. The title then faulted in a loop and hung for 8 minutes (run N26, stopped by hand). Removed.
+- **Textures, hybrid path (probe, `VICTORY_METAL_SPY=1`):** D3DMetal makes every texture with `newTextureWithDescriptor:` on the Metal device, on several threads, never through heaps or buffers (RGBA16F 960×540, RG11B10 and so on). Native draws can use these `MTLTexture`s directly if each is matched to its title resource. Candidates: PE-side key window around the creation, or the texture's label if D3DMetal sets one from `SetName`.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.

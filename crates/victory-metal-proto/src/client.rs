@@ -112,8 +112,13 @@ impl Client {
     pub fn wait(&self, fence: u64, timeout: Duration) -> Result<(), String> {
         let start = Instant::now();
         let mut spins = 0u32;
+        // Only a failure that comes while waiting ends the wait: an earlier
+        // one (a buffer Metal refused) is no reason for a wait on other work.
+        let errors = self.shared.header().errors.load(Ordering::Acquire);
         while self.completed() < fence {
-            if let Some(e) = self.shared.error() {
+            if self.shared.header().errors.load(Ordering::Acquire) != errors
+                && let Some(e) = self.shared.error()
+            {
                 return Err(e);
             }
             spins += 1;

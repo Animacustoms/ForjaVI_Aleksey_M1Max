@@ -796,6 +796,10 @@ pub(crate) mod census {
                 st[2],
                 st[3]
             );
+            let (with, zero) = super::mirror::counts();
+            tracing::info!(
+                "native Metal mirror heaps: {with} entries written with a buffer address, {zero} as zero"
+            );
             let (n, by) = super::render_counts();
             tracing::info!(
                 "native Metal render pipelines: {n} sent, {} made, {} refused by Metal, {} for a format, {} for an input layout, {} for a geometry shader, {} for a stage, {} not answered yet; {} pipelines or stages left out (ring full)",
@@ -815,4 +819,137 @@ pub(crate) mod census {
 /// Whether `[at, at + len)` lies in one registered buffer.
 fn resolves(at: usize, len: usize) -> bool {
     state().is_some_and(|s| s.registry.resolve(at, len).is_some())
+}
+
+/// The native backend's mirror of a host descriptor heap: an array of Metal
+/// Shader Converter descriptor table entries (`IRDescriptorTableEntry`: GPU
+/// address, texture view id, metadata; 24 bytes) per slot, in shared memory
+/// the GPU reads (`VICTORY_METAL_MIRROR=1`). Buffer slots hold
+/// `{gpuVA, 0, byte length}` from the registry (the format `tools/metal/msc-smoke`
+/// proves); textures and typed buffers stay zero until native textures exist.
+pub(crate) mod mirror {
+    use crate::descriptor::View;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Bytes of one table entry.
+    pub(crate) const ENTRY: usize = 24;
+
+    /// Whether heaps are mirrored (`VICTORY_METAL_MIRROR=1`, bridge on).
+    pub(crate) fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| super::on() && crate::switch::on("VICTORY_METAL_MIRROR"))
+    }
+
+    /// Entries written: with a buffer address, and zero (null, texture,
+    /// typed buffer, or a buffer outside the registry).
+    static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// One heap's mirror memory, registered with the bridge as a region.
+    pub(crate) struct Mirror {
+        base: usize,
+        len: usize,
+        /// The GPU address of entry 0.
+        #[allow(dead_code)] // read by the native recorder (M3)
+        pub(crate) gpu: u64,
+    }
+
+    impl Mirror {
+        /// Memory for `slots` entries, made into a canonical buffer; `None`
+        /// when mirroring is off or the memory or buffer cannot be made.
+        pub(crate) fn new(slots: u32) -> Option<Mirror> {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            if !enabled() {
+                return None;
+            }
+            tracing::info!(slots, "native Metal: mirror heap");
+            let len = (slots as usize * ENTRY).next_multiple_of(64 << 10);
+            // SAFETY: a plain allocation, checked.
+            let base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            if base == 0 {
+                tracing::warn!(len, "native Metal: mirror heap memory refused");
+                return None;
+            }
+            super::private_committed(base, len);
+            let Some((_, gpu)) = super::resolve(base, len) else {
+                tracing::warn!(len, error = ?super::with_client(|c| c.shared().error()).flatten(), "native Metal: mirror heap has no buffer");
+                super::private_released(base);
+                return None;
+            };
+            Some(Mirror { base, len, gpu })
+        }
+
+        /// Writes slot `index`'s entry from `view` (none: cleared).
+        pub(crate) fn write(&self, index: u32, view: Option<&View>) {
+            if (index as usize + 1) * ENTRY > self.len {
+                return;
+            }
+            let entry = view.and_then(entry).unwrap_or([0; 3]);
+            WRITTEN[usize::from(entry[0] == 0)].fetch_add(1, Relaxed);
+            // SAFETY: the slot is inside our committed memory; entries are
+            // plain words the GPU reads between submissions.
+            unsafe {
+                ((self.base + index as usize * ENTRY) as *mut [u64; 3]).write_volatile(entry)
+            };
+        }
+    }
+
+    impl Drop for Mirror {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            super::private_released(self.base);
+            // SAFETY: our allocation, no longer named by the bridge.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The `{gpuVA, 0, byte length}` entry of a raw or structured buffer
+    /// view the registry resolves; `None` for anything else.
+    fn entry(view: &View) -> Option<[u64; 3]> {
+        let buffer = |at: u64, len: u64| {
+            let (_, gpu) = super::resolve(at as usize, len as usize)?;
+            Some([gpu, 0, len])
+        };
+        match view {
+            &View::Constant(at, size) => buffer(at, u64::from(size)),
+            View::Shader(r, Some(d)) | View::Unordered(r, _, Some(d)) => {
+                let unordered = matches!(view, View::Unordered(..));
+                let this = *r as crate::object::This;
+                if crate::resource::host_copy(this).is_some() {
+                    return None;
+                }
+                let (data, len) = crate::resource::buffer_bytes(this)?;
+                let (stride, flags) = if unordered {
+                    (d[5], d[8])
+                } else {
+                    (d[6], d[7])
+                };
+                (flags & 1 != 0 || stride != 0).then(|| buffer(data as u64, len))?
+            }
+            View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+                let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let (stride, flags) = if *unordered {
+                    (desc[5], desc[8])
+                } else {
+                    (desc[6], desc[7])
+                };
+                (flags & 1 != 0 || stride != 0).then(|| buffer(at, len))?
+            }
+            _ => None,
+        }
+    }
+
+    /// Entries written with an address and as zero, for the census line.
+    pub(crate) fn counts() -> (u64, u64) {
+        (WRITTEN[0].load(Relaxed), WRITTEN[1].load(Relaxed))
+    }
 }

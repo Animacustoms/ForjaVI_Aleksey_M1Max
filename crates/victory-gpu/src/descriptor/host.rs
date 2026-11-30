@@ -303,6 +303,8 @@ pub(crate) struct HostHeap {
     /// byte stride of the buffer view there, 0 for none. Mapped at the
     /// address kept beside it.
     strides: Option<(ID3D12Resource, usize)>,
+    /// The native Metal backend's mirror of the view table (`VICTORY_METAL_MIRROR=1`).
+    mirror: Option<crate::native_metal::mirror::Mirror>,
     /// View heaps: the view-mark table translated shaders read
     /// (`victory_shader::emit`, "Write marks"), two dwords per slot as the
     /// stride table has one: the mark bit and phase of the unordered buffer
@@ -497,6 +499,7 @@ impl HostHeap {
                 _ => total,
             },
             strides,
+            mirror: (!sampler).then(|| crate::native_metal::mirror::Mirror::new(count.max(victory_shader::emit::HEAP_VIEWS))).flatten(),
             marks,
             addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
@@ -812,6 +815,9 @@ impl HostHeap {
     /// for slot `index` in the view-stride table, with the integer-format
     /// bits of a typed buffer view ([`view_kind`]).
     fn set_stride(&self, index: u32, view: Option<&View>) {
+        if let Some(mirror) = &self.mirror {
+            mirror.write(index, view);
+        }
         self.write_stride(index, view.map_or(0, |v| view_stride(v) | view_kind(v)));
     }
 

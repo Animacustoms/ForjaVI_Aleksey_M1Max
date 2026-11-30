@@ -33,7 +33,7 @@ static SIGNALS: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static LAST_SIGNAL: AtomicU64 = AtomicU64::new(0);
 static EVENTS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
-static ORIG: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static ORIG: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
 // Metal 4 queues, and the legacy queue's command buffer factories.
 static Q4_COMMITS: AtomicU64 = AtomicU64::new(0);
 static Q4_BUFFERS: AtomicU64 = AtomicU64::new(0);
@@ -272,5 +272,151 @@ pub fn install(command_buffer: Id) {
                 events
             );
         }
+    });
+}
+
+// ---------------------------------------------------------------------
+// Texture creations (M3, hybrid path): which Metal calls D3DMetal makes its
+// textures with, how often, and of what, so that our native draws can use
+// them. `VICTORY_METAL_SPY=1` reports every 5 s.
+
+use objc2::msg_send;
+use objc2::runtime::AnyObject;
+
+/// Per call: device `newTextureWithDescriptor:`, heap `newTextureWithDescriptor:offset:`,
+/// heap `newTextureWithDescriptor:`, buffer `newTextureWithDescriptor:offset:bytesPerRow:`.
+static TEXTURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TEXTURE_FIRST: AtomicU64 = AtomicU64::new(0);
+static THREADS: Mutex<Option<std::collections::BTreeMap<u32, u64>>> = Mutex::new(None);
+
+unsafe extern "C" {
+    fn pthread_mach_thread_np(thread: usize) -> u32;
+    fn pthread_self() -> usize;
+}
+
+/// Counts texture creation `k`, logging the first 40 with their descriptors.
+fn texture_made(k: usize, descriptor: Id) {
+    TEXTURES[k].fetch_add(1, Relaxed);
+    // SAFETY: the calling thread's own id.
+    let tid = unsafe { pthread_mach_thread_np(pthread_self()) };
+    *THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .entry(tid)
+        .or_insert(0) += 1;
+    if TEXTURE_FIRST.fetch_add(1, Relaxed) < 40 && !descriptor.is_null() {
+        // SAFETY: a live MTLTextureDescriptor passed to the call being observed.
+        let (w, h, d, fmt, usage, mips, ty): (usize, usize, usize, usize, usize, usize, usize) = unsafe {
+            let o = &*(descriptor as *const AnyObject);
+            (
+                msg_send![o, width],
+                msg_send![o, height],
+                msg_send![o, depth],
+                msg_send![o, pixelFormat],
+                msg_send![o, usage],
+                msg_send![o, mipmapLevelCount],
+                msg_send![o, textureType],
+            )
+        };
+        eprintln!(
+            "victory-metal spy: texture via {} on thread {tid}: {w}x{h}x{d} format {fmt} type {ty} mips {mips} usage {usage:#x}",
+            ["device", "heap+offset", "heap", "buffer"][k]
+        );
+    }
+}
+
+extern "C" fn new_texture_device(this: Id, sel: Sel, descriptor: Id) -> Id {
+    texture_made(0, descriptor);
+    // SAFETY: the original implementation, saved before ours replaced it.
+    unsafe {
+        std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id) -> Id>(orig(9))(
+            this, sel, descriptor,
+        )
+    }
+}
+extern "C" fn new_texture_heap_offset(this: Id, sel: Sel, descriptor: Id, offset: usize) -> Id {
+    texture_made(1, descriptor);
+    // SAFETY: as above.
+    unsafe {
+        std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id, usize) -> Id>(orig(10))(
+            this, sel, descriptor, offset,
+        )
+    }
+}
+extern "C" fn new_texture_heap(this: Id, sel: Sel, descriptor: Id) -> Id {
+    texture_made(2, descriptor);
+    // SAFETY: as above.
+    unsafe {
+        std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id) -> Id>(orig(11))(
+            this, sel, descriptor,
+        )
+    }
+}
+extern "C" fn new_texture_buffer(
+    this: Id,
+    sel: Sel,
+    descriptor: Id,
+    offset: usize,
+    row: usize,
+) -> Id {
+    texture_made(3, descriptor);
+    // SAFETY: as above.
+    unsafe {
+        std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id, usize, usize) -> Id>(orig(12))(
+            this, sel, descriptor, offset, row,
+        )
+    }
+}
+
+/// Swaps in the counting texture creations on `device`'s, `heap`'s and
+/// `buffer`'s classes (live samples of each).
+pub fn install_textures(device: Id, heap: Id, buffer: Id) {
+    // SAFETY: each replacement matches its selector and calls the original.
+    unsafe {
+        swap(
+            device,
+            &[(
+                c"newTextureWithDescriptor:",
+                new_texture_device as *const c_void,
+                9,
+            )],
+        );
+        swap(
+            heap,
+            &[
+                (
+                    c"newTextureWithDescriptor:offset:",
+                    new_texture_heap_offset as *const c_void,
+                    10,
+                ),
+                (
+                    c"newTextureWithDescriptor:",
+                    new_texture_heap as *const c_void,
+                    11,
+                ),
+            ],
+        );
+        swap(
+            buffer,
+            &[(
+                c"newTextureWithDescriptor:offset:bytesPerRow:",
+                new_texture_buffer as *const c_void,
+                12,
+            )],
+        );
+    }
+    let _ = std::thread::Builder::new().name("victory-metal-spy-tex".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let t = |k: usize| TEXTURES[k].load(Relaxed);
+        let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        eprintln!(
+            "victory-metal spy: textures made: device {}, heap+offset {}, heap {}, buffer {}; by thread {:?}",
+            t(0),
+            t(1),
+            t(2),
+            t(3),
+            threads
+        );
     });
 }
