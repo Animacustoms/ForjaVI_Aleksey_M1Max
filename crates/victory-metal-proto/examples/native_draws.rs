@@ -8,7 +8,10 @@
 //! buffer, vertex buffers at the converter's bind point, indexed and
 //! indirect draws, mesh dispatches (direct and indirect), a dispatch between
 //! passes, a pixel stage sampling a texture through a heap entry (declared in
-//! use for the pass, `Cmd::UseTextures`) that an earlier pass of the list drew.
+//! use for the pass, `Cmd::UseTextures`) that an earlier pass of the list drew,
+//! and one that picks its heap entry by an index it reads at run time and
+//! declares nothing (bindless: the textures are the Mac side's to keep
+//! resident, `VICTORY_METAL_TEXTURE_RESIDENCY=1` for its residency set).
 //!   native_draws.exe
 //! Built and run by tools/metal/writes/run.sh (`native_draws`).
 
@@ -65,6 +68,12 @@ mod win {
     const MESH: u32 = 3;
     /// The pixel stage samples the texture of heap entry 0.
     const TEXTURED: u32 = 4;
+    /// The pixel stage samples the heap entry whose index the top-level
+    /// buffer holds (its second word).
+    const DYNAMIC: u32 = 5;
+    /// Three more textures, their views, and the heap entries (1 to 3) that
+    /// hold the views' `gpuResourceID`s.
+    const BINDLESS: [(u32, u32); 3] = [(5, 8), (6, 9), (7, 10)];
     const BLUE: [u8; 4] = [64, 128, 191, 255];
     const LOWER_LEFT: usize = (SIDE as usize - 4) * SIDE as usize + 4;
     const UPPER_RIGHT: usize = 4 * SIDE as usize + (SIDE as usize - 4);
@@ -102,6 +111,13 @@ struct Entry { ulong va; texture2d<float> tex; ulong meta; };
 fragment float4 victory_test_fs_tex(V in [[stage_in]], device const Entry *heap [[buffer(0)]]) {
     constexpr sampler s(filter::nearest, address::clamp_to_edge);
     return heap[0].tex.sample(s, in.pos.xy / 64.0);
+}
+struct TopIndex { device const float4 *pixel; uint index; };
+// The texture is whichever entry the index names: nothing tells the host
+// which, so nothing declares it.
+fragment float4 victory_test_fs_dyn(V in [[stage_in]], device const Entry *heap [[buffer(0)]], device const TopIndex &top [[buffer(2)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    return heap[top.index].tex.sample(s, in.pos.xy / 64.0);
 }
 fragment float4 victory_test_fs_top(V in [[stage_in]], device const Top &top [[buffer(2)]]) { return top.pixel[0]; }
 fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
@@ -247,6 +263,7 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         r.c.push(&Record::make_render_source(FROM_VERTEX, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs"));
         r.c.push(&Record::make_render_source_as(MESH, 1, true, &[RGBA8], 0, "victory_test_mesh", "victory_test_fs"));
         r.c.push(&Record::make_render_source(TEXTURED, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs_tex"));
+        r.c.push(&Record::make_render_source(DYNAMIC, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs_dyn"));
         // SAFETY: inside the committed memory, aligned.
         unsafe {
             (mem.add(TOP) as *mut u64).write(r.gpu_at(PIXEL));
@@ -405,6 +422,52 @@ fragment float4 victory_test_fs(V in [[stage_in]]) { return in.color; }
         ]);
         let (n, p) = r.run(&ops, COLOR)?;
         r.check("a texture read in two passes is the texture as the passes before them left it", p[LOWER_LEFT] == BLUE && p[UPPER_RIGHT] == green, format!("{n} records, {:?} and {:?}", p[LOWER_LEFT], p[UPPER_RIGHT]));
+
+        // 11. Bindless: a pixel stage takes the texture of the heap entry its
+        //     index names, the index read from the top-level buffer when the
+        //     GPU runs (the host cannot know it), and the draw declares no
+        //     texture. Three textures are drawn into by passes of the list
+        //     (red, green, yellow), entries 1 to 3 name their views; two lists
+        //     pick entry 3 and entry 2.
+        let mut entries = [0u64; 3];
+        let answers: Vec<Box<u64>> = BINDLESS.iter().map(|_| Box::new(0u64)).collect();
+        for (&(texture, view), answer) in BINDLESS.iter().zip(&answers) {
+            r.c.push(&Record::make_texture(texture, RGBA8, SIDE, SIDE));
+            let v = TextureView { view, texture, texture_type: 2, first_mip: 0, mips: 1, first_slice: 0, slices: 1 };
+            r.c.push(&Record::make_texture_view(&v, &**answer as *const u64 as u64));
+        }
+        let f = r.c.commit();
+        r.c.wait(f, T)?;
+        for (entry, answer) in entries.iter_mut().zip(&answers) {
+            // SAFETY: the Mac side wrote the answer before the wait ended.
+            *entry = unsafe { (&**answer as *const u64).read_volatile() };
+            if *entry == 0 {
+                return Err("no texture view for a bindless texture".into());
+            }
+        }
+        for (k, entry) in entries.iter().enumerate() {
+            // SAFETY: entries 1 to 3 of the heap, inside the committed memory.
+            unsafe { (mem.add(HEAP) as *mut [u64; 3]).add(k + 1).write([0, *entry, 0]) };
+        }
+        let colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]];
+        let bytes = [[255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 0, 255]];
+        let fill: Vec<ListOp> = BINDLESS
+            .iter()
+            .zip(colors)
+            .flat_map(|(&(texture, _), color)| [ListOp::Targets { colors: vec![texture], depth: None }, ListOp::ClearColor { texture, color }])
+            .collect();
+        for (pick, expect) in [(3u32, 2usize), (2, 1), (1, 0)] {
+            // SAFETY: the top-level buffer's second word, inside the committed memory.
+            unsafe { (mem.add(TOP + 8) as *mut u32).write(pick) };
+            let mut ops = fill.clone();
+            ops.extend([Run::targets(), r.direct(DYNAMIC, FULL)]);
+            let (n, p) = r.run(&ops, COLOR)?;
+            r.check(
+                &format!("a texture picked by a heap index read at run time (entry {pick}), declared nowhere"),
+                p.iter().all(|t| *t == bytes[expect]),
+                format!("{n} records, {:?} and {:?}, wanted {:?}", p[LOWER_LEFT], p[UPPER_RIGHT], bytes[expect]),
+            );
+        }
         Ok(r.failures)
     }
 }
