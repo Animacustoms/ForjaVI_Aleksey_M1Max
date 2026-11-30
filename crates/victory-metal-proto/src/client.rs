@@ -61,6 +61,13 @@ impl Client {
         });
     }
 
+    /// Queues one command if the ring has room now; false otherwise. For
+    /// work that may be left out rather than make the caller wait (the native
+    /// copies of pipelines, made while the title loads).
+    pub fn try_push(&self, rec: &Record) -> bool {
+        self.shared.try_push(rec)
+    }
+
     /// Ends the work queued so far; returns its fence.
     pub fn commit(&mut self) -> u64 {
         self.fence += 1;

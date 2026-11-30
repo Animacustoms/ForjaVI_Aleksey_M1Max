@@ -142,6 +142,10 @@ fn serve(shared: Shared) {
         buffers: HashMap::new(),
         libraries: HashMap::new(),
         pipelines: HashMap::new(),
+        functions: HashMap::new(),
+        render_pipelines: HashMap::new(),
+        unknown_formats: HashSet::new(),
+        parked: Vec::new(),
         open: None,
         event: match device_event(&shared) {
             Some(e) => e,
@@ -163,12 +167,15 @@ fn serve(shared: Shared) {
     loop {
         s.collect(&shared, false);
         let Some(rec) = shared.peek() else {
-            // Spin briefly (a submission often follows), then nap.
+            // Spin briefly (a submission often follows), then nap, longer
+            // the longer the ring stays empty (up to 1 ms): spinning on, under
+            // Rosetta, kept a core busy while the title loaded.
             idle += 1;
-            if idle < 20_000 {
+            if idle < 2_000 {
                 std::hint::spin_loop();
             } else {
-                std::thread::sleep(Duration::from_micros(50));
+                let naps = (idle - 2_000).min(4);
+                std::thread::sleep(Duration::from_micros(50 << naps).min(Duration::from_millis(1)));
             }
             continue;
         };
@@ -198,6 +205,13 @@ struct Server {
     buffers: HashMap<u32, Buffer>,
     libraries: HashMap<u32, Library>,
     pipelines: HashMap<u32, Pipeline>,
+    /// Graphics stages' functions, by their ids, for render pipelines.
+    functions: HashMap<u32, crate::render::Function>,
+    render_pipelines: HashMap<u32, crate::render::RenderPipeline>,
+    /// DXGI formats seen without a Metal match (each logged once).
+    unknown_formats: HashSet<u32>,
+    /// Render pipelines waiting for their stages' conversions.
+    parked: Vec<(Box<victory_metal_proto::RenderDesc>, u64)>,
     /// The command buffer being recorded, with its compute encoder.
     open: Option<(CommandBuffer, Option<Encoder>)>,
     /// Ours, which D3DMetal's queue waits for ([`Cmd::BeforeD3D`]).
@@ -228,7 +242,13 @@ struct Job {
 /// A conversion's result.
 /// A compute pipeline, or `None` for a graphics stage's function (made, and
 /// for now dropped: render pipelines are M3).
-struct Done(u32, Result<Option<Pipeline>, String>);
+struct Done(u32, Result<Made, String>);
+
+/// What a conversion made: a compute pipeline, or a graphics stage's function.
+enum Made {
+    Pipeline(Pipeline),
+    Function(crate::render::Function),
+}
 
 /// What crosses to and from the conversion threads.
 struct SendBox<T>(T);
@@ -238,7 +258,7 @@ unsafe impl<T> Send for SendBox<T> {}
 /// Threads converting DXIL: Metal Shader Converter takes about 45 ms a
 /// shader (DECISIONS D8), and the title makes thousands at once, which on
 /// the ring's thread would fill the ring and stall the title.
-const CONVERTERS: usize = 4;
+const CONVERTERS: usize = 2;
 
 /// How [`Cmd::Barrier`] is carried out (`VICTORY_METAL_BARRIER`; being measured).
 #[derive(Clone, Copy, Debug)]
@@ -249,6 +269,10 @@ enum BarrierKind {
     Concurrent,
     /// End the encoder and start another.
     Encoder,
+}
+
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
 }
 
 /// Our shared event, recording a failure when there is none.
@@ -360,6 +384,10 @@ impl Server {
                     .name(format!("victory-msc-{k}"))
                     .spawn(move || {
                         let device = device;
+                        // Below the title's threads: conversions only fill
+                        // in native copies, which nothing waits for yet.
+                        // SAFETY: plain call on this thread (QOS_CLASS_BACKGROUND).
+                        unsafe { pthread_set_qos_class_self_np(0x09, 0) };
                         loop {
                             let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
                             let Ok((job, reply)) = next else { return };
@@ -389,8 +417,60 @@ impl Server {
         }
     }
 
-    /// Takes in finished conversions; with `wait`, until none is pending.
+    /// Makes render pipeline `desc` from its stage functions and answers.
+    fn make_render(&mut self, desc: &victory_metal_proto::RenderDesc, reply: u64) {
+        let fragment = (desc.fragment != 0).then(|| self.functions.get(&desc.fragment));
+        let made = match (self.functions.get(&desc.first), fragment) {
+            (Some(first), None) => crate::render::make(&self.device, desc, first, None),
+            (Some(first), Some(Some(f))) => crate::render::make(&self.device, desc, first, Some(f)),
+            _ => Err(crate::render::Refused::Function),
+        };
+        let code = match made {
+            Ok(p) => {
+                self.render_pipelines.insert(desc.id, p);
+                1
+            }
+            Err(r) => {
+                if let crate::render::Refused::Format(f) = r
+                    && self.unknown_formats.insert(f)
+                {
+                    eprintln!(
+                        "victory-metal: no Metal format for DXGI format {f} (render pipelines with it refused)"
+                    );
+                }
+                if let crate::render::Refused::Metal(why) = &r {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        eprintln!("victory-metal: first render pipeline Metal refused: {why}")
+                    });
+                }
+                r.code()
+            }
+        };
+        if reply != 0 {
+            // SAFETY: the PE side names 8 bytes of its memory for the answer.
+            unsafe { (reply as *mut u64).write_volatile(code) };
+        }
+    }
+
+    /// Takes in finished conversions, then makes the parked render
+    /// pipelines whose stages are in.
     fn collect(&mut self, shared: &Shared, wait: bool) {
+        self.collect_done(shared, wait);
+        if self.parked.is_empty() {
+            return;
+        }
+        for (desc, reply) in std::mem::take(&mut self.parked) {
+            if self.pending.contains(&desc.first) || self.pending.contains(&desc.fragment) {
+                self.parked.push((desc, reply));
+            } else {
+                self.make_render(&desc, reply);
+            }
+        }
+    }
+
+    /// Takes in finished conversions; with `wait`, until none is pending.
+    fn collect_done(&mut self, shared: &Shared, wait: bool) {
         let Some(done) = &self.done else { return };
         loop {
             let next = if wait && !self.pending.is_empty() {
@@ -403,10 +483,12 @@ impl Server {
             };
             self.pending.remove(&id);
             match made {
-                Ok(Some(p)) => {
+                Ok(Made::Pipeline(p)) => {
                     self.pipelines.insert(id, p);
                 }
-                Ok(None) => {}
+                Ok(Made::Function(f)) => {
+                    self.functions.insert(id, f);
+                }
                 Err(e) => shared.fail(&format!("shader {id} from DXIL: {e}")),
             }
         }
@@ -592,6 +674,15 @@ impl Server {
                 }
             },
             Cmd::Commit { fence } => self.commit(shared, fence, false),
+            Cmd::MakeRender { desc, reply } => {
+                // Its stages may still be converting: made when they are, so
+                // this thread (and the ring) never waits for them.
+                if self.pending.contains(&desc.first) || self.pending.contains(&desc.fragment) {
+                    self.parked.push((desc, reply));
+                } else {
+                    self.make_render(&desc, reply);
+                }
+            }
             Cmd::AfterD3D => match crate::spy::latest() {
                 Some((_, event, value)) => {
                     let Some(cb) = self.open_buffer(shared) else {
@@ -633,10 +724,7 @@ impl Server {
 const _: () = assert!(std::mem::size_of::<Header>() <= RING_OFFSET);
 
 /// Converts `job`'s DXIL and makes its compute pipeline.
-fn make_compute(
-    device: &ProtocolObject<dyn MTLDevice>,
-    job: &Job,
-) -> Result<Option<Pipeline>, String> {
+fn make_compute(device: &ProtocolObject<dyn MTLDevice>, job: &Job) -> Result<Made, String> {
     let metallib = crate::msc::convert(
         &job.dxil,
         job.stage,
@@ -651,10 +739,10 @@ fn make_compute(
         .newFunctionWithName(&NSString::from_str(crate::msc::ENTRY))
         .ok_or("no victory_main in the converted metallib")?;
     if job.stage != victory_metal_proto::STAGE_COMPUTE {
-        return Ok(None);
+        return Ok(Made::Function(f));
     }
     device
         .newComputePipelineStateWithFunction_error(&f)
-        .map(Some)
+        .map(Made::Pipeline)
         .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
 }

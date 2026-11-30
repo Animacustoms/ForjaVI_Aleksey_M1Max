@@ -108,6 +108,36 @@
   - Frame time per 1,000 draws unchanged (43.1 vs 42.7 ms).
   - The interop A test with D3D12 default buffers was dropped: D3DMetal's results reach title memory only through VIctory's CPU copy-back, so inside one submission native work never sees fresh D3D results. Mixed submissions therefore go native whole (M3).
 
+- **Render pipeline states in the dylib** (`victory-metal-host/src/render.rs`, ring command `MakeRender`, VERSION 5).
+  - Formats, blend, depth, samples and topology go from D3D12 to Metal; mesh pipelines use `MTLMeshRenderPipelineDescriptor`.
+  - Prison cell (N12): **1,269 of 1,759 made**. Not made yet:
+    - 328 need a geometry shader (MSC's emulation);
+    - 93 refused by Metal: dual-source blend states whose pixel shader does not write the second output (D3D12 tolerates it);
+    - 69 have an input layout (they need a stage-in function).
+  - A target that does not blend keeps Metal's default factors.
+- **Loading time regression, found by the owner and fixed.**
+  - The native pipeline copies made loading slow: 7:09 to the cell in N11 against 2:06 without the bridge.
+  - Causes:
+    - the Mac thread waited for conversions, so the ring filled and the title's pipeline thread waited on it;
+    - 4 converter threads competed with the title for CPU.
+  - Fixes:
+    - native copies are left out when the ring is full (`try_push`; the title never waits);
+    - render pipelines are parked until their stages are converted;
+    - 2 converter threads at background QoS.
+  - N12 still loaded in 3:19. So the copies are off by default now, and `VICTORY_METAL_PIPELINES=1` turns them on (census only).
+  - The descriptor census is opt-in too (`VICTORY_METAL_CENSUS=1`; it takes the registry's lock for every slot).
+  - The ring thread backs off from 50 µs to 1 ms when idle, instead of spinning.
+  - Load to the cell, today's runs:
+
+    | Run | Load |
+    |---|---:|
+    | N14, without the bridge | 3:23 |
+    | N15, `VICTORY_METAL=1` | 2:00 |
+    | N13 | 3:05 |
+    | N12 | 3:19 |
+
+    Loading varies by more than a minute between identical runs. Only N11 (7:09) was a real regression, and it is fixed.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.

@@ -31,7 +31,7 @@ pub use client::Client;
 /// `"VICTMTL1"`.
 pub const MAGIC: u64 = 0x5649_4354_4d54_4c31;
 /// Changes with any change to the layout or the commands.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Where the ring starts, from the header.
 pub const RING_OFFSET: usize = 4096;
 /// The ring's default size.
@@ -86,6 +86,7 @@ pub enum Op {
     MakeComputeDxil = 9,
     AfterD3D = 10,
     BeforeD3D = 11,
+    MakeRender = 12,
 }
 
 impl Op {
@@ -103,6 +104,7 @@ impl Op {
             9 => Op::MakeComputeDxil,
             10 => Op::AfterD3D,
             11 => Op::BeforeD3D,
+            12 => Op::MakeRender,
             _ => return None,
         })
     }
@@ -220,7 +222,44 @@ pub enum Cmd<'a> {
         fence: u64,
         reply: u64,
     },
+    /// Render pipeline `desc.id`, from stage functions made before. `reply`
+    /// (PE memory, 0: none) gets 1 when made, else a reason: 2 refused by
+    /// Metal, 3 a format Metal has no match for, 4 an input layout, 5 a
+    /// geometry shader, 6 a stage function missing or refused.
+    MakeRender {
+        desc: Box<RenderDesc>,
+        reply: u64,
+    },
 }
+
+/// A render pipeline's description, in D3D12's terms (the Mac side maps
+/// them to Metal's): what [`Cmd::MakeRender`] carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RenderDesc {
+    pub id: u32,
+    /// A mesh pipeline (`first` is the mesh function) or a vertex one.
+    pub mesh: bool,
+    /// Stage functions from [`Cmd::MakeComputeDxil`] (by their ids); 0: none.
+    pub first: u32,
+    pub fragment: u32,
+    pub targets: u32,
+    /// DXGI formats of the render targets.
+    pub formats: [u32; 8],
+    /// Per target: enable, src, dest, op, src alpha, dest alpha, op alpha,
+    /// write mask (D3D12's values).
+    pub blend: [[u32; 8]; 8],
+    /// DXGI depth (and stencil) format; 0: none.
+    pub depth: u32,
+    pub samples: u32,
+    /// D3D12's primitive topology type (1 points, 2 lines, 3 triangles).
+    pub topology: u32,
+    /// The pipeline has an input layout (vertex buffers through a stage-in
+    /// function) or a geometry shader, which the native path does not take yet.
+    pub inputs: bool,
+    pub geometry: bool,
+}
+
+const RENDER_WORDS: usize = 9 + 8 + 64 + 3;
 
 /// Metal Shader Converter's compute stage (`IRShaderStageCompute`).
 pub const STAGE_COMPUTE: u32 = 8;
@@ -395,6 +434,27 @@ impl Record {
     pub fn commit(fence: u64) -> Record {
         Record::new(Op::Commit).u64(fence)
     }
+    pub fn make_render(d: &RenderDesc, reply: u64) -> Record {
+        let mut r = Record::new(Op::MakeRender)
+            .u32(d.id)
+            .u32(d.mesh as u32)
+            .u32(d.first)
+            .u32(d.fragment)
+            .u32(d.targets)
+            .u32(d.depth)
+            .u32(d.samples)
+            .u32(d.topology)
+            .u32(d.inputs as u32 | (d.geometry as u32) << 1);
+        for f in d.formats {
+            r = r.u32(f);
+        }
+        for t in d.blend {
+            for v in t {
+                r = r.u32(v);
+            }
+        }
+        r.u32(0).u32(0).u32(0).u64(reply)
+    }
     pub fn after_d3d() -> Record {
         Record::new(Op::AfterD3D)
     }
@@ -516,6 +576,33 @@ pub fn decode(rec: &[u8]) -> Result<(Option<Cmd<'_>>, usize), DecodeError> {
                 reply: u64_at(p, 24),
             })
         }
+        Op::MakeRender => {
+            need(4 * RENDER_WORDS + 8)?;
+            let w = |i: usize| u32_at(p, 4 * i);
+            let mut d = RenderDesc {
+                id: w(0),
+                mesh: w(1) != 0,
+                first: w(2),
+                fragment: w(3),
+                targets: w(4),
+                depth: w(5),
+                samples: w(6),
+                topology: w(7),
+                inputs: w(8) & 1 != 0,
+                geometry: w(8) & 2 != 0,
+                ..Default::default()
+            };
+            for k in 0..8 {
+                d.formats[k] = w(9 + k);
+                for v in 0..8 {
+                    d.blend[k][v] = w(17 + 8 * k + v);
+                }
+            }
+            Some(Cmd::MakeRender {
+                desc: Box::new(d),
+                reply: u64_at(p, 4 * RENDER_WORDS),
+            })
+        }
         Op::AfterD3D => Some(Cmd::AfterD3D),
         Op::BeforeD3D => {
             need(16)?;
@@ -586,6 +673,25 @@ impl Shared {
 
     /// Producer: writes `rec`, calling `idle` while the consumer is behind.
     /// Panics on a record larger than half the ring.
+    /// Producer: writes `rec` if the ring has room for it now; false (nothing
+    /// written) when the consumer is too far behind.
+    pub fn try_push(&self, rec: &Record) -> bool {
+        let (size, ring) = (rec.size(), self.size());
+        if size > ring / 2 {
+            return false;
+        }
+        let h = self.header();
+        let head = h.head.load(Ordering::Relaxed);
+        let at = head as usize % ring;
+        let wrap = if ring - at < size { ring - at } else { 0 };
+        if head + (wrap + size) as u64 - h.tail.load(Ordering::Acquire) > ring as u64 {
+            return false;
+        }
+        // Room now, and only this producer writes: `push` does not wait.
+        self.push(rec, || {});
+        true
+    }
+
     pub fn push(&self, rec: &Record, mut idle: impl FnMut()) {
         let (size, ring) = (rec.size(), self.size());
         assert!(size <= ring / 2, "metal ring record of {size} bytes");
@@ -768,6 +874,22 @@ mod tests {
         );
         s.push(&Record::after_d3d(), || {});
         s.push(&Record::before_d3d(77, 0xb000), || {});
+        let mut rd = RenderDesc {
+            id: 5,
+            mesh: true,
+            first: 3,
+            fragment: 4,
+            targets: 2,
+            depth: 40,
+            samples: 1,
+            topology: 3,
+            inputs: false,
+            geometry: true,
+            ..Default::default()
+        };
+        rd.formats[1] = 28;
+        rd.blend[1] = [1, 2, 3, 4, 5, 6, 7, 15];
+        s.push(&Record::make_render(&rd, 0xc000), || {});
         let mut n = 0;
         drain(&s, |c| {
             match (n, c) {
@@ -845,11 +967,18 @@ mod tests {
                         reply: 0xb000,
                     },
                 ) => {}
+                (
+                    12,
+                    Cmd::MakeRender {
+                        desc,
+                        reply: 0xc000,
+                    },
+                ) => assert_eq!(*desc, rd),
                 (n, c) => panic!("record {n}: {c:?}"),
             }
             n += 1;
         });
-        assert_eq!(n, 12);
+        assert_eq!(n, 13);
     }
 
     /// Many records of varying size through a small ring: wraps land at every

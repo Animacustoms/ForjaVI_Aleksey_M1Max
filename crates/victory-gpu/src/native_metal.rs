@@ -203,6 +203,15 @@ pub(crate) fn resolve(at: usize, len: usize) -> Option<(Resolved, u64)> {
     (gpu != 0).then_some((r, gpu + r.offset))
 }
 
+/// Whether the native copies of pipelines are made (`VICTORY_METAL_PIPELINES=1`):
+/// they are only counted so far, and converting thousands while the title
+/// loads cost 73 s of loading in the prison-cell run (N12; 7 min before the
+/// ring stopped waiting), so they are off unless asked for.
+fn pipelines_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_PIPELINES"))
+}
+
 /// Compute pipelines sent to the Mac side, with where each answers
 /// (1 made, 2 refused): counted in the census line.
 static PIPELINES: Mutex<Vec<Box<u64>>> = Mutex::new(Vec::new());
@@ -214,20 +223,27 @@ pub(crate) fn compute_pipeline(
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
     dxil: &[u8],
 ) {
+    if !pipelines_on() {
+        return;
+    }
     let Some(mut s) = state() else { return };
     let (params, samplers) = root_signature(params, samplers);
     let id = s.next;
     s.next += 1;
     let answer = Box::new(0u64);
     // The heap flags, as the host root signature sets them (compute: no input layout).
-    s.client.push(&Record::make_compute_dxil(
+    // Never at the title's expense: with the ring full, the copy is left out.
+    if !s.client.try_push(&Record::make_compute_dxil(
         id,
         0xc00,
         &params,
         &samplers,
         dxil,
         &*answer as *const u64 as u64,
-    ));
+    )) {
+        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -245,22 +261,25 @@ pub(crate) fn graphics_stage(
     params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
     dxil: &[u8],
-) {
+) -> Option<u32> {
     use windows::Win32::Graphics::Direct3D12::*;
     let stage = match visibility {
         D3D12_SHADER_VISIBILITY_VERTEX => 1,
         D3D12_SHADER_VISIBILITY_PIXEL => 2,
         D3D12_SHADER_VISIBILITY_MESH => 5,
         D3D12_SHADER_VISIBILITY_AMPLIFICATION => 6,
-        _ => return,
+        _ => return None,
     };
-    let Some(mut s) = state() else { return };
+    if !pipelines_on() {
+        return None;
+    }
+    let mut s = state()?;
     let (params, samplers) = root_signature(params, samplers);
     let id = s.next;
     s.next += 1;
     let answer = Box::new(0u64);
     // The host root signature's flags for graphics: input layout and both heaps.
-    s.client.push(&Record::make_stage_dxil(
+    if !s.client.try_push(&Record::make_stage_dxil(
         id,
         stage,
         0xc01,
@@ -268,11 +287,102 @@ pub(crate) fn graphics_stage(
         &samplers,
         dxil,
         &*answer as *const u64 as u64,
-    ));
+    )) {
+        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
     STAGES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((stage, answer));
+    Some(id)
+}
+
+/// Native copies of pipelines and stages left out because the ring was full:
+/// the title's pipeline threads never wait for the native side.
+static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Render pipelines sent to the Mac side, with their answers (1 made, else
+/// `Cmd::MakeRender`'s reason): counted in the census line.
+static RENDERS: Mutex<Vec<Box<u64>>> = Mutex::new(Vec::new());
+
+/// Has the Mac side make the render pipeline of stage functions `first`
+/// (vertex or mesh) and `fragment` (from [`graphics_stage`]) with the host
+/// pipeline's state (M3; counted only).
+#[allow(clippy::too_many_arguments)] // the D3D12 state, as `pipeline::host` holds it
+pub(crate) fn render_pipeline(
+    mesh: bool,
+    first: Option<u32>,
+    fragment: Option<u32>,
+    targets: &windows::Win32::Graphics::Direct3D12::D3D12_RT_FORMAT_ARRAY,
+    blend: &windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC,
+    depth: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    samples: u32,
+    topology: windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+    inputs: bool,
+    geometry: bool,
+) {
+    let Some(first) = first.filter(|_| pipelines_on()) else {
+        return;
+    };
+    let Some(mut s) = state() else { return };
+    let mut d = victory_metal_proto::RenderDesc {
+        id: s.next,
+        mesh,
+        first,
+        fragment: fragment.unwrap_or(0),
+        targets: targets.NumRenderTargets.min(8),
+        depth: depth.0 as u32,
+        samples,
+        topology: topology.0 as u32,
+        inputs,
+        geometry,
+        ..Default::default()
+    };
+    s.next += 1;
+    for k in 0..8 {
+        d.formats[k] = targets.RTFormats[k].0 as u32;
+        let t = &blend.RenderTarget[if blend.IndependentBlendEnable.as_bool() {
+            k
+        } else {
+            0
+        }];
+        d.blend[k] = [
+            t.BlendEnable.as_bool() as u32,
+            t.SrcBlend.0 as u32,
+            t.DestBlend.0 as u32,
+            t.BlendOp.0 as u32,
+            t.SrcBlendAlpha.0 as u32,
+            t.DestBlendAlpha.0 as u32,
+            t.BlendOpAlpha.0 as u32,
+            u32::from(t.RenderTargetWriteMask),
+        ];
+    }
+    let answer = Box::new(0u64);
+    if !s
+        .client
+        .try_push(&Record::make_render(&d, &*answer as *const u64 as u64))
+    {
+        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    RENDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(answer);
+}
+
+/// Render pipelines sent, and their answers by code (index 1 made, 2 Metal
+/// refused, 3 format, 4 input layout, 5 geometry shader, 6 stage missing).
+fn render_counts() -> (usize, [usize; 7]) {
+    let list = RENDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by = [0; 7];
+    for a in list.iter() {
+        // SAFETY: the Mac side writes each answer once.
+        let v = unsafe { std::ptr::read_volatile(&**a) } as usize;
+        by[v.min(6)] += 1;
+    }
+    (list.len(), by)
 }
 
 /// Per stage (vertex, pixel, mesh, amplification): sent, made, refused.
@@ -446,8 +556,19 @@ pub(crate) mod census {
     /// compute only, draws only, or both; with the dispatches in each kind.
     /// Compute-only submissions can go to the native queue whole, without
     /// any ordering against D3DMetal's (MIGRATION_PLAN M2).
+    /// Whether the census runs (`VICTORY_METAL_CENSUS=1`, or the pipeline
+    /// copies, whose counts it logs): it takes the registry's lock for every
+    /// descriptor slot made, about 250,000 a second in the prison cell, which
+    /// slowed loading; so it is off unless asked for.
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            super::on() && (crate::switch::on("VICTORY_METAL_CENSUS") || super::pipelines_on())
+        })
+    }
+
     pub(crate) fn submission(lists: impl Iterator<Item = (u64, u64)>) {
-        if !super::on() {
+        if !on() {
             return;
         }
         let (draws, dispatches) = lists.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
@@ -463,7 +584,7 @@ pub(crate) mod census {
 
     /// Counts slot `view` (when the bridge is on).
     pub(crate) fn note(view: &View) {
-        if !super::on() {
+        if !on() {
             return;
         }
         COUNTS[classify(view) as usize].fetch_add(1, Relaxed);
@@ -502,6 +623,18 @@ pub(crate) mod census {
                 st[1],
                 st[2],
                 st[3]
+            );
+            let (n, by) = super::render_counts();
+            tracing::info!(
+                "native Metal render pipelines: {n} sent, {} made, {} refused by Metal, {} for a format, {} for an input layout, {} for a geometry shader, {} for a stage, {} not answered yet; {} pipelines or stages left out (ring full)",
+                by[1],
+                by[2],
+                by[3],
+                by[4],
+                by[5],
+                by[6],
+                by[0],
+                super::LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
     }
