@@ -153,7 +153,13 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // port, never game content), and only in docs/images.
     let readme_art = path.starts_with("docs/images/")
         && matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "gif"));
+    // Our own C, Objective-C and Metal sources of the native Metal bridge's
+    // probes and tests (docs/metal), and only in the two folders they live in.
+    let metal_source = (path.starts_with("tools/metal/")
+        || path.starts_with("crates/victory-metal-proto/tests/metal/"))
+        && matches!(ext.as_deref(), Some("m" | "c" | "h" | "metal"));
     let allowed = readme_art
+        || metal_source
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -299,6 +305,23 @@ mod tests {
         );
         // Other extensions are unchanged.
         assert!(check("notes.md", b"GIT binary patch is a phrase\n").is_empty());
+    }
+
+    #[test]
+    fn metal_sources_pass_only_in_their_folders() {
+        assert!(check("tools/metal/m0/m0metal.m", b"int main() {}\n").is_empty());
+        assert!(
+            check(
+                "crates/victory-metal-proto/tests/metal/bridge.metal",
+                b"kernel void k() {}\n"
+            )
+            .is_empty()
+        );
+        assert!(!check("tools/other/x.m", b"int main() {}\n").is_empty());
+        assert!(
+            !check("tools/metal/x.m", b"MZ\x90\0").is_empty(),
+            "magic still wins"
+        );
     }
 
     #[test]
