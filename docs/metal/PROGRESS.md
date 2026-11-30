@@ -182,6 +182,11 @@
   - Not done yet for geometry pipelines: the draw itself (`IRRuntimeDrawPrimitivesGeometryEmulation` with the `IRRuntimeGeometryPipelineConfig` from the reflection: vertex output size, `max_input_primitives_per_mesh_threadgroup` 32, payload 16,256 bytes).
 
 
+- **fps: ray skip is the default in `play-24gb.sh`** (`VICTORY_RAY_SKIP=0` turns it off).
+  - Prison cell: 193 ms without the bridge or ray skip (N14), 186 ms with the bridge (N15), 178 ms with both (N22, p50 174 ms): about 8 % more fps.
+  - The cost is the ray-traced reflection and probe passes, which are left out.
+- **Why GPU copies in place of the refresh memcpy don't pay (assessed, not built):** after each copy the CPU reads the shadow again (`Tracked::refreshed`, snapshots for the copy-back diff), and there are about 4,800 copies a frame. Waiting for the GPU after each costs more than the memcpy. The large win needs whole submissions native: no refresh, guards or copy-back at all.
+
 ## Backlog (by priority)
 1. M3: render pipeline states from the converted stages (formats, blend, depth from `pipeline::host`), then textures (native `MTLTexture`s, detile on the GPU), render passes, and whole submissions natively behind a switch.
 2. Private title memory in the registry: commit and decommit pieces, and NoCopy only over committed pages.

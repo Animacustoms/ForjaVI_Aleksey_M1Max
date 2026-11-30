@@ -26,6 +26,10 @@ d VICTORY_EVICT_HEAP_UAV 1;         d VICTORY_SPILL_SHADERS 1
 d VICTORY_STEP_OVER pool;           d VICTORY_NO_HANG_WATCHDOG 1
 # Host textures peak at 3.3-3.9 GB here; 3000 MB made them churn.
 d VICTORY_GPU_BUDGET_MB 4500
+# Ray tracing: the ray-traced pass (reflection shading, screen probes) is left
+# out while the BVH builder is held back. Prison cell: 193 ms without, 178 ms
+# with (docs/metal/PROGRESS.md, N14 and N22). VICTORY_RAY_SKIP=0 puts it back.
+d VICTORY_RAY_SKIP 1
 # 1080p output at half render scale: 3840x2160 ran 24 GB out of memory.
 d VICTORY_OUTPUT 1920x1080;         d VICTORY_RENDER_SCALE 0.5
 d VICTORY_CENSUS_BATCH 1
