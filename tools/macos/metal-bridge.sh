@@ -165,6 +165,44 @@ static _Atomic u64 *completion_word;
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
+// Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
+static _Atomic u64 bar_sent, bar_skipped, disp_n;
+// VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
+// presents between them, in ms from the first commit: where a frame waits.
+struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
+static struct tl_ev tl_ring[64];
+static unsigned tl_head;
+static double tl_pres[32];
+static unsigned tl_phead;
+static os_unfair_lock tl_lock = OS_UNFAIR_LOCK_INIT;
+static double tl_last_dump;
+static double tl_now(void)
+{
+    static mach_timebase_info_data_t base;
+    if (!base.denom) mach_timebase_info(&base);
+    return (double)mach_absolute_time() * base.numer / base.denom / 1e9;
+}
+static int tl_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("VICTORY_METAL_TIMELINE") != NULL;
+    return on;
+}
+static void tl_dump(void)
+{
+    unsigned n = tl_head < 40 ? tl_head : 40, first = tl_head - n;
+    double t0 = tl_ring[first % 64].commit;
+    for (unsigned i = 0; i < n; i++) {
+        struct tl_ev *e = &tl_ring[(first + i) % 64];
+        double prev = i ? tl_ring[(first + i - 1) % 64].commit : t0 - 1;
+        for (unsigned k = 0; k < 32 && k < tl_phead; k++) {
+            double pt = tl_pres[k];
+            if (pt > prev && pt <= e->commit) fprintf(stderr, "victory_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
+        }
+        fprintf(stderr, "victory_metal: timeline s%llu commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f | %u compute enc %u dispatches, %u passes %u draws\n", e->serial,
+                (e->commit - t0) * 1e3, (e->gs - t0) * 1e3, (e->ge - t0) * 1e3, (e->ge - e->gs) * 1e3, (e->hdl - t0) * 1e3, e->ne_c, e->nd, e->ne_r, e->ndraw);
+    }
+}
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
@@ -580,6 +618,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
+    if (tl_on()) { os_unfair_lock_lock(&tl_lock); tl_pres[tl_phead++ % 32] = tl_now(); os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
@@ -2187,6 +2226,8 @@ static struct {
     int clock_set; u64 cpu0, gpu0; double ns_per_tick;
     double ms[2]; u64 enc[2], calls[2], submits, last_ns;
     double top_ms[5]; struct gt_rec top[5];
+    // Render passes summed per size (the top five hide how many small ones add up).
+    struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
 } gt;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
 {
@@ -2205,6 +2246,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            if (k == 1) {
+                int b = -1;
+                for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
+                if (b < 0) for (int j = 0; j < 12; j++) if (!gt.sz[j].passes) { b = j; gt.sz[j].w = rec[i].w; gt.sz[j].h = rec[i].h; break; }
+                if (b >= 0) { gt.sz[b].passes++; gt.sz[b].draws += rec[i].calls; gt.sz[b].ms += ms; }
+            }
             int worst = 0;
             for (int j = 1; j < 5; j++) if (gt.top_ms[j] < gt.top_ms[worst]) worst = j;
             if (ms > gt.top_ms[worst]) { gt.top_ms[worst] = ms; gt.top[worst] = rec[i]; }
@@ -2223,6 +2270,13 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
         }
+        if (gt.last_ns) {
+            char line[400]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
+            for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
+                n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms;", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms);
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
     }
@@ -2533,6 +2587,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
+                atomic_fetch_add(&disp_n, 1);
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 COMPUTE
                 want_conc = 0;
@@ -2562,7 +2617,16 @@ static NTSTATUS submit(void *p)
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
                 if (compute && compute_dirty) {
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    // A serial encoder already runs each dispatch after the one before it, memory effects included,
+                    // so VICTORY_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
+                    // encoder, for VICTORY_METAL_CONCURRENT_PIPES, keeps it).
+                    static int no_bar = -1;
+                    if (no_bar < 0) { const char *e = getenv("VICTORY_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
+                    if (no_bar && serial_compute && !compute_conc) atomic_fetch_add(&bar_skipped, 1);
+                    else {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        atomic_fetch_add(&bar_sent, 1);
+                    }
                     compute_dirty = 0;
                 }
                 if (render && render_dirty) {
@@ -3152,6 +3216,12 @@ static NTSTATUS submit(void *p)
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
         int gt_count = gt_n;
+        double tl_commit = tl_on() ? tl_now() : 0;
+        unsigned tl_nec = 0, tl_nd = 0, tl_ner = 0, tl_ndraw = 0;
+        for (int q = 0; tl_commit > 0 && gt_copy && q < gt_count; q++) {
+            if (gt_copy[q].kind == 0) { tl_nec++; tl_nd += gt_copy[q].calls; }
+            else if (gt_copy[q].kind == 1) { tl_ner++; tl_ndraw += gt_copy[q].calls; }
+        }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
@@ -3167,6 +3237,13 @@ static NTSTATUS submit(void *p)
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
+                double hdl = tl_now();
+                os_unfair_lock_lock(&tl_lock);
+                tl_ring[tl_head++ % 64] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
+                if (hdl - tl_last_dump > 20.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
+                os_unfair_lock_unlock(&tl_lock);
+            }
             if (getenv("VICTORY_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
                 os_unfair_lock_lock(&gap_lock);
                 double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
@@ -3204,7 +3281,15 @@ static NTSTATUS wait_serial(void *p)
         // checks is set by the buffer's completed handler, a little later. Returning before it is set made
         // the completion thread loop at full speed (millions of calls a second, one core busy), so wait for
         // the word, sleeping in between, within the same timeout.
-        if (completion_word && getenv("VICTORY_METAL_COMPLETION_SPIN") == NULL) {
+        static int early = -1;
+        if (early < 0) { const char *e = getenv("VICTORY_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
+        if (completion_word && early && event.signaledValue >= a->serial) {
+            // The event is the last thing in the buffer, signalled once its commands have run: the work up to
+            // the signalled serial is done, so the word can move now instead of when the completed handler
+            // gets to run (it sets it too, never lower). Saves the handler's delay on every fence the title waits for.
+            u64 sig = event.signaledValue, seen = atomic_load(completion_word);
+            while (seen < sig && !atomic_compare_exchange_weak(completion_word, &seen, sig)) {}
+        } else if (completion_word && getenv("VICTORY_METAL_COMPLETION_SPIN") == NULL) {
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
@@ -3573,6 +3658,8 @@ static void ct_note(int i, u64 ns)
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
         else if (c && k == 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " (wait %llu ms/%llu)", t / 1000000, c);
     }
+    n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
+                  atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
