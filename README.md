@@ -10,7 +10,8 @@ Measured on a **MacBook Pro M5 Pro, 24 GB**, macOS 27.2, Series S profile, 1280x
 
 | Place | Result |
 |---|---|
-| World after entering, warm shader cache | 26 to 29 fps (34 to 39 ms a frame, 30 ms GPU); about 8 fps in the water scene |
+| World after entering, warm shader cache | 26 to 29 fps (34 to 39 ms a frame, 30 ms GPU) |
+| Boat / water scene | 21.8 fps median (45.9 ms; 10.9 fps and 91.6 ms before `VICTORY_VIEW_INLINE=all`, now the launcher's default) |
 | GPU memory | 13.2 of 17.8 GiB working set |
 | GPU errors / out-of-memory errors | 0 / 0 |
 

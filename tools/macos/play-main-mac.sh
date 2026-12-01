@@ -28,6 +28,9 @@ d VICTORY_NO_DEPTH_WRITE edc1cad8ffb79bc9
 d VICTORY_DSTORAGE_ORDER 1
 d VICTORY_AMBIENT_SKY 0.36,0.01,0.4
 d VICTORY_HEAP_SYNC_FAST 1;       d VICTORY_EXPOSURE_REALTIME 1
+# Constant buffer views and placed views are named whole in their records, with no table lock: with six game
+# threads creating views the table's lock cost about 40 ms a frame in the boat scene (M5 Pro 24 GB: 91.6 -> 45.9 ms).
+d VICTORY_VIEW_INLINE all
 d VICTORY_HALVES_LDS_ROUNDS 1;     d VICTORY_PLACED_AT_ONCE keep
 d VICTORY_INPUT_LATCH 1;           d VICTORY_INPUT_REFOCUS 1
 d VICTORY_INPUT_WATCH 1;           d VICTORY_STICK_DEADZONE 0.15
