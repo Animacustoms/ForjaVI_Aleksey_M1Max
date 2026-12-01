@@ -53,6 +53,8 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     d VICTORY_METAL_MEMLOG 1
     [ "$mem" -gt 25769803776 ] || d VICTORY_METAL_TEX_MIP_DROP 2
   fi
+  # Runs of 256 or more compute dispatches go to a concurrent encoder (the lowest 5 s windows of a run rose from about 10 to 16 fps on a 24 GB M5 Pro); 0 turns it off.
+  d VICTORY_METAL_CONCURRENT_RUN 256
 fi
 # Slow state (docs/SLOW-RUNS.md "Optional: the wire limit"): raising the limit needs root, so only a hint,
 # and only on Macs with 48 GB or more (the only size measured).

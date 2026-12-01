@@ -2589,6 +2589,23 @@ static NTSTATUS submit(void *p)
                 if (len != 12) { ok = 0; break; }
                 atomic_fetch_add(&disp_n, 1);
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
+                // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
+                // would start a compute encoder goes to a concurrent one; shorter runs stay serial.
+                static int run_min = -1;
+                if (run_min < 0) { const char *e = getenv("VICTORY_METAL_CONCURRENT_RUN"); run_min = e ? atoi(e) : 0; }
+                if (run_min > 0 && serial_compute && !want_conc) {
+                    if (compute) want_conc = compute_conc;
+                    else {
+                        int nd = 0;
+                        for (u64 j = at; j < a->words && nd < run_min; ) {
+                            u64 hk = w[j] & 0xffff, hl = (w[j] >> 16) & 0xffff;
+                            if (!hl) break;
+                            if (hk == K_DISPATCH) nd++; else if (hk != K_BARRIER) break;
+                            j += hl;
+                        }
+                        want_conc = nd >= run_min;
+                    }
+                }
                 COMPUTE
                 want_conc = 0;
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {

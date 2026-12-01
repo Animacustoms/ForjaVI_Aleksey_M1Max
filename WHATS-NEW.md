@@ -4,6 +4,13 @@ ApplePickerVI is the `main-mac` branch: it runs VIctory on Apple Silicon. It sta
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Native Metal: long dispatch runs go concurrent, the lowest dips rise (2 December 2026)
+
+- **Gain:** `VICTORY_METAL_CONCURRENT_RUN=256` (set by `play-main-mac.sh` for the native backend): a run of 256 or more dispatches goes to a concurrent compute encoder, shorter ones stay serial. 24 GB M5 Pro, three interleaved pairs of 5-minute runs: mean 23.7 -> 24.7 fps, windows at or above 20 fps 83 -> 90 %, the lowest 5 s window of a run 9.8 / 10.3 / 11.2 -> 16.4 / 16.1 / 12.4 fps. Still not 20 fps at the bottom in every run, and the game looks capped at 30 fps.
+- **Why:** a timeline of the command buffers (`VICTORY_METAL_TIMELINE=1`) shows the frame GPU-bound: the CPU commits 15 to 20 ms ahead and the GPU never waits; a serial dispatch costs about 25 us on the GPU. Concurrent dispatch for everything made the game slower, because the GPU then waits 5 to 9 ms on the title's own fences before single buffers; the long runs, which are the dips, take the gain without that.
+- **Also:** the completion word moves when the Metal event is signalled (`VICTORY_METAL_COMPLETION_EARLY=0` to undo), the GPU's idle time fell by a quarter and the frame rate did not change. No pixel comparison; frames from a run looked normal.
+- **Noise:** two identical runs differed by 1.5 fps in the median, so single runs under 2 fps mean nothing; the numbers above are pooled interleaved pairs.
+
 ## Native Metal: where the GPU time goes, three off-by-default switches (1 December 2026)
 
 - **Profile (24 GB M5 Pro, warm shader cache, `VICTORY_METAL_GPU_TIMES=1`):** the intro and the boat scene run at 25 to 29 fps (median 26), frame about 38 ms, GPU about 37 ms. 74 % of the GPU time is compute (about 160,000 dispatches in 5 s), 26 % render. Three compute passes lead: a 16x16x16-group volume pass (about 24 us a dispatch run serially, up to 52 ms in one encoder), a 4-dispatch pass (4.9 ms) and a 7-group 1024-thread pass (4 to 6 ms).
