@@ -715,9 +715,11 @@ static NTSTATUS wrap(void *p)
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
+static void conc_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
+    conc_drop(a->handle);
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
         // Heap-backed resources stay resident via their owning MTLHeap and are
@@ -1133,6 +1135,30 @@ static int use_binary_archive(void)
     return on && binary_archive != nil;
 }
 
+// VICTORY_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `VICTORY_METAL_GPU_TIMES=1` logs for each
+// compute pipeline): runs of dispatches of these pipelines go to a concurrent encoder instead of the serial one
+// (their dispatches may overlap; the title's own barriers still apply, and the encoders stay ordered by fences).
+// Only for pipelines whose dispatches write independent cells; off by default.
+// A released handle's address is reused by later objects, so release drops it from the list.
+static u64 conc_handles[64];
+static int conc_n;
+static os_unfair_lock conc_lock = OS_UNFAIR_LOCK_INIT;
+static int conc_pipe(u64 handle)
+{
+    int found = 0;
+    os_unfair_lock_lock(&conc_lock);
+    for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) found = 1;
+    os_unfair_lock_unlock(&conc_lock);
+    return found;
+}
+static void conc_drop(u64 handle)
+{
+    if (!conc_n) return;
+    os_unfair_lock_lock(&conc_lock);
+    for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
+    os_unfair_lock_unlock(&conc_lock);
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -1176,10 +1202,20 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
-        if (getenv("VICTORY_METAL_GPU_TIMES")) {
+        const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
+        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-            fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+            if (getenv("VICTORY_METAL_GPU_TIMES"))
+                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+            char hex[17];
+            snprintf(hex, sizeof hex, "%016llx", h);
+            if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
+                os_unfair_lock_lock(&conc_lock);
+                conc_handles[conc_n++] = a->handle;
+                os_unfair_lock_unlock(&conc_lock);
+                fprintf(stderr, "victory_metal: pipeline %#llx (fnv %s) dispatches concurrently (VICTORY_METAL_CONCURRENT_PIPES)\n", a->handle, hex);
+            }
         }
         a->ok = 1;
     }
@@ -2218,6 +2254,7 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
+        int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
         // on the same UAV without an intervening UAV barrier.
@@ -2237,13 +2274,14 @@ static NTSTATUS submit(void *p)
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
-#define COMPUTE if (!compute) { END_BLIT END_RENDER \
+#define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
-                cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
@@ -2251,7 +2289,7 @@ static NTSTATUS submit(void *p)
                 gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); \
             } else { \
                 gt_cur = NULL; \
-                compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+                compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
@@ -2491,7 +2529,9 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
+                want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 COMPUTE
+                want_conc = 0;
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];

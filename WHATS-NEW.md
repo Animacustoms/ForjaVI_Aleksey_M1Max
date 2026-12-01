@@ -4,6 +4,13 @@ ApplePickerVI is the `main-mac` branch: it runs VIctory on Apple Silicon. It sta
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Native Metal: where the GPU time goes, three off-by-default switches (1 December 2026)
+
+- **Profile (24 GB M5 Pro, warm shader cache, `VICTORY_METAL_GPU_TIMES=1`):** the intro and the boat scene run at 25 to 29 fps (median 26), frame about 38 ms, GPU about 37 ms. 74 % of the GPU time is compute (about 160,000 dispatches in 5 s), 26 % render. Three compute passes lead: a 16x16x16-group volume pass (about 24 us a dispatch run serially, up to 52 ms in one encoder), a 4-dispatch pass (4.9 ms) and a 7-group 1024-thread pass (4 to 6 ms).
+- **New switches:** `VICTORY_METAL_CONCURRENT_PIPES=<fnv,...>` (concurrent dispatch for chosen shaders), `VICTORY_METAL_DISPLAY_SYNC=0` (present without waiting for the display), and the GPU timing now names each slow encoder's first pipeline and the pipeline's DXIL hash.
+- **Measured:** `VICTORY_METAL_SERIAL_COMPUTE=0` cut the GPU from 37.4 to 30.1 ms a frame, but the frame stayed at about 41 ms, so the CPU side (about 11 ms) is the next limit. Concurrent dispatch of the volume pass alone changed nothing in a 5-minute run.
+- **Not solved:** the dip to 11 to 13 fps about 70 s into the run is a scene change (uploads of up to 19 ms a frame plus a GPU spike) and is the same with every switch above. The game looks capped at 30 fps; not looked into yet. One white screen in the world was reported and not reproduced in three 6-minute runs.
+
 ## Native Metal backend, memory for 24 GB Macs (1 December 2026)
 
 - **New:** the native Metal backend (`VICTORY_GPU=metal`, `crates/victory-gpu/src/metal/`, `tools/macos/metal-bridge.sh`) next to the default D3DMetal path. The merged branch is compile-checked; its figures come from the backend before the merge.
