@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -45,6 +45,26 @@ pub(crate) fn on_wine() -> bool {
         }
     });
     *WINE
+}
+
+/// Direct-mapped Metal physical reservations (`start -> end`): single committed
+/// Wine regions where `XMemMapPhysicalPages` remaps `MetalPhysicalHeap` slices
+/// directly via `mach_vm_remap` / `metal_detach_view` with zero wineserver
+/// `MapViewOfFile3` / `UnmapViewOfFile2` churn.
+static DIRECT_RESERVATIONS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+fn in_direct_reservation(base: usize, len: usize) -> bool {
+    let Some(end) = base.checked_add(len) else { return false };
+    let map = DIRECT_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    map.range(..=base).next_back().is_some_and(|(_, &r_end)| end <= r_end)
+}
+
+fn take_direct_reservation(base: usize) -> Option<usize> {
+    DIRECT_RESERVATIONS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&base)
+        .map(|end| end.saturating_sub(base))
 }
 
 /// Standard memory the title has handed to the system.
@@ -121,8 +141,17 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    let mut direct_metal = false;
     if placeholder {
-        kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        if base.is_null() && victory_gpu::metal_physical_heaps() {
+            // Direct-mapped Metal physical reservation: one committed region in
+            // Wine, remapped per slice via `mach_vm_remap` with no wineserver views.
+            kind |= MEM_RESERVE | MEM_COMMIT;
+            protect = PAGE_READWRITE;
+            direct_metal = true;
+        } else {
+            kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        }
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -136,19 +165,19 @@ pub extern "system" fn XMemVirtualAlloc(
         // watched (their physical-page views are copied whole). Nor is
         // anything under Rosetta, where Wine's watch faults on first writes
         // Rosetta cannot resume (`victory_gpu::fault_tracking`).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 && victory_gpu::fault_tracking() {
+        if !placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0 && victory_gpu::fault_tracking() {
             kind |= MEM_WRITE_WATCH;
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
+    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER, k: u32, p: u32| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
-            kind,
-            protect,
+            k,
+            p,
             if constrained {
                 parameter
             } else {
@@ -162,11 +191,19 @@ pub extern "system" fn XMemVirtualAlloc(
     let aliasing = victory_gpu::alias_buffers();
     let before = (aliasing && !base.is_null() && kind & MEM_COMMIT != 0)
         .then(|| victory_gpu::alias_uncommitted(base as usize, size));
-    let mut at = allocate(&mut parameter);
+    let mut at = allocate(&mut parameter, kind, protect);
+    // If Wine refused a direct committed reservation (e.g. commit limit), fall
+    // back seamlessly to a regular placeholder reservation.
+    if at.is_null() && direct_metal {
+        direct_metal = false;
+        kind = (kind & !MEM_COMMIT) | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        protect = PAGE_NOACCESS;
+        at = allocate(&mut parameter, kind, protect);
+    }
     // A 32-bit request that found no room below 4 GiB: the guards there
     // make way for it.
     if at.is_null() && constrained && highest < FOUR_GIB {
-        at = low_guards::retry(size, || allocate(&mut parameter));
+        at = low_guards::retry(size, || allocate(&mut parameter, kind, protect));
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -181,6 +218,16 @@ pub extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+    }
+    if !at.is_null() && direct_metal {
+        DIRECT_RESERVATIONS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, (at as usize).saturating_add(size));
+        victory_gpu::metal_physical_reserved(at as usize, size);
+    }
+    if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        victory_gpu::title_memory_committed(at as usize, size);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -257,6 +304,12 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        if in_direct_reservation(address as usize, 1)
+            && key_at(&physical(), address as usize).is_none()
+        {
+            info.host.State = MEM_RESERVE;
+            info.host.Protect = PAGE_NOACCESS;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -388,6 +441,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                 victory_gpu::unalias_region(address as usize);
             }
             victory_gpu::native_private_released(address as usize);
+            victory_gpu::metal_memory_unmapping(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -483,6 +537,8 @@ struct Section {
     /// (`victory_gpu::physical_heap`); every title view of the section's
     /// pages is remapped onto it ([`map`]), and [`Section::whole`] is it.
     shared: Option<victory_gpu::PhysicalHeap>,
+    /// Optional shared Metal backing (`VICTORY_GPU=metal`).
+    metal: Option<victory_gpu::MetalPhysicalHeap>,
     /// Our own view of the whole section, mapped the first time a
     /// DirectStorage request writes its pages and kept while the section
     /// lives (0: it could not be mapped). A view per request cost a map
@@ -504,6 +560,9 @@ impl Section {
     fn whole(&self) -> Option<usize> {
         if let Some(shared) = &self.shared {
             return Some(shared.cpu_address());
+        }
+        if let Some(metal) = &self.metal {
+            return Some(metal.cpu_address());
         }
         let at = *self.whole.get_or_init(|| {
             // SAFETY: our section; the view is ours until the section drops.
@@ -563,6 +622,9 @@ struct Physical {
     /// every live number under this lock. `None` until then; from then on
     /// they hold [`Physical::next_page`]'s numbers too, so it gives none.
     free: Option<BTreeMap<usize, usize>>,
+    /// Metal serial that must complete before an unmapped physical slice
+    /// `(section_ptr, page_index)` is remapped or overwritten by DirectStorage.
+    unmapped_until: HashMap<(usize, usize), u64>,
 }
 
 /// The first page number given out; 0 stays unused.
@@ -598,10 +660,11 @@ impl Physical {
 
     /// Forgets page `number`; once numbers are given again, it is free.
     fn free(&mut self, number: usize) {
-        if self.pages.remove(&number).is_some()
-            && let Some(free) = &mut self.free
-        {
-            free_number(free, number);
+        if let Some(slice) = self.pages.remove(&number) {
+            self.unmapped_until.remove(&slice.key(0));
+            if let Some(free) = &mut self.free {
+                free_number(free, number);
+            }
         }
     }
 }
@@ -754,6 +817,65 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    if victory_gpu::metal_physical_heaps() {
+        let Some(sections) = allocate_sections(n, |pages| {
+            let size = pages * PAGE;
+            let metal_heap = victory_gpu::MetalPhysicalHeap::new(size)?;
+            // SAFETY: plain section creation; file supplies Wine's placeholder metadata.
+            let handle = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            };
+            (!handle.is_null()).then(|| {
+                Arc::new(Section {
+                    handle,
+                    size,
+                    shared: None,
+                    metal: Some(metal_heap),
+                    whole: OnceLock::new(),
+                })
+            })
+        }) else {
+            tracing::warn!(n, "XMemAllocatePhysicalPages could not allocate Metal backing");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        tracing::debug!(
+            n,
+            flags = format_args!("{flags:#x}"),
+            "XMemAllocatePhysicalPages"
+        );
+        let mut physical = physical();
+        let Some(first) = physical.take(n) else {
+            drop(physical);
+            tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        let mut page = 0;
+        for (length, section) in sections {
+            for index in 0..length {
+                let slice = Slice {
+                    section: section.clone(),
+                    index,
+                };
+                let number = first + page * FRAMES;
+                physical.pages.insert(number, slice);
+                // SAFETY: the title passes room for all `n` page numbers.
+                unsafe { pages.add(page).write(number) };
+                page += 1;
+            }
+        }
+        return 1;
+    }
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): Grand Theft Auto VI asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -788,6 +910,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         handle,
         size,
         shared: victory_gpu::physical_heap(size),
+        metal: None,
         whole: OnceLock::new(),
     });
     // mac: stage 2's counts.
@@ -821,6 +944,26 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(number) };
     }
     1
+}
+
+/// Splits a physical-page allocation across multiple Metal heaps if a single
+/// allocation exceeds Metal's maximum buffer length.
+fn allocate_sections<T>(n: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
+    let mut left = n;
+    let mut limit = n;
+    let mut sections = Vec::new();
+    while left != 0 {
+        let size = left.min(limit);
+        if let Some(section) = make(size) {
+            sections.push((size, section));
+            left -= size;
+        } else if size > 1 {
+            limit = size.div_ceil(2);
+        } else {
+            return None;
+        }
+    }
+    Some(sections)
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -914,19 +1057,29 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let physical = physical();
-    let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let slice = physical.pages.get(page)?;
-        match runs.last_mut() {
-            Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
-            {
-                *n += 1;
+    let mut wait_serial = 0u64;
+    let runs = {
+        let mut physical = physical();
+        let mut runs: Vec<(Slice, usize)> = Vec::new();
+        for page in pages {
+            let slice = physical.pages.get(page)?.clone();
+            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
+                wait_serial = wait_serial.max(s);
             }
-            _ => runs.push((slice.clone(), 1)),
+            match runs.last_mut() {
+                Some((first, n))
+                    if Arc::ptr_eq(&first.section, &slice.section)
+                        && slice.index == first.index + *n =>
+                {
+                    *n += 1;
+                }
+                _ => runs.push((slice, 1)),
+            }
         }
+        runs
+    };
+    if wait_serial != 0 {
+        victory_gpu::metal_wait_serial(wait_serial);
     }
     Some(runs)
 }
@@ -1041,7 +1194,12 @@ pub extern "system" fn XMemMapPhysicalPages(
         let to = |k: usize| physical.pages.get(&pages[k]).map(|s| s.key(0));
         victory_gpu::physical_tally_call(&physical.views, Slice::key, base, n, to)
     });
-    unmap(&mut physical, base, n * PAGE);
+    let direct_overwrite = !pages.is_null()
+        && in_direct_reservation(base, n * PAGE)
+        && unsafe { std::slice::from_raw_parts(pages, n) }
+            .iter()
+            .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
+    unmap(&mut physical, base, n * PAGE, !direct_overwrite);
     if pages.is_null() {
         if let Some(tally) = tally {
             victory_gpu::physical_pages_changed(tally);
@@ -1067,6 +1225,10 @@ pub extern "system" fn XMemMapPhysicalPages(
             })
             .count();
         if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+            if direct_overwrite {
+                // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
+                unsafe { victory_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
+            }
             return std::ptr::null_mut();
         }
         i += run;
@@ -1140,15 +1302,50 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let source = |k: usize| key_at(&physical, from + k * PAGE);
         victory_gpu::physical_tally_call(&physical.views, Slice::key, to, n, source)
     });
-    unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
+    let mut source_runs: Vec<(usize, Slice)> = Vec::new();
+    let mut direct_overwrite = false;
+    if from != 0 {
+        let mut all_valid = true;
+        let mut all_metal = in_direct_reservation(to, len);
+        for k in (0..len).step_by(PAGE) {
+            let Some(slice) = slice_at(&physical, from + k) else {
+                all_valid = false;
+                all_metal = false;
+                break;
+            };
+            if slice.section.metal.is_none() {
+                all_metal = false;
+            }
+            if all_metal {
+                match source_runs.last_mut() {
+                    Some((run_len, first))
+                        if Arc::ptr_eq(&first.section, &slice.section)
+                            && slice.index == first.index + (*run_len / PAGE) =>
+                    {
+                        *run_len += PAGE;
+                    }
+                    _ => source_runs.push((PAGE, slice)),
+                }
+            } else {
+                source_runs.push((PAGE, slice));
+            }
         }
-        let Some(slice) = slice_at(&physical, from + k) else {
-            return false;
-        };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        direct_overwrite = all_valid && all_metal;
+    }
+    unmap(&mut physical, to, len, !direct_overwrite);
+    if from != 0 {
+        let mut off = 0;
+        for (run_len, slice) in source_runs {
+            if !map(&mut physical, to + off, run_len, slice) {
+                if direct_overwrite {
+                    // SAFETY: caller owns direct reservation `[to + off, to + len)`.
+                    unsafe { victory_gpu::metal_detach_view(to + off, len - off) };
+                }
+                return false;
+            }
+            off += run_len;
+        }
+        if off < len {
             return false;
         }
     }
@@ -1196,47 +1393,88 @@ fn shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
-    // SAFETY: splits the placeholder around the range (failing harmlessly
-    // when the range is the whole placeholder), then maps the section
-    // there; both act only on placeholders.
-    let view = unsafe {
-        VirtualFree(
-            base as *mut c_void,
-            len,
-            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        );
-        MapViewOfFile3(
-            slice.section.handle,
-            GetCurrentProcess(),
-            base as *const c_void,
-            (slice.index * PAGE) as u64,
-            len,
-            MEM_REPLACE_PLACEHOLDER,
-            PAGE_READWRITE,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if view.Value as usize != base {
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "mapping physical pages failed (not a placeholder?)"
-        );
-        return false;
+    // Wait only if any of these exact physical pages was unmapped from a Metal
+    // view whose GPU work has not yet finished.
+    let mut wait_serial = 0u64;
+    for k in 0..len / PAGE {
+        if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
+            wait_serial = wait_serial.max(s);
+        }
     }
-    let mapped = commit(base, len);
-    let mapped = mapped
-        && slice
-            .section
-            .shared
-            .as_ref()
-            .is_none_or(|shared| view_on_heap(shared, base, slice.index, len));
-    if !mapped {
-        // SAFETY: the view just mapped, back to a placeholder.
-        unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
-        return false;
+    if wait_serial != 0 {
+        victory_gpu::metal_wait_serial(wait_serial);
+    }
+    // Direct-mapped Metal physical reservation: remap the shared MTLBuffer
+    // slice directly into the committed VA range with zero wineserver IPC.
+    if let Some(metal) = &slice.section.metal
+        && in_direct_reservation(base, len)
+    {
+        // SAFETY: `[base, base + len)` lies inside a direct Metal reservation
+        // owned by the title; `slice` keeps `metal` alive until unmapped.
+        if !unsafe { metal.alias_view(base, slice.index * PAGE, len) } {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                "direct Metal remap of XMem physical view failed"
+            );
+            return false;
+        }
+    } else {
+        // SAFETY: splits the placeholder around the range (failing harmlessly
+        // when the range is the whole placeholder), then maps the section
+        // there; both act only on placeholders.
+        let view = unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            );
+            MapViewOfFile3(
+                slice.section.handle,
+                GetCurrentProcess(),
+                base as *const c_void,
+                (slice.index * PAGE) as u64,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.Value as usize != base {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::last_os_error(),
+                "mapping physical pages failed (not a placeholder?)"
+            );
+            return false;
+        }
+        let mapped = commit(base, len);
+        let mapped = mapped
+            && slice
+                .section
+                .shared
+                .as_ref()
+                .is_none_or(|shared| view_on_heap(shared, base, slice.index, len))
+            && slice.section.metal.as_ref().is_none_or(|metal| {
+                // SAFETY: this live view is ours. The slice holds the section
+                // (and its backing MetalPhysicalHeap) until the view is unmapped.
+                let aliased = unsafe { metal.alias_view(base, slice.index * PAGE, len) };
+                if !aliased {
+                    tracing::warn!(
+                        address = format_args!("{base:#x}"),
+                        len,
+                        "sharing the mapped XMem view with the Metal heap failed"
+                    );
+                }
+                aliased
+            });
+        if !mapped {
+            // SAFETY: the view just mapped, back to a placeholder.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
+            return false;
+        }
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
@@ -1256,7 +1494,20 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         victory_gpu::physical_shown_changed(twice);
     }
     // mac: `VICTORY_PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages.
-    victory_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    if let Some(metal) = &slice.section.metal {
+        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+        victory_gpu::physical_mapped_metal(
+            base,
+            len,
+            handle,
+            offset,
+            gpu,
+            Arc::as_ptr(&slice.section) as usize,
+            slice.index,
+        );
+    } else {
+        victory_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    }
     // mac: stage 2's GPU side (`=gpu`): the tiles the view's pages are.
     if victory_gpu::physical_gpu_mode() {
         let heap = slice
@@ -1405,7 +1656,7 @@ fn refusal_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -1429,6 +1680,91 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        if let Some(metal) = &slice.section.metal
+            && in_direct_reservation(at, size)
+        {
+            let lo = at.max(base);
+            let hi = (at + size).min(end);
+            let wait_serial = victory_gpu::metal_memory_unmapping_physical(at, size);
+            victory_gpu::physical_unmapped(at);
+            let (counting, mut twice) = (victory_gpu::physical_counts(), [0; 2]);
+            for page in (lo..hi).step_by(PAGE) {
+                let k = (page - at) / PAGE;
+                let key = slice.key(k);
+                if let Some(serial) = wait_serial {
+                    physical
+                        .unmapped_until
+                        .entry(key)
+                        .and_modify(|s| *s = (*s).max(serial))
+                        .or_insert(serial);
+                }
+                if let Some(addresses) = physical.shown.get_mut(&key) {
+                    let before = addresses.len();
+                    addresses.retain(|&a| a != page);
+                    if counting {
+                        let [d, e] = victory_gpu::physical_shown_delta(before, addresses.len());
+                        twice = [twice[0] + d, twice[1] + e];
+                    }
+                    if addresses.is_empty() {
+                        physical.shown.remove(&key);
+                    }
+                }
+            }
+            if counting {
+                victory_gpu::physical_shown_changed(twice);
+            }
+            victory_gpu::title_memory_remapped(lo, hi - lo);
+            if detach {
+                // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
+                unsafe { victory_gpu::metal_detach_view(lo, hi - lo) };
+            }
+            // Untouched remnants stay mapped in hardware; restore their metadata only.
+            if at < lo {
+                let left_len = lo - at;
+                let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+                victory_gpu::physical_mapped_metal(
+                    at,
+                    left_len,
+                    handle,
+                    offset,
+                    gpu,
+                    Arc::as_ptr(&slice.section) as usize,
+                    slice.index,
+                );
+                physical.views.insert(at, (left_len, slice.clone()));
+            }
+            if hi < at + size {
+                let right_len = at + size - hi;
+                let right_index = slice.index + (hi - at) / PAGE;
+                let (handle, offset, gpu) = metal.slice(right_index * PAGE);
+                victory_gpu::physical_mapped_metal(
+                    hi,
+                    right_len,
+                    handle,
+                    offset,
+                    gpu,
+                    Arc::as_ptr(&slice.section) as usize,
+                    right_index,
+                );
+                physical.views.insert(
+                    hi,
+                    (
+                        right_len,
+                        Slice {
+                            index: right_index,
+                            section: slice.section.clone(),
+                        },
+                    ),
+                );
+            }
+            continue;
+        }
+        let wait_serial = if slice.section.metal.is_some() {
+            victory_gpu::metal_memory_unmapping_physical(at, size)
+        } else {
+            victory_gpu::metal_memory_unmapping(at, size);
+            None
+        };
         victory_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if victory_gpu::physical_gpu_mode() {
@@ -1438,9 +1774,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let (counting, mut twice) = (victory_gpu::physical_counts(), [0; 2]);
         for k in 0..size / PAGE {
             let key = slice.key(k);
+            let page = at + k * PAGE;
+            if let Some(serial) = wait_serial
+                && page >= base
+                && page < end
+            {
+                physical
+                    .unmapped_until
+                    .entry(key)
+                    .and_modify(|s| *s = (*s).max(serial))
+                    .or_insert(serial);
+            }
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 let before = addresses.len();
-                addresses.retain(|&a| a != at + k * PAGE);
+                addresses.retain(|&a| a != page);
                 if counting {
                     let [d, e] = victory_gpu::physical_shown_delta(before, addresses.len());
                     twice = [twice[0] + d, twice[1] + e];
@@ -1539,6 +1886,46 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
             })
             .is_ok();
     moved.into()
+}
+
+/// Hooks the title's `VirtualFree` so Metal unwraps any GPU buffer covering
+/// the allocation before the OS frees or recycles the address range.
+extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
+        if in_direct_reservation(address as usize, size.max(1)) {
+            return 1;
+        }
+    } else {
+        if kind & MEM_RELEASE != 0 && size == 0 {
+            let res_len = DIRECT_RESERVATIONS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(address as usize))
+                .map(|&end| end.saturating_sub(address as usize));
+            if let Some(res_len) = res_len {
+                unmap(&mut physical(), address as usize, res_len, false);
+                let _ = take_direct_reservation(address as usize);
+                victory_gpu::metal_physical_released(address as usize);
+            }
+        }
+        let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
+        victory_gpu::metal_memory_unmapping(address as usize, len);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualFree(address, size, kind) }
+}
+
+/// [`title_virtual_free`] for the title's imports of `VirtualFree`.
+pub(crate) fn virtual_free_module() -> HleModule {
+    HleModule {
+        name: "xmem-virtual-free",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![crate::HleExport {
+            name: "VirtualFree",
+            address: title_virtual_free as *const () as usize,
+        }],
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1690,6 +2077,7 @@ mod tests {
                 handle: std::ptr::null_mut(),
                 size: 0,
                 shared: None,
+                metal: None,
                 whole: OnceLock::new(),
             })
         });
@@ -2004,22 +2392,24 @@ mod tests {
         );
         assert_eq!(maps(), before);
         // The GPU's page-mapping copy, made twice: the second maps nothing.
+        // Direct Metal reservations coalesce consecutive slices into one map call.
+        let alias_maps = if victory_gpu::metal_physical_heaps() { 1 } else { 2 };
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
-        assert_eq!(maps(), before + 2);
+        assert_eq!(maps(), before + alias_maps);
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
         assert!(map_alias(
             b.wrapping_byte_add(PAGE) as u64,
             a.wrapping_byte_add(PAGE) as u64,
             PAGE as u64
         ));
-        assert_eq!(maps(), before + 2);
+        assert_eq!(maps(), before + alias_maps);
         // Another page, or one page of the range changed, maps again.
         assert!(map_alias(
             b as u64,
             a.wrapping_byte_add(PAGE) as u64,
             PAGE as u64
         ));
-        assert_eq!(maps(), before + 3);
+        assert_eq!(maps(), before + alias_maps + 1);
         // SAFETY: both mapped read-write, showing the second page.
         unsafe {
             a.wrapping_byte_add(PAGE).cast::<u8>().write(6);
@@ -2028,7 +2418,7 @@ mod tests {
         // Pages swapped at `a`: both differ, so both map again.
         let swapped = [pages[1], pages[0]];
         assert_eq!(XMemMapPhysicalPages(a, 2, swapped.as_ptr()), a);
-        assert_eq!(maps(), before + 5);
+        assert_eq!(maps(), before + alias_maps + 3);
         // SAFETY: mapped read-write; `a` shows the second page now.
         assert_eq!(unsafe { a.cast::<u8>().read() }, 6);
         for at in [a, b] {

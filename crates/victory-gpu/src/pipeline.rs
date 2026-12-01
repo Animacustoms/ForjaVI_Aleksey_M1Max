@@ -554,24 +554,19 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let mesh_bytes = ms
-        .container
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let pixel_bytes = ps.map(|p| {
-        p.container
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    });
     let options = crate::shader_cache::runtime_options();
-    let result = match victory_shader::emit::translate_linked(
-        &mesh_bytes,
-        pixel_bytes.as_deref(),
+    let (translated, from_cache) = crate::shader_cache::host_linked(
+        &ms.full_hash,
+        ps.map(|p| &p.full_hash),
         options,
         merge_mesh_rows(),
-    ) {
+        || {
+            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            (mesh_bytes, pixel_bytes)
+        },
+    );
+    let result = match translated {
         Ok((ms_host, ps_host)) => {
             let outputs = victory_shader::emit::mesh_outputs(&ms_host.dxil);
             let ms_bytes = outputs.map(|o| o.bytes());
@@ -598,6 +593,7 @@ pub(crate) fn translate_linked(
                 pixel = ps.map_or("none", |p| p.hash.as_str()),
                 bytes = ms_bytes,
                 metal_bytes,
+                from_cache,
                 "mesh and pixel linked under 32 KiB output budget"
             );
             if metal_bytes.is_some_and(|b| b > victory_shader::emit::METAL_MESH_OUTPUT_BYTES) {
@@ -714,6 +710,15 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// The Metal pipeline of a title pipeline (`VICTORY_GPU=metal`).
+#[cfg(windows)]
+pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_metal(&pipeline(this).host)
+}
+
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
 /// with the title pipeline.
 #[cfg(windows)]
@@ -737,6 +742,29 @@ pub(crate) fn counted<'a>(this: This) -> Counted<'a> {
         Some(p) => Counted::Form(p, t.group),
         None => Counted::Missing(format!(
             "a DispatchX counted in threads with compute {}, whose form for it is not made",
+            pipeline(this).shaders.first().map_or("?", |s| s.hash.as_str())
+        )),
+    }
+}
+
+/// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs on Metal.
+#[cfg(windows)]
+pub(crate) enum MetalCounted<'a> {
+    Groups,
+    Form(&'a metal::MetalPipeline, [u32; 3]),
+    Missing(String),
+}
+
+/// How a dispatch counted in threads runs on Metal with the title pipeline.
+#[cfg(windows)]
+pub(crate) fn metal_counted<'a>(this: This) -> MetalCounted<'a> {
+    let Some(t) = (!this.is_null()).then(|| pipeline(this).threads.as_ref()).flatten() else {
+        return MetalCounted::Groups;
+    };
+    match make::ready_metal(&t.pending) {
+        Some(p) => MetalCounted::Form(p, t.group),
+        None => MetalCounted::Missing(format!(
+            "a DispatchX counted in threads with compute {}, whose Metal form for it is not made",
             pipeline(this).shaders.first().map_or("?", |s| s.hash.as_str())
         )),
     }
@@ -1250,6 +1278,10 @@ static FUNCTIONS: Table<24> = {
 mod builder;
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(any(windows, test))]
+pub(crate) mod layout;
+#[cfg(windows)]
+pub(crate) mod metal;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

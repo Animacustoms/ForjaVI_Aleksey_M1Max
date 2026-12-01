@@ -33,12 +33,24 @@ d VICTORY_INPUT_LATCH 1;           d VICTORY_INPUT_REFOCUS 1
 d VICTORY_INPUT_WATCH 1;           d VICTORY_STICK_DEADZONE 0.15
 d VICTORY_TIME_STEP_MAX 0.25;     d VICTORY_DESCRIPTOR_AS_DATA 1
 d VICTORY_PAD_REARM 1;            d VICTORY_PAD_RUMBLE 0
-d VICTORY_SLOT_STEPS batch
+d VICTORY_SLOT_STEPS batch;       d VICTORY_QUAD_SWAP 1
+d VICTORY_VETTED_PAGES 1;         d VICTORY_WATCH_RUNS 1
 # Presses Enter on the first screens (20, 30 and 40 s in). Set VICTORY_KEYS= to turn it off.
 d VICTORY_KEYS 20:Enter,30:Enter,40:Enter
 # Series S profile (--console series-s): show the world's plane, with the subtitles drawn over it.
 case " $* " in *series-s*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSITE 1;; esac
 # Faster, lower resolution: VICTORY_OUTPUT=1920x1080
+# Native Metal (VICTORY_GPU=metal) on Macs with 32 GB or less: empty Metal heaps go back once the device holds
+# more than 45% of the Mac's memory, and memory is logged every 5 s. On 24 GB or less the 2 finest mip levels
+# of large sampled textures are left out (the world's textures otherwise fill the GPU working set).
+if [ "${VICTORY_GPU:-}" = metal ]; then
+  mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+  if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
+    d VICTORY_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
+    d VICTORY_METAL_MEMLOG 1
+    [ "$mem" -gt 25769803776 ] || d VICTORY_METAL_TEX_MIP_DROP 2
+  fi
+fi
 # Slow state (docs/SLOW-RUNS.md "Optional: the wire limit"): raising the limit needs root, so only a hint,
 # and only on Macs with 48 GB or more (the only size measured).
 [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 51539607552 ] ||
