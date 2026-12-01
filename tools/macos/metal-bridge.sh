@@ -167,6 +167,10 @@ static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
+// Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
+static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
+// Encoders made, and the blit-type commands behind the blit ones.
+static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_copytex, cmd_download, cmd_clearuav;
 // VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
 struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
@@ -176,6 +180,8 @@ static double tl_pres[32];
 static unsigned tl_phead;
 static os_unfair_lock tl_lock = OS_UNFAIR_LOCK_INIT;
 static double tl_last_dump;
+static int tl_slow;      // a present came more than 45 ms after the one before: dump at the next completed buffer
+static double tl_slow_at;
 static double tl_now(void)
 {
     static mach_timebase_info_data_t base;
@@ -618,7 +624,9 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
-    if (tl_on()) { os_unfair_lock_lock(&tl_lock); tl_pres[tl_phead++ % 32] = tl_now(); os_unfair_lock_unlock(&tl_lock); }
+    if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
+        if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
+        tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
@@ -2336,7 +2344,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -2351,7 +2359,7 @@ static NTSTATUS submit(void *p)
             } \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; \
+            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
             [blit waitForFence:fence]; }
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -2445,11 +2453,14 @@ static NTSTATUS submit(void *p)
         }
         u64 at = 0;
         int ok = 1;
+        u64 cur_begin[52], prev_begin[52];
+        int have_cur = 0, adj = 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
@@ -2655,16 +2666,35 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 break;
             case K_COPY:
+                atomic_fetch_add(&cmd_copy, 1);
                 if (len != 6) { ok = 0; break; }
                 BLIT
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
+                atomic_fetch_add(&cmd_fill, 1);
                 if (len != 5) { ok = 0; break; }
                 BLIT
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
+                if (len >= 53) {
+                    atomic_fetch_add(&bp_passes, 1);
+                    if (adj) {
+                        atomic_fetch_add(&bp_pairs, 1);
+                        int same = 1, clear = 0;
+                        for (int q = 0; q < 8; q++) {
+                            if (o[5 * q] != prev_begin[5 * q] || o[5 * q + 1] != prev_begin[5 * q + 1]) same = 0;
+                            if (o[5 * q] && (o[5 * q + 2] & 0xff) % 3 == 1) clear = 1;
+                        }
+                        if (o[40] != prev_begin[40] || o[41] != prev_begin[41] || o[44] != prev_begin[44] || o[45] != prev_begin[45]) same = 0;
+                        if (o[48] != prev_begin[48] || o[49] != prev_begin[49] || o[50] != prev_begin[50] || o[51] != prev_begin[51]) same = 0;
+                        if (o[40] && (o[42] & 0xff) % 3 == 1) clear = 1;
+                        if (o[44] && (o[46] & 0xff) % 3 == 1) clear = 1;
+                        if (same) { atomic_fetch_add(&bp_same, 1); if (!clear) atomic_fetch_add(&bp_merge, 1); }
+                    }
+                    memcpy(cur_begin, o, 52 * sizeof(u64)); have_cur = 1; adj = 0;
+                }
                 if (len != 53) { ok = 0; break; }
                 END_BLIT
                 END_RENDER
@@ -2866,6 +2896,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_END_PASS:
+                if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -2988,6 +3019,7 @@ static NTSTATUS submit(void *p)
                                 instanceCount:o[5] baseVertex:(NSInteger)o[6] baseInstance:o[7]];
                 break;
             case K_UPLOAD:
+                atomic_fetch_add(&cmd_upload, 1);
                 if (len != 14) { ok = 0; break; }
                 BLIT
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
@@ -2995,6 +3027,7 @@ static NTSTATUS submit(void *p)
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
                 break;
             case K_COPY_TEXTURE:
+                atomic_fetch_add(&cmd_copytex, 1);
                 if (len != 16) { ok = 0; break; }
                 BLIT
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
@@ -3002,6 +3035,7 @@ static NTSTATUS submit(void *p)
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
             case K_DOWNLOAD:
+                atomic_fetch_add(&cmd_download, 1);
                 if (len != 14) { ok = 0; break; }
                 BLIT
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
@@ -3145,6 +3179,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_CLEAR_UAV: {
+                atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
                 u64 mode = o[0];
                 __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(mode);
@@ -3258,7 +3293,8 @@ static NTSTATUS submit(void *p)
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
                 tl_ring[tl_head++ % 64] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
-                if (hdl - tl_last_dump > 20.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
+                if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) { fprintf(stderr, "victory_metal: timeline SLOW FRAME (a present more than 45 ms after the one before)\n"); tl_dump(); tl_slow = 0; tl_last_dump = hdl; }
+                else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
             if (getenv("VICTORY_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
@@ -3677,6 +3713,11 @@ static void ct_note(int i, u64 ns)
     }
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
+    n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
+                  atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
+                  atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));
+    n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu)",
+                  atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0));
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
