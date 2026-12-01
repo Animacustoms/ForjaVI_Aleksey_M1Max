@@ -161,6 +161,10 @@ static u64 last_serial;
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
+// VICTORY_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
+static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
+static double gap_last_end;
+static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
@@ -3163,6 +3167,18 @@ static NTSTATUS submit(void *p)
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            if (getenv("VICTORY_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
+                os_unfair_lock_lock(&gap_lock);
+                double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
+                if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
+                os_unfair_lock_unlock(&gap_lock);
+                atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+                atomic_fetch_add(&gap_cbs, 1);
+                if (gap > 0 && gap < 1.0) {
+                    atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
+                    if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
+                }
+            }
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -3531,24 +3547,60 @@ static NTSTATUS make_buffer(void *p)
     return 0;
 }
 
+// VICTORY_METAL_CPU_TIMES=1: the time every call into this library takes on the calling thread, summed per
+// entry and printed every 5 s with the call counts (threads overlap, so the sums can pass the wall time).
+// For finding where a frame's CPU time goes when the GPU time does not explain it; off by default.
+#define CT_N 17
+static const char *const ct_names[CT_N] = { "init", "nop", "layer", "present", "wrap", "release", "pipeline", "submit", "wait", "texture", "sampler",
+    "tex_region", "graphics", "depth", "view", "buffer_view", "buffer" };
+static _Atomic u64 ct_ns[CT_N], ct_calls[CT_N], ct_last;
+static int ct_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("VICTORY_METAL_CPU_TIMES") != NULL;
+    return on;
+}
+static void ct_note(int i, u64 ns)
+{
+    atomic_fetch_add(&ct_ns[i], ns);
+    atomic_fetch_add(&ct_calls[i], 1);
+    u64 now = now_ns(), last = atomic_load(&ct_last);
+    if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
+    char line[512]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
+    for (int k = 0; k < CT_N; k++) {
+        u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
+        if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
+        else if (c && k == 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " (wait %llu ms/%llu)", t / 1000000, c);
+    }
+    n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
+                  atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
+                  atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
+    fprintf(stderr, "%s\n", line);
+}
+#define CT(i, fn) static NTSTATUS fn##_ct(void *p) { if (!ct_on()) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); ct_note(i, now_ns() - t); return r; }
+CT(0, init) CT(1, nop) CT(2, make_layer) CT(3, present) CT(4, wrap) CT(5, release_handle) CT(6, make_pipeline) CT(7, submit) CT(8, wait_serial)
+CT(9, make_texture) CT(10, make_sampler) CT(11, texture_region) CT(12, make_graphics) CT(13, make_depth) CT(14, make_view) CT(15, make_buffer_view)
+CT(16, make_buffer)
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
-    init,
-    nop,
-    make_layer,
-    present,
-    wrap,
-    release_handle,
-    make_pipeline,
-    submit,
-    wait_serial,
-    make_texture,
-    make_sampler,
-    texture_region,
-    make_graphics,
-    make_depth,
-    make_view,
-    make_buffer_view,
-    make_buffer,
+    init_ct,
+    nop_ct,
+    make_layer_ct,
+    present_ct,
+    wrap_ct,
+    release_handle_ct,
+    make_pipeline_ct,
+    submit_ct,
+    wait_serial_ct,
+    make_texture_ct,
+    make_sampler_ct,
+    texture_region_ct,
+    make_graphics_ct,
+    make_depth_ct,
+    make_view_ct,
+    make_buffer_view_ct,
+    make_buffer_ct,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null
