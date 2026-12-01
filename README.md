@@ -81,7 +81,7 @@ tools/macos/play-main-mac.sh "<executable>" --console series-s
 
 `VICTORY_METAL_SERIAL_COMPUTE=0` lets all compute dispatches overlap (the default runs each encoder's dispatches one after another, which keeps back-to-back dispatches on the same buffer apart when the title gives no barrier). `VICTORY_METAL_CONCURRENT_PIPES=<hash,...>` does that for chosen shaders only (the FNV hashes above): their runs of dispatches go to a concurrent encoder, everything else stays serial, and the title's own barriers and the encoders' fences still apply. Use it for shaders whose dispatches write separate cells. Both are off by default. On a 24 GB M5 Pro the global switch took the GPU from 37.4 to 30.1 ms a frame (the hot passes cost 24 to 47 % of before) while the frame stayed at about 41 ms: the CPU side is the next limit. No picture check was made, so neither is a default.
 
-`VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh, which lifts the cap at the display's rate (tearing is possible). Off by default; it does nothing for a frame the GPU or the game's own limiter holds back.
+`VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh (tearing is possible). Off by default, and leave it off: on a 24 GB M5 Pro with a 165 Hz display it made the run much slower (median 14.8 fps against 25.1 in one full 5-minute run; a first attempt crashed in the title, as runs without it sometimes do).
 
 ## Memory switches (native Metal)
 

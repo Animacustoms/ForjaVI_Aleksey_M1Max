@@ -3182,7 +3182,16 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
+        u64 t0 = now_ns();
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        // The event is signalled when the GPU finishes the command buffer; the completion word the caller
+        // checks is set by the buffer's completed handler, a little later. Returning before it is set made
+        // the completion thread loop at full speed (millions of calls a second, one core busy), so wait for
+        // the word, sleeping in between, within the same timeout.
+        if (completion_word && getenv("VICTORY_METAL_COMPLETION_SPIN") == NULL) {
+            u64 limit = t0 + a->timeout_ms * 1000000ull;
+            while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
+        }
         a->done = event.signaledValue;
     }
     return 0;
