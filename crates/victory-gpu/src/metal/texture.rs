@@ -764,7 +764,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
                 .saturating_mul(4)
         })
         .max(4096);
-    let drop = mip_drop(desc, kind, samples, more, target, mips);
+    let drop = mip_drop(memory, desc, kind, samples, more, target, mips);
     let est_bytes = est_bytes >> (2 * drop);
     let made = m.texture(TextureArgs {
         kind,
@@ -822,7 +822,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
 /// `VICTORY_METAL_TEX_MIP_DROP=<n>` is set and the texture is a plain sampled
 /// 2D one of at least 1024 texels with at least 4 levels left after the drop.
 /// Each level dropped takes 3/4 of its memory.
-fn mip_drop(desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32) -> u32 {
+fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32) -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("VICTORY_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3));
     if n == 0 || target || more != 0 || samples != 1 || !matches!(kind, kind::TWO | kind::TWO_ARRAY) {
@@ -831,7 +831,25 @@ fn mip_drop(desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: boo
     if desc.width.max(u64::from(desc.height)) < 1024 {
         return 0;
     }
+    if KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
+        return 0;
+    }
     n.min(mips.saturating_sub(4))
+}
+
+/// Memory whose texture a GPU copy named a level of that `MIP_DROP` left out
+/// (water and other textures the title copies between): made again with
+/// every level.
+static KEEP_MIPS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+/// Called when a copy names a level `t` leaves out: `t`'s memory keeps all its
+/// levels from now on, and `t` is dropped so the next use makes it whole.
+pub(crate) fn keep_all_mips(t: &MetalTexture) {
+    let fresh = KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).insert(t.memory);
+    if fresh {
+        tracing::info!(memory = format_args!("{:#x}", t.memory), width = t.width, height = t.height, drop = t.drop, "metal: texture made again with every mip level (a copy named a left-out level)");
+        forget_at(t.memory as u64);
+    }
 }
 
 /// Marks `t` as GPU-written when an unordered-access view is created for it.

@@ -9,7 +9,10 @@ This repository has source code only. It contains nothing from the game. Bring y
 - **New:** the native Metal backend (`VICTORY_GPU=metal`, `crates/victory-gpu/src/metal/`, `tools/macos/metal-bridge.sh`) next to the default D3DMetal path. The merged branch is compile-checked; its figures come from the backend before the merge.
 - **24 GB M5 Pro, 8-minute run:** 7 to 19 fps, 13.0 of 17.8 GiB GPU memory, no out-of-memory errors (before: 0.15 fps and failing command buffers once the world's textures reached 7.9 GB).
 - **Memory switches:** `VICTORY_METAL_TEX_MIP_DROP`, `VICTORY_METAL_TEX_HEAP_MB`, `VICTORY_METAL_BUDGET_GB`, `VICTORY_METAL_KEEP_HEAPS`, `VICTORY_METAL_MEMLOG`; see the README. `play-main-mac.sh` sets them on Macs with 32 GB or less.
-- **Open:** the boat does not move or its engine breaks in the boat mission (cause unknown); long sessions are untested.
+- **Boat floats (1 December 2026, 24 GB M5 Pro):** the boat sat too deep in the water until the build had the native backend's `VICTORY_TEXTURE_BACK` readbacks (they write the water's height textures back into the game's memory; 16 textures a frame, 1.5 to 2 ms). Not the mip drop, not the time step. One 256x256 R32_FLOAT water texture is still refused (`Swizzle(27)`, an XOR layout we cannot tile); others of the kind land.
+- **Mip drop and copies:** a texture the game copies at a level the mip drop left out is made again with every level (`keep_all_mips`; 19 textures of 1024x1024, format 78, in the first minutes).
+- **Speed after warm-up:** 26 to 29 fps (34 to 39 ms, 30 ms GPU) in the world, about 8 fps (123 ms) in the water scene; 13.2 of 17.8 GiB, no GPU errors. The first start after a build is slow (1.7 fps) while every shader is translated again.
+- **Open:** long sessions are untested; the physics step cap (`VICTORY_TIME_STEP_MAX`) is off in the native launcher.
 
 ## Where it stands (30 November 2026)
 

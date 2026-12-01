@@ -10,8 +10,8 @@ Measured on a **MacBook Pro M5 Pro, 24 GB**, macOS 27.2, Series S profile, 1280x
 
 | Place | Result |
 |---|---|
-| World after entering, 8-minute run | 7 to 19 fps, mostly 10 to 15 (65 to 95 ms a frame, 4 to 50 ms GPU) |
-| GPU memory | 13.0 of 17.8 GiB working set, constant over the run |
+| World after entering, warm shader cache | 26 to 29 fps (34 to 39 ms a frame, 30 ms GPU); about 8 fps in the water scene |
+| GPU memory | 13.2 of 17.8 GiB working set |
 | GPU errors / out-of-memory errors | 0 / 0 |
 
 How the 24 GB result came about: the world's textures grew from 0.2 to 7.9 GB within seconds of entering it, which with the game's own memory (about 8 GB) filled the GPU working set. Command buffers then failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory` and the game fell to 0.15 fps. Leaving out the 2 finest mip levels of large sampled textures, and making the texture heaps smaller (16 MiB) so they empty out, brought it to the figures above.
@@ -19,9 +19,9 @@ How the 24 GB result came about: the world's textures grew from 0.2 to 7.9 GB wi
 What is not yet known or not yet working:
 
 - **Only one 24 GB run of about 8 minutes is measured.** Long sessions, the boat mission and free roam are untested.
-- **Boat and vehicles:** in the boat mission the boat does not move or its engine breaks. Cause not found; a dropped-copy log (`metal: a texture copy was dropped`) was added to look for it.
+- **Boat:** the boat floats on the water since the water's height textures are written back into the game's memory (`VICTORY_TEXTURE_BACK`, set by `play-main-mac.sh`). Other vehicles are untested. One 256x256 R32_FLOAT water texture is still refused (an XOR layout we cannot tile).
 - **Texture sharpness:** with mip levels left out, textures are less sharp. `VICTORY_METAL_TEX_MIP_DROP=1` or `0` brings it back, at the cost of memory.
-- **This branch is compile-checked after merging the native Metal backend into the main line.** The figures above come from the backend before that merge.
+- **The first start after a build is slow** (about 1.7 fps) while every shader is translated again; the cache is warm after a few minutes.
 - Three mesh pipelines are about 1 to 2 KB over Metal's 32 KiB mesh output limit; their draws may be dropped.
 - Ray tracing is off by default.
 

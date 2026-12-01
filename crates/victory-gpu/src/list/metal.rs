@@ -2486,6 +2486,14 @@ fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32
     let (mips, layers) = (t.mips.max(1), if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) });
     let (level, slice, plane) = (index % mips, index / mips % layers, index / mips / layers);
     // A level the texture leaves out (`MetalTexture::drop`) cannot be copied.
+    if plane == 0 && level < t.drop {
+        crate::metal::texture::keep_all_mips(&t);
+        static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 || n % 1024 == 0 {
+            tracing::warn!(n, level, drop = t.drop, width = t.width, height = t.height, format = desc.format, "metal: a copy names a mip level that MIP_DROP left out");
+        }
+    }
     (plane == 0 && level >= t.drop).then_some((t.clone(), level - t.drop, slice, desc.format))
 }
 
