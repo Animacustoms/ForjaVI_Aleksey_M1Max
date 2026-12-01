@@ -79,6 +79,8 @@ tools/macos/play-main-mac.sh "<executable>" --console series-s
 
 `VICTORY_METAL_GPU_TIMES=1` takes GPU timestamps at the start and end of every compute and render encoder. Every 5 s it prints the GPU time per kind, with the encoder, dispatch and draw counts, and the five longest encoders (dispatches or draws, the first dispatch's groups and threads, a pass's size). It makes a counter sample buffer for every submission, so leave it off in measured runs.
 
+`VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh, which lifts the cap at the display's rate (tearing is possible). Off by default; it does nothing for a frame the GPU or the game's own limiter holds back.
+
 ## Memory switches (native Metal)
 
 | Switch | Effect |

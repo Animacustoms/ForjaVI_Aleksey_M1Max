@@ -331,6 +331,10 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                // `VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
+                // lifting the cap at the display rate (tearing possible). Default: on, as before.
+                const char *ds = getenv("VICTORY_METAL_DISPLAY_SYNC");
+                if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
             });
         }
         CGSize size = fit_layer();
