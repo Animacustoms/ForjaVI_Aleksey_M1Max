@@ -77,6 +77,8 @@ tools/macos/play-main-mac.sh "<executable>" --console series-s
 
 `VICTORY_METAL_FPS_OVERLAY=0` hides the fps pill; `VICTORY_METAL_NO_CACHE=1` bypasses the shader cache on disk (`VICTORY_METAL_CACHE` moves it). The first start is slow while shaders are translated and cached.
 
+`VICTORY_METAL_GPU_TIMES=1` takes GPU timestamps at the start and end of every compute and render encoder. Every 5 s it prints the GPU time per kind, with the encoder, dispatch and draw counts, and the five longest encoders (dispatches or draws, the first dispatch's groups and threads, a pass's size). It makes a counter sample buffer for every submission, so leave it off in measured runs.
+
 ## Memory switches (native Metal)
 
 | Switch | Effect |

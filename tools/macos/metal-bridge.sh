@@ -2112,6 +2112,74 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad; };
+static id<MTLCounterSet> gt_set;
+// VICTORY_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
+// compute and render encoder, summed per kind and printed every 5 s with the
+// five longest encoders (their dispatch or draw count, the first dispatch's
+// groups and threads, a pass's size). For finding what the GPU time is spent
+// on; off by default (a counter sample buffer is made for every submission).
+#define GT_MAX 1024
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; };
+static int gt_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = 0;
+        if (getenv("VICTORY_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            for (id<MTLCounterSet> cs in device.counterSets)
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
+        }
+        fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES unset or not supported)");
+    }
+    return on;
+}
+static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+    int clock_set; u64 cpu0, gpu0; double ns_per_tick;
+    double ms[2]; u64 enc[2], calls[2], submits, last_ns;
+    double top_ms[5]; struct gt_rec top[5];
+} gt;
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+{
+    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
+    if (!data || data.length < 16 * (NSUInteger)n) return;
+    const uint64_t *t = data.bytes;
+    MTLTimestamp cpu = 0, gpu = 0;
+    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    os_unfair_lock_lock(&gt_lock);
+    if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
+    else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
+    if (gt.ns_per_tick > 0) {
+        for (int i = 0; i < n; i++) {
+            uint64_t a = t[2 * i], b = t[2 * i + 1];
+            if (a == ~0ull || b == ~0ull || b < a) continue;
+            double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            int k = rec[i].kind;
+            gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            int worst = 0;
+            for (int j = 1; j < 5; j++) if (gt.top_ms[j] < gt.top_ms[worst]) worst = j;
+            if (ms > gt.top_ms[worst]) { gt.top_ms[worst] = ms; gt.top[worst] = rec[i]; }
+        }
+    }
+    gt.submits++;
+    u64 now = now_ns();
+    if (now - gt.last_ns > 5000000000ull) {
+        if (gt.last_ns) {
+            fprintf(stderr, "victory_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws)\n",
+                    gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1]);
+            for (int j = 0; j < 5; j++) {
+                const struct gt_rec *r = &gt.top[j];
+                if (gt.top_ms[j] <= 0) continue;
+                if (r->kind == 0) fprintf(stderr, "victory_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz);
+                else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
+            }
+        }
+        memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
+        memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
+    }
+    os_unfair_lock_unlock(&gt_lock);
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -2121,6 +2189,17 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        id<MTLCounterSampleBuffer> gt_sb = nil;
+        struct gt_rec gt_rec[GT_MAX];
+        int gt_n = 0;
+        struct gt_rec *gt_cur = NULL;
+        if (gt_enabled()) {
+            MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
+            sd.counterSet = gt_set;
+            sd.storageMode = MTLStorageModeShared;
+            sd.sampleCount = 2 * GT_MAX;
+            gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
+        }
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
@@ -2153,7 +2232,18 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
-            compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+            if (gt_sb && gt_n < GT_MAX) { \
+                MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
+                cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                cpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
+                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
+                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
+                compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); \
+            } else { \
+                gt_cur = NULL; \
+                compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+            } \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; \
@@ -2255,6 +2345,9 @@ static NTSTATUS submit(void *p)
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            if (gt_cur && gt_cur->kind == 1 && render
+                && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
+                gt_cur->calls++;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -2390,6 +2483,10 @@ static NTSTATUS submit(void *p)
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
                 COMPUTE
+                if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
+                    gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7];
+                    gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
+                }
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
@@ -2617,6 +2714,15 @@ static NTSTATUS submit(void *p)
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
+                if (gt_sb && gt_n < GT_MAX) {
+                    pass.sampleBufferAttachments[0].sampleBuffer = gt_sb;
+                    pass.sampleBufferAttachments[0].startOfVertexSampleIndex = 2 * gt_n;
+                    pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
+                    gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
+                    gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
+                } else {
+                    gt_cur = NULL;
+                }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
@@ -2990,10 +3096,17 @@ static NTSTATUS submit(void *p)
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         [commands encodeSignalEvent:event value:serial];
+        struct gt_rec *gt_copy = NULL;
+        if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
+        int gt_count = gt_n;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
+            if (gt_copy) {
+                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
+                free(gt_copy);
+            }
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
