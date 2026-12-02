@@ -69,6 +69,13 @@ static id<MTLFence> fence;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
+// VICTORY_METAL_RESIDENCY_BATCH=1: released allocations leave the residency set in batches (at most
+// twice a second, kept alive until then) instead of each forcing a commit of the whole set at the next
+// submit, and a commit asks for residency at once rather than at the GPU's first use.
+static NSMutableArray *res_pending_remove;
+static u64 res_last_flush;
+static _Atomic u64 res_commits, res_commit_ns;
+static int res_batch(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_BATCH"); on = v && strcmp(v, "1") == 0; } return on; }
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
 static NSString *ir_cache_dir;
 static NSString *archive_path;
@@ -1170,8 +1177,13 @@ static NTSTATUS release_handle(void *p)
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
         if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:object];
-            residency_dirty = 1;
+            if (res_batch()) {
+                if (!res_pending_remove) res_pending_remove = [NSMutableArray new];
+                [res_pending_remove addObject:object];
+            } else {
+                [residency removeAllocation:object];
+                residency_dirty = 1;
+            }
             os_unfair_lock_unlock(&residency_lock);
         }
         if (!from_heap) {
@@ -3649,9 +3661,19 @@ static NTSTATUS submit(void *p)
             return 0;
         }
         os_unfair_lock_lock(&residency_lock);
+        if (res_batch() && res_pending_remove.count && now_ns() - res_last_flush > 500000000ull) {
+            for (id o in res_pending_remove) [residency removeAllocation:o];
+            [res_pending_remove removeAllObjects];
+            res_last_flush = now_ns();
+            residency_dirty = 1;
+        }
         if (residency_dirty) {
+            u64 rc0 = now_ns();
             [residency commit];
+            if (res_batch()) [residency requestResidency];
             residency_dirty = 0;
+            atomic_fetch_add(&res_commits, 1);
+            atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
         }
         os_unfair_lock_unlock(&residency_lock);
         u64 serial = ++last_serial;
@@ -4096,7 +4118,7 @@ static void ct_note(int i, u64 ns)
     u64 now = now_ns(), last = atomic_load(&ct_last);
     if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
-    char line[512]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
+    char line[1024]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
     for (int k = 0; k < CT_N; k++) {
         u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
@@ -4112,6 +4134,8 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
+    n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms)",
+                  atomic_exchange(&res_commits, 0), atomic_exchange(&res_commit_ns, 0) / 1000000);
     fprintf(stderr, "%s\n", line);
 }
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { if (!ct_on()) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); ct_note(i, now_ns() - t); return r; }
