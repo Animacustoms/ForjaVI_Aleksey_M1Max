@@ -23,7 +23,7 @@ dll="$out/x86_64-windows/victory_metal.dll"
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
-    -x objective-c - -framework Metal -framework QuartzCore -framework Foundation <<'OBJC'
+    -x objective-c - -framework Metal -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics <<'OBJC'
 // The unix side of VIctory's Metal backend. Wine calls these entries from
 // victory.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -37,8 +37,11 @@ dll="$out/x86_64-windows/victory_metal.dll"
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <ImageIO/ImageIO.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <math.h>
+#include <stdlib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
@@ -388,6 +391,8 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                // VICTORY_METAL_SHOT reads the drawable back.
+                if (getenv("VICTORY_METAL_SHOT")) layer.framebufferOnly = NO;
                 // `VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("VICTORY_METAL_DISPLAY_SYNC");
@@ -631,6 +636,119 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+
+// Diagnostics, off unless VICTORY_METAL_SHOT=<macOS folder> is set: when the
+// file <folder>/go exists, the next frame's large render targets (in pass
+// order), the presented plane, the overlay plane and the window's picture
+// are written as PNGs into the folder, each with a log line (size, format,
+// RGB min/max/mean, and whether the plane was a render target that frame).
+static const char *shot_dir(void) { static const char *d; static int once; if (!once) { d = getenv("VICTORY_METAL_SHOT"); once = 1; } return d; }
+static _Atomic int shot_state; // 0 idle, 1 recording passes, 2 dump at this present
+static NSMutableArray<id<MTLTexture>> *shot_rts;
+static os_unfair_lock shot_lock = OS_UNFAIR_LOCK_INIT;
+static u64 shot_frame;
+
+static void shot_note_pass(MTLRenderPassDescriptor *pass)
+{
+    if (atomic_load(&shot_state) != 1) return;
+    os_unfair_lock_lock(&shot_lock);
+    for (int i = 0; i < 8; i++) {
+        id<MTLTexture> t = pass.colorAttachments[i].texture;
+        if (t && t.width >= 640 && shot_rts.count < 32 && ![shot_rts containsObject:t]) [shot_rts addObject:t];
+    }
+    os_unfair_lock_unlock(&shot_lock);
+}
+
+static float shot_half(uint16_t h)
+{
+    uint32_t e = h >> 10 & 31, m = h & 1023; float v;
+    if (e == 0) v = ldexpf((float)m, -24); else if (e == 31) v = m ? NAN : INFINITY; else v = ldexpf((float)(m | 1024), (int)e - 25);
+    return h & 0x8000 ? -v : v;
+}
+static float shot_f11(uint32_t x, int mb) { uint32_t e = x >> mb & 31, m = x & ((1u << mb) - 1); return e == 0 ? ldexpf((float)m, -14 - mb) : ldexpf((float)(m | (1u << mb)), (int)e - 15 - mb); }
+
+// Bytes per texel of the formats it can write; 0 for the rest.
+static int shot_bpp(MTLPixelFormat f)
+{
+    switch (f) {
+    case MTLPixelFormatR8Unorm: return 1;
+    case MTLPixelFormatR16Float: return 2;
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatR32Float: case MTLPixelFormatRG16Float: return 4;
+    case MTLPixelFormatRGBA16Float: return 8;
+    case MTLPixelFormatRGBA32Float: return 16;
+    default: return 0;
+    }
+}
+
+static void shot_texel(MTLPixelFormat f, const uint8_t *p, float c[4])
+{
+    uint32_t w = 0; if (shot_bpp(f) == 4) memcpy(&w, p, 4);
+    const uint16_t *h = (const uint16_t *)p; const float *fl = (const float *)p;
+    c[0] = c[1] = c[2] = 0; c[3] = 1;
+    switch (f) {
+    case MTLPixelFormatR8Unorm: c[0] = c[1] = c[2] = p[0] / 255.f; break;
+    case MTLPixelFormatR16Float: c[0] = c[1] = c[2] = shot_half(h[0]); break;
+    case MTLPixelFormatR32Float: c[0] = c[1] = c[2] = fl[0]; break;
+    case MTLPixelFormatRG16Float: c[0] = shot_half(h[0]); c[1] = shot_half(h[1]); break;
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: for (int i = 0; i < 4; i++) c[i] = p[i] / 255.f; break;
+    case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: c[0] = p[2] / 255.f; c[1] = p[1] / 255.f; c[2] = p[0] / 255.f; c[3] = p[3] / 255.f; break;
+    case MTLPixelFormatRGB10A2Unorm: c[0] = (w & 1023) / 1023.f; c[1] = (w >> 10 & 1023) / 1023.f; c[2] = (w >> 20 & 1023) / 1023.f; c[3] = (w >> 30) / 3.f; break;
+    case MTLPixelFormatBGR10A2Unorm: c[2] = (w & 1023) / 1023.f; c[1] = (w >> 10 & 1023) / 1023.f; c[0] = (w >> 20 & 1023) / 1023.f; c[3] = (w >> 30) / 3.f; break;
+    case MTLPixelFormatRG11B10Float: c[0] = shot_f11(w & 2047, 6); c[1] = shot_f11(w >> 11 & 2047, 6); c[2] = shot_f11(w >> 22, 5); break;
+    case MTLPixelFormatRGBA16Float: for (int i = 0; i < 4; i++) c[i] = shot_half(h[i]); break;
+    case MTLPixelFormatRGBA32Float: for (int i = 0; i < 4; i++) c[i] = fl[i]; break;
+    default: break;
+    }
+}
+
+struct shot_item { char name[64]; id<MTLTexture> tex; id<MTLBuffer> buf; u64 row; };
+
+// Encodes the copy of level 0, slice 0 of `t` into a shared buffer; NO if its format is not handled.
+static BOOL shot_copy(id<MTLBlitCommandEncoder> blit, id<MTLTexture> t, struct shot_item *it)
+{
+    int bpp = shot_bpp(t.pixelFormat);
+    if (!bpp || t.sampleCount > 1 || t.textureType == MTLTextureType3D) {
+        fprintf(stderr, "victory_metal: shot %s: %lux%lu format %lu type %lu samples %lu not written\n", it->name,
+                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long)t.textureType, (unsigned long)t.sampleCount);
+        return NO;
+    }
+    it->row = (u64)t.width * bpp;
+    it->buf = [device newBufferWithLength:it->row * t.height options:MTLResourceStorageModeShared];
+    if (!it->buf) return NO;
+    it->tex = t;
+    [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
+                 toBuffer:it->buf destinationOffset:0 destinationBytesPerRow:it->row destinationBytesPerImage:it->row * t.height];
+    return YES;
+}
+
+static void shot_write(const struct shot_item *it, const char *note)
+{
+    id<MTLTexture> t = it->tex; size_t w = t.width, h = t.height; int bpp = shot_bpp(t.pixelFormat);
+    uint8_t *rgba = malloc(w * h * 4); const uint8_t *src = it->buf.contents;
+    float mn[3] = {INFINITY, INFINITY, INFINITY}, mx[3] = {-INFINITY, -INFINITY, -INFINITY}; double sum[3] = {0}, asum = 0;
+    for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) {
+        float c[4]; shot_texel(t.pixelFormat, src + y * it->row + x * bpp, c);
+        for (int k = 0; k < 3; k++) { if (c[k] < mn[k]) mn[k] = c[k]; if (c[k] > mx[k]) mx[k] = c[k]; sum[k] += c[k]; }
+        asum += c[3];
+        uint8_t *d = rgba + (y * w + x) * 4;
+        for (int k = 0; k < 3; k++) { float v = c[k] != c[k] ? 0 : c[k] < 0 ? 0 : c[k] > 1 ? 1 : c[k]; d[k] = (uint8_t)(v * 255.f + .5f); }
+        d[3] = 255; // alpha shown opaque; its mean is logged
+    }
+    double n = (double)(w * h);
+    fprintf(stderr, "victory_metal: shot frame %llu %s: %zux%zu format %lu%s rgb min %.3g %.3g %.3g max %.3g %.3g %.3g mean %.3g %.3g %.3g alpha mean %.3g\n",
+            shot_frame, it->name, w, h, (unsigned long)t.pixelFormat, note, mn[0], mn[1], mn[2], mx[0], mx[1], mx[2], sum[0] / n, sum[1] / n, sum[2] / n, asum / n);
+    char path[1024]; snprintf(path, sizeof path, "%s/frame%llu-%s.png", shot_dir(), shot_frame, it->name);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+    CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    CGImageDestinationRef dst = url && img ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
+    if (dst) { CGImageDestinationAddImage(dst, img, NULL); if (!CGImageDestinationFinalize(dst)) fprintf(stderr, "victory_metal: shot: %s not written\n", path); CFRelease(dst); }
+    else fprintf(stderr, "victory_metal: shot: cannot write %s\n", path);
+    if (url) CFRelease(url); if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); CGColorSpaceRelease(cs); free(rgba);
+}
+
 static NTSTATUS present(void *p)
 {
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -667,6 +785,30 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
+        struct shot_item shots[40]; int nshots = 0; BOOL shooting = NO;
+        if (shot_dir()) {
+            int st = atomic_load(&shot_state);
+            if (st == 0) {
+                char go[1024]; snprintf(go, sizeof go, "%s/go", shot_dir());
+                if (access(go, F_OK) == 0) { unlink(go); os_unfair_lock_lock(&shot_lock); shot_rts = [NSMutableArray new]; os_unfair_lock_unlock(&shot_lock); atomic_store(&shot_state, 1); }
+            } else if (st == 1) {
+                shooting = YES; shot_frame = a->frame;
+                id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                [blit waitForFence:fence];
+                os_unfair_lock_lock(&shot_lock); NSArray<id<MTLTexture>> *rts = [shot_rts copy]; atomic_store(&shot_state, 2); os_unfair_lock_unlock(&shot_lock);
+                for (NSUInteger i = 0; i < rts.count && nshots < 36; i++) { snprintf(shots[nshots].name, 64, "rt%02lu", (unsigned long)i); if (shot_copy(blit, rts[i], &shots[nshots])) nshots++; }
+                if (a->texture) { snprintf(shots[nshots].name, 64, "plane"); if (shot_copy(blit, OBJ(a->texture), &shots[nshots])) nshots++; }
+                else fprintf(stderr, "victory_metal: shot frame %llu: no plane texture (the window shows the clear colour)\n", a->frame);
+                if (a->overlay) { snprintf(shots[nshots].name, 64, "overlay"); if (shot_copy(blit, OBJ(a->overlay), &shots[nshots])) nshots++; }
+                id<MTLTexture> pt = a->texture ? OBJ(a->texture) : nil, base = pt.parentTexture ?: pt;
+                BOOL was_rt = NO; for (id<MTLTexture> r in rts) if (r == pt || (r.parentTexture ?: r) == base) was_rt = YES;
+                fprintf(stderr, "victory_metal: shot frame %llu: %lu render targets >= 640 wide this frame; the plane (%p, base %p, %lux%lu, usage %lu) %s one of them\n",
+                        a->frame, (unsigned long)rts.count, (__bridge void *)pt, (__bridge void *)base, (unsigned long)pt.width, (unsigned long)pt.height,
+                        (unsigned long)pt.usage, was_rt ? "was" : "was NOT");
+                [blit endEncoding];
+            }
+        }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
@@ -699,15 +841,96 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
+        if (shooting) {
+            id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+            snprintf(shots[nshots].name, 64, "window"); if (shot_copy(blit, target, &shots[nshots])) nshots++;
+            [blit endEncoding];
+        }
         [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
+        if (shooting) {
+            [commands waitUntilCompleted];
+            for (int i = 0; i < nshots; i++) shot_write(&shots[i], "");
+            for (int i = 0; i < nshots; i++) { shots[i].tex = nil; shots[i].buf = nil; }
+            fprintf(stderr, "victory_metal: shot frame %llu: %d images in %s\n", a->frame, nshots, shot_dir());
+            atomic_store(&shot_state, 0);
+        }
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
         a->ok = 1;
     }
     return 0;
+}
+
+// Diagnostics, off unless VICTORY_METAL_WRAP_CHECK=1: right before Metal wraps a range, the
+// bytes in it that are not writable (the GPU's writes there are dropped with no error on an
+// M2 Pro, measured: only the protection at wrap time counts), by kind, and the lifts that failed.
+static _Atomic u64 wc_protect_failed, wc_wraps, wc_bad, wc_ro, wc_ro_fixed_max, wc_none, wc_hole;
+static int wrap_check_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_WRAP_CHECK"); on = v && strcmp(v, "1") == 0; } return on; }
+static void wrap_check(u64 va, u64 len)
+{
+    mach_vm_address_t cur = va, end = va + len;
+    u64 ro = 0, ro_max = 0, none = 0, hole = 0;
+    natural_t depth = 0;
+    while (cur < end) {
+        mach_vm_address_t reg_addr = cur;
+        mach_vm_size_t reg_size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS || reg_size == 0) { hole += end - cur; break; }
+        if (info.is_submap) { depth++; continue; }
+        if (reg_addr >= end) { hole += end - cur; break; }
+        if (reg_addr > cur) { hole += reg_addr - cur; cur = reg_addr; }
+        mach_vm_address_t seg_end = reg_addr + reg_size < end ? reg_addr + reg_size : end;
+        u64 n = seg_end - cur;
+        if (!(info.protection & VM_PROT_READ)) none += n;
+        else if (!(info.protection & VM_PROT_WRITE)) { if (info.max_protection & VM_PROT_WRITE) ro += n; else ro_max += n; }
+        cur = seg_end;
+        depth = 0;
+    }
+    u64 w = atomic_fetch_add(&wc_wraps, 1) + 1;
+    if (ro | ro_max | none | hole) {
+        u64 k = atomic_fetch_add(&wc_bad, 1);
+        atomic_fetch_add(&wc_ro, ro); atomic_fetch_add(&wc_ro_fixed_max, ro_max); atomic_fetch_add(&wc_none, none); atomic_fetch_add(&wc_hole, hole);
+        if (k < 20) fprintf(stderr, "victory_metal: wrap check: [%#llx, +%#llx) not all writable: read-only %llu B (max read-only %llu B), no access %llu B, unmapped %llu B\n",
+                            va, len, ro, ro_max, none, hole);
+    }
+    if ((w & 4095) == 0)
+        fprintf(stderr, "victory_metal: wrap check: %llu wraps, %llu not all writable; read-only %llu MiB (max read-only %llu MiB), no access %llu MiB, unmapped %llu MiB; failed lifts %llu\n",
+                w, atomic_load(&wc_bad), atomic_load(&wc_ro) >> 20, atomic_load(&wc_ro_fixed_max) >> 20, atomic_load(&wc_none) >> 20, atomic_load(&wc_hole) >> 20, atomic_load(&wc_protect_failed));
+}
+
+// VICTORY_METAL_WRITABLE_ALIAS=1 (off by default): Metal maps no-copy memory for the GPU with
+// the protection it has when wrapped, and drops GPU writes to pages read-only then with no
+// error (an M2 Pro, measured). Lifting the title's own pages (the default path below) races
+// with the guards and Wine's write watch, which protect them again (seen: a few wraps a
+// thousand left partly read-only) and turns those guards off for the pages it lifts. So the
+// range is mapped a second time (mach_vm_remap, copy = FALSE: the same pages both ways), the
+// alias made read and write, and Metal wraps the alias; the title's address keeps its
+// protection. The alias goes with the buffer (its deallocator), which the PE side releases
+// only frames after the GPU's last use. Ported from upstream's victory-d3d12 alias.rs
+// (1407de0c, e7f5a3c7). 0 where no alias can be made: the range is wrapped as before.
+static int writable_alias_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_WRITABLE_ALIAS"); on = v && strcmp(v, "1") == 0; } return on; }
+static u64 writable_alias(u64 va, u64 len)
+{
+    static _Atomic u64 failed;
+    kern_return_t kr = KERN_INVALID_ARGUMENT;
+    mach_vm_address_t at = 0;
+    if (!((va | len) & (vm_page_size - 1))) {
+        vm_prot_t cur, max;
+        kr = mach_vm_remap(mach_task_self(), &at, len, 0, VM_FLAGS_ANYWHERE, mach_task_self(), va, FALSE, &cur, &max, VM_INHERIT_NONE);
+        if (kr == KERN_SUCCESS) {
+            kr = mach_vm_protect(mach_task_self(), at, len, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+            if (kr != KERN_SUCCESS) { mach_vm_deallocate(mach_task_self(), at, len); at = 0; }
+        } else {
+            at = 0;
+        }
+    }
+    if (!at && atomic_fetch_add(&failed, 1) < 8)
+        fprintf(stderr, "victory_metal: no writable alias for [%#llx, +%#llx) (kern_return %d): wrapped as before\n", va, len, kr);
+    return at;
 }
 
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
@@ -724,8 +947,10 @@ static NTSTATUS wrap(void *p)
         // VM_PROT_READ pages read-only in the GPU MMU, so a GPU write there
         // faults. Lift any writable-max read-only Mach subregions before
         // wrapping so every page receives a read-write GPU mapping.
+        // VICTORY_METAL_WRITABLE_ALIAS=1: wrap a read-write alias of the range instead (see writable_alias).
+        u64 at = writable_alias_on() ? writable_alias(a->va, a->len) : 0;
         mach_vm_address_t cur = (mach_vm_address_t)a->va;
-        mach_vm_address_t end = cur + (mach_vm_address_t)a->len;
+        mach_vm_address_t end = at ? cur : cur + (mach_vm_address_t)a->len;
         natural_t depth = 0;
         while (cur < end) {
             mach_vm_address_t reg_addr = cur;
@@ -746,15 +971,18 @@ static NTSTATUS wrap(void *p)
             if (seg_end <= cur) break;
             if ((info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_WRITE)
                 && (info.max_protection & VM_PROT_WRITE)) {
-                mach_vm_protect(mach_task_self(), seg_start, seg_end - seg_start, FALSE,
-                                info.protection | VM_PROT_WRITE);
+                if (mach_vm_protect(mach_task_self(), seg_start, seg_end - seg_start, FALSE,
+                                    info.protection | VM_PROT_WRITE) != KERN_SUCCESS)
+                    atomic_fetch_add(&wc_protect_failed, 1);
             }
             cur = seg_end;
             depth = 0;
         }
-        id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
+        if (wrap_check_on()) wrap_check(at ? at : a->va, a->len);
+        id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)(at ? at : a->va) length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
-                                                deallocator:nil];
+                                                deallocator:at ? ^(void *ptr, NSUInteger n) { mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)ptr, n); } : nil];
+        if (!b && at) mach_vm_deallocate(mach_task_self(), at, a->len);
         if (!b) {
             static _Atomic u64 refused;
             if (atomic_fetch_add(&refused, 1) < 4) say_memory("a refused wrap");
@@ -2898,6 +3126,7 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                if (shot_dir()) shot_note_pass(pass);
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 pass_w = o[48];
