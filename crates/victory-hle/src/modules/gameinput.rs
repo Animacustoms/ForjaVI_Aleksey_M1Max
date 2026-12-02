@@ -88,25 +88,39 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
-/// lists it under Controls.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+/// The keyboard's stand-in gamepad (virtual key, button), laid out like a
+/// PC Grand Theft Auto over the console title's default pad scheme;
+/// `docs/macos.md` lists it under Controls.
+/// Sticks: W/A/S/D left, I/J/K/L and the mouse right; the mouse buttons are
+/// the triggers ([`Source::mouse`]); V toggles driving, where W/S are the
+/// triggers.
+const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
+    (b'P', MENU),
+    (b'M', VIEW), // map
     (0x0D, A),    // Enter
+    (0x20, A),    // Space: jump, climb; handbrake
     (0x08, B),    // Backspace
+    (0xA2, B),    // left Ctrl: crouch
+    (b'R', X),    // melee
     (b'X', X),
+    (b'E', Y), // interact, enter and leave vehicles
+    (b'F', Y),
     (b'Y', Y),
-    (0x26, UP), // arrows
+    (0x26, UP), // arrows: phone and the rest of the d-pad
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
+    (0x09, LEFT_SHOULDER), // Tab: weapon wheel
+    (b'Q', RIGHT_SHOULDER), // cover
+    (0xA0, LEFT_STICK),    // left Shift: sprint; horn
+    (b'C', RIGHT_STICK),   // look behind
     (b'H', RIGHT_STICK),
+    (0x04, RIGHT_STICK), // middle mouse button (when the host reports it as a key)
 ];
+
+/// The key that toggles driving (W/S as accelerator and brake).
+const DRIVE_KEY: u8 = b'V';
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -146,9 +160,14 @@ trait Source: Send {
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse as part of the keyboard's stand-in pad: right stick and
+    /// triggers; nothing while the title's window lacks focus.
+    fn mouse(&mut self) -> PadState {
+        PadState::default()
+    }
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], driving: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -156,22 +175,28 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    // Driving, as most PC driving games have it: Shift the handbrake (drifts),
+    // F the horn; E still gets in and out.
+    let driving_key = |vk: u8, bit: u32| match (driving, vk) {
+        (true, 0xA0) => A,
+        (true, b'F') => LEFT_STICK,
+        _ => bit,
+    };
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+            .fold(0, |all, &(vk, bit)| all | driving_key(vk, bit)),
+        left_trigger: if driving { on(b'S') } else { 0.0 },
+        right_trigger: if driving { on(b'W') } else { 0.0 },
         left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
+        left_y: if driving { 0.0 } else { on(b'W') - on(b'S') },
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
 }
 
-/// Combines `extra` (from `VICTORY_KEYS`) onto `base` (a physical host pad).
-#[cfg(any(test, feature = "diagnostics"))]
+/// Combines `extra` (from `VICTORY_KEYS`, or the mouse) onto `base`.
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -191,7 +216,7 @@ fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
     }
-    let extra = fallback(scripted);
+    let extra = fallback(scripted, false);
     if let Some(pad) = pads.iter_mut().flatten().next() {
         *pad = merge_pad(*pad, extra);
     }
@@ -394,6 +419,12 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
+    /// The mouse's part of the stand-in pad, from the last read.
+    mouse: PadState,
+    /// Driving (W/S as triggers), toggled by [`DRIVE_KEY`]; and whether
+    /// that key was down at the last poll.
+    driving: bool,
+    drive_key: bool,
 }
 
 pub struct Hub {
@@ -439,6 +470,9 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
+                mouse: PadState::default(),
+                driving: false,
+                drive_key: false,
             }),
             returned: Condvar::new(),
         }));
@@ -472,18 +506,19 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            (pads, source.keys(), scripted, source.mouse())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+        let mut state = self.state();
+        state.mouse = mouse;
+        let events = state.poll(&self.devices, self.one_pad, pads, keys, &scripted);
+        drop(state);
         self.deliver(events);
     }
 
@@ -558,11 +593,11 @@ impl State {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        let base = self.keyboard_pad(&keys);
         let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
-                return merge_pad(base, fallback(scripted));
+                return merge_pad(base, fallback(scripted, false));
             }
             base
         });
@@ -576,6 +611,18 @@ impl State {
         );
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// The keyboard's stand-in pad with the mouse on it; a press of
+    /// [`DRIVE_KEY`] toggles driving.
+    fn keyboard_pad(&mut self, keys: &[KeyState]) -> PadState {
+        let down = keys.iter().any(|k| k.virtual_key == DRIVE_KEY);
+        if down && !self.drive_key {
+            self.driving = !self.driving;
+            tracing::info!(driving = self.driving, "keyboard: driving toggled (W/S as accelerator and brake)");
+        }
+        self.drive_key = down;
+        merge_pad(fallback(keys, self.driving), self.mouse)
     }
 
     /// macOS port: [`State::poll`] with `VICTORY_ONE_PAD` (gameinput_mac.rs):
@@ -594,12 +641,12 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
+        let base = self.keyboard_pad(&keys);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
         } else {
-            merge_pad(base, fallback(scripted))
+            merge_pad(base, fallback(scripted, false))
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = scripted;
@@ -1272,8 +1319,12 @@ mod host {
         XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
         XInputSetState,
     };
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        CallNextHookEx, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, MSG, MSLLHOOKSTRUCT, SetCursorPos, SetWindowsHookExW,
+        WH_MOUSE_LL, WM_MOUSEWHEEL,
     };
 
     use super::*;
@@ -1324,6 +1375,8 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `VICTORY_PAD_REARM`.
         rearm: super::mac::PadRearm,
+        /// macOS port: the mouse on the keyboard's stand-in pad.
+        mouse: Mouse,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1401,6 +1454,10 @@ mod host {
             {
                 Vec::new()
             }
+        }
+
+        fn mouse(&mut self) -> PadState {
+            self.mouse.read()
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1486,6 +1543,163 @@ mod host {
             }
         }
         down
+    }
+
+    /// macOS port: the mouse as the right stick and triggers (`VICTORY_MOUSE=0`
+    /// leaves it out; `VICTORY_MOUSE_SENS`, 1 by default, scales the look).
+    /// While the title's window has focus the cursor is held at the window's
+    /// middle: each read takes how far it moved since, as a speed smoothed
+    /// over [`Mouse::SMOOTH`], so a frame of a slow title still sees a turn
+    /// made between two of its reads.
+    #[derive(Default)]
+    struct Mouse {
+        /// Speed in pixels a second, x right and y up.
+        speed: (f32, f32),
+        last: Option<Instant>,
+        /// Weapon swaps the wheel asked for and not yet pressed, and the
+        /// press under way: Y held until the first instant, then released
+        /// until the second.
+        swaps: u32,
+        press: Option<(Instant, Instant)>,
+    }
+
+    /// Wheel notches turned, from the low-level mouse hook ([`wheel_hook`]).
+    static WHEEL: AtomicU32 = AtomicU32::new(0);
+
+    /// A thread with a low-level mouse hook that counts wheel notches: the
+    /// wheel has no key state to ask for.
+    fn wheel_hook() {
+        unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
+            if code >= 0 && w == WM_MOUSEWHEEL as usize && l != 0 {
+                // SAFETY: for WM_MOUSEWHEEL the hook gets an MSLLHOOKSTRUCT.
+                let data = unsafe { (*(l as *const MSLLHOOKSTRUCT)).mouseData };
+                let notches = ((data >> 16) as u16 as i16).unsigned_abs() / 120;
+                if focused() {
+                    WHEEL.fetch_add(u32::from(notches.max(1)), Ordering::Relaxed);
+                }
+            }
+            // SAFETY: passes the event on unchanged.
+            unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
+        }
+        let spawned = std::thread::Builder::new().name("victory-mouse-wheel".into()).spawn(|| {
+            // SAFETY: a hook procedure of this module; the thread pumps
+            // messages for it until the process ends.
+            unsafe {
+                if SetWindowsHookExW(WH_MOUSE_LL, Some(hook), std::ptr::null_mut(), 0).is_null() {
+                    tracing::warn!("mouse: no low-level hook, so no wheel");
+                    return;
+                }
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(%e, "mouse: no wheel thread");
+        }
+    }
+
+    impl Mouse {
+        /// The time constant of the speed's smoothing, in seconds.
+        const SMOOTH: f32 = 0.06;
+        /// The speed that turns the stick all the way, at sensitivity 1.
+        const FULL: f32 = 900.0;
+        /// Where on the stick the slowest motion starts: past the title's
+        /// dead zone, so a small move turns the camera at all.
+        const START: f32 = 0.18;
+
+        fn settings() -> Option<f32> {
+            static SENS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+            *SENS.get_or_init(|| {
+                if std::env::var("VICTORY_MOUSE").as_deref() == Ok("0") {
+                    return None;
+                }
+                let sens = std::env::var("VICTORY_MOUSE_SENS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .unwrap_or(1.0);
+                tracing::info!(sens, "mouse: right stick and triggers while the window has focus, the wheel swaps weapons while aiming (VICTORY_MOUSE=0 leaves it out)");
+                wheel_hook();
+                Some(sens)
+            })
+        }
+
+        fn read(&mut self) -> PadState {
+            let Some(sens) = Self::settings() else {
+                return PadState::default();
+            };
+            let window = unsafe { GetForegroundWindow() };
+            if !focused() {
+                *self = Self::default();
+                return PadState::default();
+            }
+            // SAFETY: plain queries.
+            let held = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            let aiming = held(0x02);
+            let mut pad = PadState {
+                right_trigger: if held(0x01) { 1.0 } else { 0.0 },
+                left_trigger: if aiming { 1.0 } else { 0.0 },
+                buttons: if held(0x04) { RIGHT_STICK } else { 0 },
+                ..PadState::default()
+            };
+            // The wheel: while aiming, each notch a press of Y (the title's
+            // quick weapon swap), held and then released long enough for a
+            // slow frame to see both; not aiming, Y would be "interact", so
+            // the wheel does nothing.
+            let notches = WHEEL.swap(0, Ordering::Relaxed);
+            let now = Instant::now();
+            if aiming {
+                self.swaps = (self.swaps + notches).min(3);
+            } else {
+                self.swaps = 0;
+            }
+            if let Some((up, done)) = self.press {
+                if now < up {
+                    pad.buttons |= Y;
+                } else if now >= done {
+                    self.press = None;
+                }
+            }
+            if self.press.is_none() && self.swaps > 0 {
+                self.swaps -= 1;
+                const HOLD: Duration = Duration::from_millis(250);
+                self.press = Some((now + HOLD, now + 2 * HOLD));
+                pad.buttons |= Y;
+            }
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut middle = POINT { x: 0, y: 0 };
+            let mut at = POINT { x: 0, y: 0 };
+            // SAFETY: plain queries on our own window, into locals.
+            let ok = unsafe {
+                GetClientRect(window, &mut rect) != 0 && {
+                    middle = POINT { x: (rect.right - rect.left) / 2, y: (rect.bottom - rect.top) / 2 };
+                    ClientToScreen(window, &mut middle) != 0
+                } && GetCursorPos(&mut at) != 0
+            };
+            if !ok || rect.right - rect.left < 16 {
+                return pad;
+            }
+            let (dx, dy) = ((at.x - middle.x) as f32, (middle.y - at.y) as f32);
+            if dx != 0.0 || dy != 0.0 {
+                // SAFETY: plain call.
+                unsafe { SetCursorPos(middle.x, middle.y) };
+            }
+            let Some(last) = self.last.replace(now) else {
+                // The first read with focus only centres the cursor.
+                return pad;
+            };
+            let dt = now.duration_since(last).as_secs_f32().clamp(0.001, 0.1);
+            let k = 1.0 - (-dt / Self::SMOOTH).exp();
+            self.speed.0 += (dx / dt - self.speed.0) * k;
+            self.speed.1 += (dy / dt - self.speed.1) * k;
+            let stick = |v: f32| {
+                let t = (v.abs() * sens / Self::FULL).min(1.0);
+                if t < 0.01 { 0.0 } else { (Self::START + (1.0 - Self::START) * t).copysign(v) }
+            };
+            pad.right_x = stick(self.speed.0);
+            pad.right_y = stick(self.speed.1);
+            pad
+        }
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1908,16 +2122,44 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A,
+                buttons: A | RIGHT_STICK,
                 left_y: 1.0,
                 right_x: 1.0,
-                right_trigger: 1.0,
                 ..Default::default()
             }
         );
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn the_drive_key_toggles_w_and_s_onto_the_triggers() {
+        let (hub, host) = fake();
+        let set = |keys: Vec<KeyState>| {
+            host.lock().unwrap().keys = keys;
+            hub.poll();
+        };
+        let read = || {
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let p = pad(r);
+            release(r);
+            p
+        };
+        set(vec![key(b'W')]);
+        assert_eq!(read(), PadState { left_y: 1.0, ..Default::default() });
+        // Held over several polls, the key toggles once.
+        set(vec![key(DRIVE_KEY)]);
+        set(vec![key(DRIVE_KEY)]);
+        set(vec![key(b'W'), key(b'D')]);
+        assert_eq!(read(), PadState { right_trigger: 1.0, left_x: 1.0, ..Default::default() });
+        set(vec![key(b'S')]);
+        assert_eq!(read(), PadState { left_trigger: 1.0, ..Default::default() });
+        set(vec![key(0xA0), key(b'F')]);
+        assert_eq!(read(), PadState { buttons: A | LEFT_STICK, ..Default::default() });
+        set(vec![key(DRIVE_KEY)]);
+        set(vec![key(b'S'), key(0xA0), key(b'F')]);
+        assert_eq!(read(), PadState { buttons: LEFT_STICK | Y, left_y: -1.0, ..Default::default() });
     }
 
     #[test]
@@ -2065,10 +2307,9 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: B | A,
+                buttons: B | A | RIGHT_STICK,
                 left_x: -0.5,
                 left_y: 1.0,
-                right_trigger: 1.0,
                 ..Default::default()
             }
         );
