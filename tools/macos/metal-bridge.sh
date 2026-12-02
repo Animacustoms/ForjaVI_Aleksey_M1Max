@@ -415,7 +415,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline, blend_pipeline;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -436,6 +436,11 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
     "    return float4(plane.read(at).rgb, 1);\n"
     "}\n"
+    "fragment float4 blend_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
+    "    uint2 size = uint2(a.get_width(), a.get_height());\n"
+    "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
+    "    return float4(mix(a.read(at).rgb, b.read(at).rgb, 0.5), 1);\n"
+    "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
@@ -448,7 +453,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint count, fps_chars, pad0, pad1;\n"
     "    uchar chars[32];\n"
     "};\n"
-    "constant uchar kHudGlyphs[19][7] = {\n"
+    "constant uchar kHudGlyphs[20][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -468,6 +473,7 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
     "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
     "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
+    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 19: G
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0 || gp.y >= 7) return false;\n"
@@ -475,7 +481,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= h.count || gx >= 5u) return false;\n"
     "    uchar g = h.chars[ci];\n"
-    "    if (g >= 19u) return false;\n"
+    "    if (g >= 20u) return false;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][gp.y] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
@@ -533,10 +539,13 @@ static uint8_t hud_char_code(char ch)
     case 's': return 16;
     case '-': return 17;
     case '|': return 18;
+    case 'G': return 19;
     default:  return 11;
     }
 }
 
+static int fg_on(void);
+static double fg_real_fps(void);
 static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h)
 {
     static u64 ts[64];
@@ -572,7 +581,8 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
         double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        snprintf(buf, sizeof(buf), "%4.1f FPS | %4.1f ms", f, m);
+        if (fg_on()) { snprintf(buf, sizeof(buf), "%4.1f FPS | FG %4.1f FPS", fg_real_fps() > 999.9 ? 999.9 : fg_real_fps(), f); }
+        else snprintf(buf, sizeof(buf), "%4.1f FPS | %4.1f ms", f, m);
     } else {
         snprintf(buf, sizeof(buf), "--.- FPS | --.- ms");
     }
@@ -597,9 +607,11 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->inv_target[2] = sc;
     hud->inv_target[3] = 0.0f;
 
-    if (disp_fps < 0.0 || disp_fps >= 28.0) {
+    // With FG the colour follows the game's own rate, not the shown one.
+    double col = fg_on() && disp_fps >= 0.0 ? fg_real_fps() : disp_fps;
+    if (col < 0.0 || col >= 28.0) {
         hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
-    } else if (disp_fps >= 20.0) {
+    } else if (col >= 20.0) {
         hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
     } else {
         hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
@@ -628,6 +640,10 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
     overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"blend_fragment"];
+    d.colorAttachments[0].blendingEnabled = NO;
+    blend_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.colorAttachments[0].blendingEnabled = YES;
     // Live FPS HUD overlay (drawn on top of game & UI overlay).
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
@@ -754,6 +770,134 @@ static void shot_write(const struct shot_item *it, const char *note)
     if (url) CFRelease(url); if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); CGColorSpaceRelease(cs); free(rgba);
 }
 
+// VICTORY_FRAMEGEN=1: a simple frame generator. Between two frames of the title's it
+// shows one more, the half-way mix of both, then the newer frame half a frame later.
+// Moving things ghost; it adds about half a frame of latency.
+static int fg_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN"); on = v && strcmp(v, "1") == 0; } return on; }
+// The title's thread only copies its frame (and UI plane) into a ring of three and
+// goes on; a thread of the FG's own shows the mix, waits half a frame, then the frame,
+// so waiting for the display never holds the title up.
+static id<MTLTexture> fg_ring[3], fg_oring[3];
+static int fg_ohas[3], fg_latest = -1, fg_prevslot = -1;
+static u64 fg_seq;
+static pthread_mutex_t fg_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fg_cv = PTHREAD_COND_INITIALIZER;
+static u64 fg_last;
+static double fg_dt = 0.1, fg_fps = -1.0;
+static double fg_real_fps(void) { return fg_fps; }
+static void fg_tick(void)
+{
+    u64 now = now_ns();
+    if (fg_last) { double dt = (double)(now - fg_last) * 1e-9; if (dt > 0.5) dt = 0.5; fg_dt = fg_fps < 0 ? dt : fg_dt * 0.85 + dt * 0.15; fg_fps = 1.0 / fg_dt; }
+    fg_last = now;
+}
+static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
+{
+    if (have && have.width == like.width && have.height == like.height && have.pixelFormat == like.pixelFormat) return have;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:like.pixelFormat width:like.width height:like.height mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:td];
+}
+// One picture to the window: the mix of slots `p` and `l` (p >= 0) or slot `l`, the UI and the pill over it.
+static void fg_show(int p, int l)
+{
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) return;
+        id<MTLTexture> target = drawable.texture;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pthread_mutex_lock(&submit_lock);
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+        [e waitForFence:fence beforeStages:MTLRenderStageFragment];
+        [e setRenderPipelineState:p >= 0 ? blend_pipeline : present_pipeline];
+        [e setFragmentTexture:fg_ring[p >= 0 ? p : l] atIndex:0];
+        if (p >= 0) [e setFragmentTexture:fg_ring[l] atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (fg_ohas[l] && overlay_pipeline) {
+            [e setRenderPipelineState:overlay_pipeline];
+            [e setFragmentTexture:fg_oring[l] atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        if (fps_overlay_enabled() && fps_hud_pipeline) {
+            struct fps_hud_uniform hud;
+            fill_fps_hud(&hud, (float)target.width, (float)target.height);
+            [e setRenderPipelineState:fps_hud_pipeline];
+            [e setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+            [e setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+        [e updateFence:fence afterStages:MTLRenderStageFragment];
+        [e endEncoding];
+        [commands presentDrawable:drawable];
+        [commands commit];
+        pthread_mutex_unlock(&submit_lock);
+    }
+}
+static void *fg_thread(void *unused)
+{
+    (void)unused;
+    u64 seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&fg_mu);
+        while (fg_seq == seen) pthread_cond_wait(&fg_cv, &fg_mu);
+        seen = fg_seq; int l = fg_latest, p = fg_prevslot; double dt = fg_dt;
+        pthread_mutex_unlock(&fg_mu);
+        // Above about 25 frames a second a mix adds judder, not smoothness.
+        if (p >= 0 && dt > 0.04) {
+            fg_show(p, l);
+            // Half a frame on screen, unless the next frame is already here.
+            struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
+            u64 ns = (u64)until.tv_nsec + (u64)(dt * 0.5e9);
+            until.tv_sec += (time_t)(ns / 1000000000ull); until.tv_nsec = (long)(ns % 1000000000ull);
+            pthread_mutex_lock(&fg_mu);
+            while (fg_seq == seen && pthread_cond_timedwait(&fg_cv, &fg_mu, &until) == 0) {}
+            int newer = fg_seq != seen;
+            pthread_mutex_unlock(&fg_mu);
+            if (newer) continue;
+        }
+        fg_show(-1, l);
+    }
+    return NULL;
+}
+static void fg_start(void) { pthread_t th; pthread_create(&th, NULL, fg_thread, NULL); pthread_detach(th); }
+// The title's present with VICTORY_FRAMEGEN=1: copy, hand over, return.
+static void fg_submit(struct present_args *a)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, fg_start);
+    fg_tick();
+    id<MTLTexture> cur = OBJ(a->texture), ov = a->overlay ? OBJ(a->overlay) : nil;
+    pthread_mutex_lock(&fg_mu);
+    int l = fg_latest, p = fg_prevslot;
+    pthread_mutex_unlock(&fg_mu);
+    int w = 0; while (w == l || w == p) w++;
+    pthread_mutex_lock(&submit_lock);
+    fg_ring[w] = fg_fit(fg_ring[w], cur);
+    if (ov) fg_oring[w] = fg_fit(fg_oring[w], ov);
+    fg_ohas[w] = ov != nil;
+    BOOL fresh = l >= 0 && (fg_ring[l].width != cur.width || fg_ring[l].height != cur.height || fg_ring[l].pixelFormat != cur.pixelFormat);
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+    [b waitForFence:fence];
+    [b copyFromTexture:cur toTexture:fg_ring[w]];
+    if (ov) [b copyFromTexture:ov toTexture:fg_oring[w]];
+    [b updateFence:fence];
+    [b endEncoding];
+    [commands commit];
+    pthread_mutex_unlock(&submit_lock);
+    pthread_mutex_lock(&fg_mu);
+    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_seq++;
+    pthread_cond_signal(&fg_cv);
+    pthread_mutex_unlock(&fg_mu);
+    CGSize sz = layer.drawableSize;
+    a->width = (u64)sz.width; a->height = (u64)sz.height;
+    a->ok = 1;
+}
+
 static NTSTATUS present(void *p)
 {
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -764,6 +908,12 @@ static NTSTATUS present(void *p)
         if (!layer) return 0;
         u64 start = now_ns();
         if (a->refit) fit_layer();
+        if (fg_on() && a->texture && make_present_pipeline() && blend_pipeline) {
+            fg_submit(a);
+            a->waited_ns = 0;
+            a->cpu_ns = now_ns() - start;
+            return 0;
+        }
         u64 asked = now_ns();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
