@@ -131,7 +131,7 @@ enum Kind {
 static PIPELINES: Mutex<Vec<(Weak<Pending>, Kind)>> = Mutex::new(Vec::new());
 
 /// The builder created pipeline `p`: it counts towards [`runs`], and is
-/// made at once (no frame's wait budget holds it back). `exact`: it is a
+/// made at once when the builder is on (no frame's wait budget holds it back). `exact`: it is a
 /// plain form of [`forms`].
 pub(crate) fn note(p: &Arc<Pending>, exact: bool) {
     note_kind(p, Kind::Plain { exact });
@@ -142,7 +142,11 @@ fn note_kind(p: &Arc<Pending>, kind: Kind) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((Arc::downgrade(p), kind));
-    make::begin(p);
+    // Off (the default) the builder never runs: compiling its pipelines up
+    // front only competes with the title's for the workers (upstream 1bd24013).
+    if on() {
+        make::begin(p);
+    }
 }
 
 /// A compute pipeline's form for dispatches counted in threads, and its

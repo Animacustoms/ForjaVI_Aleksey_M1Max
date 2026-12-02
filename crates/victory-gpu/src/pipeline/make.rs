@@ -218,8 +218,21 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
-const BUDGET: Duration = Duration::from_millis(500);
+/// Waiting allowed per title frame, over all threads: 500 ms, or
+/// `VICTORY_PIPELINE_WAIT_MS` (0 to 500). Shorter trades a frame frozen on a
+/// cold compile for its draws missing until the pipeline is made.
+fn budget() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        let ms = parse_wait_ms(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+        tracing::info!(ms, "VICTORY_PIPELINE_WAIT_MS: waiting allowed per frame for pipelines still being made");
+        ms
+    }))
+}
+
+fn parse_wait_ms(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(500, |ms| ms.min(500))
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -310,7 +323,7 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let left = BUDGET.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let left = budget().saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -592,5 +605,17 @@ mod tests {
         assert!(matches!(cold.made.get(), Some(None)));
         assert!(matches!(warm.made.get(), Some(None)));
         assert!(shader.translated.get().is_none());
+    }
+}
+
+#[cfg(test)]
+mod wait_ms_tests {
+    #[test]
+    fn parse_wait_ms() {
+        assert_eq!(super::parse_wait_ms(None), 500);
+        assert_eq!(super::parse_wait_ms(Some("50")), 50);
+        assert_eq!(super::parse_wait_ms(Some("0")), 0);
+        assert_eq!(super::parse_wait_ms(Some("9000")), 500);
+        assert_eq!(super::parse_wait_ms(Some("x")), 500);
     }
 }
