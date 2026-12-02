@@ -278,12 +278,26 @@ static void say_memory(const char *when)
             resident / 1073741824.0, count);
 }
 
+// VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
+static _Atomic u64 rs_ns[3], rs_n[3];
+static int rs_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("VICTORY_METAL_CPU_TIMES") != NULL;
+    return on;
+}
 static void make_resident(id<MTLAllocation> allocation)
 {
+    u64 t0 = rs_on() ? now_ns() : 0;
     os_unfair_lock_lock(&residency_lock);
+    u64 t1 = t0 ? now_ns() : 0;
     [residency addAllocation:allocation];
     residency_dirty = 1;
     os_unfair_lock_unlock(&residency_lock);
+    if (t0) {
+        atomic_fetch_add(&rs_ns[0], t1 - t0); atomic_fetch_add(&rs_n[0], 1);
+        atomic_fetch_add(&rs_ns[1], now_ns() - t1); atomic_fetch_add(&rs_n[1], 1);
+    }
 }
 
 // 0: the device, its queue, the completion event and the residency set,
@@ -1117,9 +1131,14 @@ static u64 writable_alias(u64 va, u64 len)
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
 struct wrap_args { u64 va, len, ok, handle, gpu; };
+// VICTORY_METAL_CPU_TIMES=1: where a wrap's time goes (lifting the Mach protections, creating the buffer, making it resident).
+static _Atomic u64 wrap_split_ns[3];
 static NTSTATUS wrap(void *p)
 {
     struct wrap_args *a = p;
+    static int split_on = -1;
+    if (split_on < 0) split_on = getenv("VICTORY_METAL_CPU_TIMES") != NULL;
+    u64 wt0 = split_on ? now_ns() : 0, wt1 = 0, wt2 = 0;
     @autoreleasepool {
         // Wine implements MEM_WRITE_WATCH by keeping untouched pages at Mach
         // VM_PROT_READ while VirtualQuery reports PAGE_READWRITE (and
@@ -1160,9 +1179,11 @@ static NTSTATUS wrap(void *p)
             depth = 0;
         }
         if (wrap_check_on()) wrap_check(at ? at : a->va, a->len);
+        if (split_on) wt1 = now_ns();
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)(at ? at : a->va) length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:at ? ^(void *ptr, NSUInteger n) { mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)ptr, n); } : nil];
+        if (split_on) wt2 = now_ns();
         if (!b && at) mach_vm_deallocate(mach_task_self(), at, a->len);
         if (!b) {
             static _Atomic u64 refused;
@@ -1175,6 +1196,12 @@ static NTSTATUS wrap(void *p)
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->ok = 1;
+        if (split_on) {
+            u64 wt3 = now_ns();
+            atomic_fetch_add(&wrap_split_ns[0], wt1 - wt0);
+            atomic_fetch_add(&wrap_split_ns[1], wt2 - wt1);
+            atomic_fetch_add(&wrap_split_ns[2], wt3 - wt2);
+        }
     }
     return 0;
 }
@@ -3693,6 +3720,7 @@ static NTSTATUS submit(void *p)
             residency_dirty = 0;
             atomic_fetch_add(&res_commits, 1);
             atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
+            if (rs_on()) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
         }
         os_unfair_lock_unlock(&residency_lock);
         u64 serial = ++last_serial;
@@ -4143,6 +4171,11 @@ static void ct_note(int i, u64 ns)
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
         else if (c && k == 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " (wait %llu ms/%llu)", t / 1000000, c);
     }
+    n += snprintf(line + n, sizeof line - n, " | wrap split: protect %llu ms newbuffer %llu ms resident %llu ms",
+                  atomic_exchange(&wrap_split_ns[0], 0) / 1000000, atomic_exchange(&wrap_split_ns[1], 0) / 1000000, atomic_exchange(&wrap_split_ns[2], 0) / 1000000);
+    n += snprintf(line + n, sizeof line - n, " | residency: lock wait %llu ms/%llu add %llu ms/%llu commit %llu ms/%llu",
+                  atomic_exchange(&rs_ns[0], 0) / 1000000, atomic_exchange(&rs_n[0], 0), atomic_exchange(&rs_ns[1], 0) / 1000000, atomic_exchange(&rs_n[1], 0),
+                  atomic_exchange(&rs_ns[2], 0) / 1000000, atomic_exchange(&rs_n[2], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",

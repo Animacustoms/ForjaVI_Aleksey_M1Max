@@ -4,6 +4,12 @@ ApplePickerVI is the `main-mac` branch: it runs VIctory on Apple Silicon. It sta
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Native Metal: the residency commit is the scene-change stall (2 December 2026)
+
+- **Measured (24 GB M5 Pro, `VICTORY_METAL_CPU_TIMES=1`, boat run, one run):** at the scene change about 160 to 190 s in, the game registers 1,000 to 2,500 memory regions per 5 s (`wrap`). Adding one to the residency set is free (0 ms in 2,516 adds); the cost is `[MTLResidencySet commit]` in `submit`: 3 to 5 ms per commit, about 0.35 ms per added allocation, up to 915 ms in 5 s, with the residency lock held, so the threads that wrap memory wait for it too (up to 770 ms in 5 s). The GPU idles 2 to 3 s of those 5 s.
+- **New (diagnostics, off by default):** `VICTORY_METAL_CPU_TIMES=1` also prints where a wrap's time goes (`wrap split`: protection lift, buffer creation, residency) and the residency lock wait, add and commit times (`residency:`). The line buffer grew to 1,024 bytes.
+- **Refuted on the way:** the memory unmap does not drain the GPU at the scene change (the drain counter stayed 0 for a whole run).
+
 ## Native Metal: long dispatch runs go concurrent, the lowest dips rise (2 December 2026)
 
 - **Gain:** `VICTORY_METAL_CONCURRENT_RUN=256` (set by `play-main-mac.sh` for the native backend): a run of 256 or more dispatches goes to a concurrent compute encoder, shorter ones stay serial. 24 GB M5 Pro, three interleaved pairs of 5-minute runs: mean 23.7 -> 24.7 fps, windows at or above 20 fps 83 -> 90 %, the lowest 5 s window of a run 9.8 / 10.3 / 11.2 -> 16.4 / 16.1 / 12.4 fps. Still not 20 fps at the bottom in every run, and the game looks capped at 30 fps.
