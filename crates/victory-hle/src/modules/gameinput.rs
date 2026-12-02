@@ -99,7 +99,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (b'P', MENU),
     (b'M', VIEW), // map
     (0x0D, A),    // Enter
-    (0x20, A),    // Space: jump, climb; handbrake
+    (0x20, LEFT_STICK), // Space: jump, climb (the game's jump is the left stick press)
     (0x08, B),    // Backspace
     (0xA2, B),    // left Ctrl: crouch
     (b'R', X),    // melee
@@ -113,7 +113,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (0x27, RIGHT),
     (0x09, LEFT_SHOULDER), // Tab: weapon wheel
     (b'Q', RIGHT_SHOULDER), // cover
-    (0xA0, LEFT_STICK),    // left Shift: sprint; horn
+    (0xA0, A),             // left Shift: sprint
     (b'C', RIGHT_STICK),   // look behind
     (b'H', RIGHT_STICK),
     (0x04, RIGHT_STICK), // middle mouse button (when the host reports it as a key)
@@ -175,10 +175,10 @@ fn fallback(keys: &[KeyState], driving: bool) -> PadState {
             0.0
         }
     };
-    // Driving, as most PC driving games have it: Shift the handbrake (drifts),
+    // Driving, as most PC driving games have it: Shift or Space the handbrake (drifts),
     // F the horn; E still gets in and out.
     let driving_key = |vk: u8, bit: u32| match (driving, vk) {
-        (true, 0xA0) => A,
+        (true, 0xA0) | (true, 0x20) => A,
         (true, b'F') => LEFT_STICK,
         _ => bit,
     };
@@ -2159,7 +2159,7 @@ mod tests {
         assert_eq!(read(), PadState { buttons: A | LEFT_STICK, ..Default::default() });
         set(vec![key(DRIVE_KEY)]);
         set(vec![key(b'S'), key(0xA0), key(b'F')]);
-        assert_eq!(read(), PadState { buttons: LEFT_STICK | Y, left_y: -1.0, ..Default::default() });
+        assert_eq!(read(), PadState { buttons: A | Y, left_y: -1.0, ..Default::default() });
     }
 
     #[test]
