@@ -36,6 +36,7 @@ pub mod wide;
 mod patch;
 pub mod prepare;
 pub(crate) mod publish;
+pub mod detail;
 pub mod resolution;
 pub mod resolve;
 pub mod upscaler_patch;
