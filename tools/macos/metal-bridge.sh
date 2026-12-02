@@ -81,6 +81,11 @@ static _Atomic u64 archive_dirty_count, archive_save_scheduled;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
+// VICTORY_METAL_MSC_APPLE10_FLAGS=1 (a probe, off by default): the converter's compatibility
+// flags below Apple 10 (LOD bias 8, sample NaN to zero 32, 0x100) are left out, as on an
+// M5, whose picture is right where an M2 Pro's world arrives black. Its own cache folder.
+static int apple10_flags(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_APPLE10_FLAGS"); on = v && strcmp(v, "1") == 0; } return on; }
+
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -97,7 +102,7 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s", gpu_family, apple10_flags() ? "-a10" : ""];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
@@ -1141,7 +1146,7 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
+    if (family < 1010 && !apple10_flags()) flags |= 8 | 32 | 0x100;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
