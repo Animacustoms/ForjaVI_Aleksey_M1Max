@@ -425,7 +425,17 @@ struct State {
     /// that key was down at the last poll.
     driving: bool,
     drive_key: bool,
+    /// Automatic driving: since when the title's trigger rumble (engine,
+    /// brakes) has been on with no mouse fire, when it was last on, and
+    /// whether it switched driving on.
+    trig_since: Option<Instant>,
+    trig_last: Option<Instant>,
+    auto_driving: bool,
 }
+
+/// The title's last trigger-motor level (f32 bits, the higher of the two):
+/// a vehicle's engine and brakes rumble the triggers, walking does not.
+static TRIGGER_RUMBLE: AtomicU32 = AtomicU32::new(0);
 
 pub struct Hub {
     object: Object,
@@ -473,6 +483,9 @@ impl Hub {
                 mouse: PadState::default(),
                 driving: false,
                 drive_key: false,
+                trig_since: None,
+                trig_last: None,
+                auto_driving: false,
             }),
             returned: Condvar::new(),
         }));
@@ -622,7 +635,40 @@ impl State {
             tracing::info!(driving = self.driving, "keyboard: driving toggled (W/S as accelerator and brake)");
         }
         self.drive_key = down;
-        merge_pad(fallback(keys, self.driving), self.mouse)
+        // E gets out of a vehicle: the manual mode ends with it.
+        if self.driving && keys.iter().any(|k| k.virtual_key == b'E') {
+            self.driving = false;
+        }
+        self.auto_drive(Instant::now());
+        merge_pad(fallback(keys, self.driving || self.auto_driving), self.mouse)
+    }
+
+    /// Driving switches itself on after the trigger rumble has lasted 0.8 s
+    /// while the mouse is not firing (gunfire rumbles them too), and off
+    /// after 2.5 s without it. `VICTORY_AUTO_DRIVE=0` turns this off.
+    fn auto_drive(&mut self, now: Instant) {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("VICTORY_AUTO_DRIVE").map_or(true, |v| v != "0"));
+        if !*ON {
+            return;
+        }
+        let rumble = f32::from_bits(TRIGGER_RUMBLE.load(Ordering::Relaxed)) > 0.01;
+        let firing = self.mouse.right_trigger > 0.0 || self.mouse.left_trigger > 0.0;
+        if rumble {
+            self.trig_last = Some(now);
+            if firing {
+                self.trig_since = None;
+            } else {
+                self.trig_since.get_or_insert(now);
+            }
+        } else if self.trig_last.is_none_or(|t| now - t > Duration::from_millis(2500)) {
+            self.trig_since = None;
+        }
+        let auto = self.trig_since.is_some_and(|t| now - t >= Duration::from_millis(800));
+        if auto != self.auto_driving {
+            self.auto_driving = auto;
+            tracing::info!(driving = auto, "keyboard: driving switched by the trigger rumble");
+        }
     }
 
     /// macOS port: [`State::poll`] with `VICTORY_ONE_PAD` (gameinput_mac.rs):
@@ -1136,15 +1182,22 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let device = unsafe { &*this };
     // macOS port: the one pad is every host pad (`VICTORY_ONE_PAD`).
     let one_pad = device.hub().one_pad && device.index == FALLBACK;
-    if device.index >= PADS && !one_pad {
-        return;
-    }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    let triggers = left_trigger.max(right_trigger);
+    if TRIGGER_RUMBLE.swap(triggers.to_bits(), Ordering::Relaxed) != triggers.to_bits() {
+        static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if triggers > 0.01 && !SEEN.swap(true, Ordering::Relaxed) {
+            tracing::info!(device = device.index, left_trigger, right_trigger, "keyboard: the title rumbles the triggers (automatic driving)");
+        }
+    }
+    if device.index >= PADS && !one_pad {
+        return;
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The host pads the one pad takes in (asking the host again here would
     // move the pad watchdog's and watch's counts).
