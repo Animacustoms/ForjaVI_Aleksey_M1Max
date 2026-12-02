@@ -155,6 +155,12 @@ enum Console {
 #[global_allocator]
 static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 
+/// mimalloc in place of the Windows heap (`victory-alloc`), unless
+/// `VICTORY_ALLOC=system`.
+#[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOC: victory_alloc::Alloc = victory_alloc::Alloc;
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.

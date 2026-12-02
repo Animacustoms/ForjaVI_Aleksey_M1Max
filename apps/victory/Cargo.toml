@@ -21,8 +21,13 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
+victory-alloc = { workspace = true, optional = true }
 
 [features]
+default = ["mimalloc"]
+# mimalloc in place of the Windows heap (`victory-alloc`; `VICTORY_ALLOC=system`
+# goes back to the heap at run time). Ported from upstream f54109c8.
+mimalloc = ["dep:victory-alloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

@@ -4,3 +4,10 @@ xtask = "run --quiet --package xtask --"
 # macOS cross build for running under Wine (see docs/macos.md).
 [target.x86_64-pc-windows-gnullvm]
 linker = "tools/macos/gnullvm-cc.sh"
+
+# C for the gnullvm target (mimalloc in `victory-alloc`): the same clang as the
+# linker, with MS extensions so mimalloc's .CRT$XL* TLS callbacks are emitted
+# (without them a thread's heap is never given back). Upstream f54109c8.
+[env]
+CC_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
+CFLAGS_x86_64_pc_windows_gnullvm = "-fms-extensions"

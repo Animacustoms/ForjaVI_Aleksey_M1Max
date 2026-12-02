@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 victory-core = { path = "crates/victory-core" }
+victory-alloc = { path = "crates/victory-alloc" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
 victory-hle = { path = "crates/victory-hle" }
@@ -41,6 +42,8 @@ miniz_oxide = "0.9.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"
+# The global allocator of our Windows binaries (`victory-alloc`).
+mimalloc = { version = "0.1.52", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 
