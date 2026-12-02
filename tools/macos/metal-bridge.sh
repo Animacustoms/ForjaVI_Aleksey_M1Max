@@ -279,12 +279,56 @@ static void say_memory(const char *when)
 }
 
 // VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
-static _Atomic u64 rs_ns[3], rs_n[3];
+static _Atomic u64 rs_ns[4], rs_n[4];
 static int rs_on(void)
 {
     static int on = -1;
     if (on < 0) on = getenv("VICTORY_METAL_CPU_TIMES") != NULL;
     return on;
+}
+// VICTORY_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
+// they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
+// allocation (about 0.35 ms for wrapped memory in the 160-185 s scene change of the boat run) and ran on the submit
+// thread with the residency lock held. Off by default.
+static dispatch_semaphore_t res_sem;
+static _Atomic int res_pending, res_ready;
+static void *res_worker(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("victory-residency");
+    for (;;) {
+        dispatch_semaphore_wait(res_sem, DISPATCH_TIME_FOREVER);
+        usleep(2000);
+        atomic_store(&res_pending, 0);
+        @autoreleasepool {
+            os_unfair_lock_lock(&residency_lock);
+            if (residency_dirty) {
+                u64 rc0 = rs_on() ? now_ns() : 0;
+                [residency commit];
+                residency_dirty = 0;
+                if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
+            }
+            os_unfair_lock_unlock(&residency_lock);
+        }
+    }
+    return NULL;
+}
+static void res_kick(void)
+{
+    static int async = -1;
+    if (async < 0) { const char *e = getenv("VICTORY_METAL_ASYNC_RESIDENCY"); async = e && strcmp(e, "0") != 0; }
+    if (!async) return;
+    if (atomic_exchange(&res_pending, 1)) return;
+    static _Atomic int started;
+    if (!atomic_exchange(&started, 1)) {
+        res_sem = dispatch_semaphore_create(0);
+        atomic_store(&res_ready, 1);
+        pthread_t th;
+        pthread_create(&th, NULL, res_worker, NULL);
+        pthread_detach(th);
+    }
+    while (!atomic_load(&res_ready)) sched_yield();
+    dispatch_semaphore_signal(res_sem);
 }
 static void make_resident(id<MTLAllocation> allocation)
 {
@@ -298,6 +342,7 @@ static void make_resident(id<MTLAllocation> allocation)
         atomic_fetch_add(&rs_ns[0], t1 - t0); atomic_fetch_add(&rs_n[0], 1);
         atomic_fetch_add(&rs_ns[1], now_ns() - t1); atomic_fetch_add(&rs_n[1], 1);
     }
+    res_kick();
 }
 
 // 0: the device, its queue, the completion event and the residency set,
@@ -4173,9 +4218,10 @@ static void ct_note(int i, u64 ns)
     }
     n += snprintf(line + n, sizeof line - n, " | wrap split: protect %llu ms newbuffer %llu ms resident %llu ms",
                   atomic_exchange(&wrap_split_ns[0], 0) / 1000000, atomic_exchange(&wrap_split_ns[1], 0) / 1000000, atomic_exchange(&wrap_split_ns[2], 0) / 1000000);
-    n += snprintf(line + n, sizeof line - n, " | residency: lock wait %llu ms/%llu add %llu ms/%llu commit %llu ms/%llu",
+    n += snprintf(line + n, sizeof line - n, " | residency: lock wait %llu ms/%llu add %llu ms/%llu commit %llu ms/%llu bg commit %llu ms/%llu",
                   atomic_exchange(&rs_ns[0], 0) / 1000000, atomic_exchange(&rs_n[0], 0), atomic_exchange(&rs_ns[1], 0) / 1000000, atomic_exchange(&rs_n[1], 0),
-                  atomic_exchange(&rs_ns[2], 0) / 1000000, atomic_exchange(&rs_n[2], 0));
+                  atomic_exchange(&rs_ns[2], 0) / 1000000, atomic_exchange(&rs_n[2], 0),
+                  atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
