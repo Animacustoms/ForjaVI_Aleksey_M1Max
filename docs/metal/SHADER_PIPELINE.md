@@ -30,7 +30,7 @@ Our DXIL into MSC (`libmetalirconverter`, metallib). No new emitter. Native-Vict
 | Wave ops (waveReadLaneFirst 21,583, quadReadLaneAt 9,362, ballot 3,977, …) | 25,197 |
 | int64 | 10,258 |
 
-**Not in the GTA VI set**, tested with programs from the emitter's own tests:
+**Not in the title's set**, tested with programs from the emitter's own tests:
 - WaveSize(64): refused ("Must be 32").
 - Native `atomicBinOp.i64`: refused at every target.
 - The same programs pass on the wave32 path, and with locks.

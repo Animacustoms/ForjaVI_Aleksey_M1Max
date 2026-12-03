@@ -31,7 +31,7 @@ The question: can our own Metal code run inside the Wine process and share title
 - `VICTORY_METAL=1` loads the dylib (`victory.sh`). Off by default.
 
 ## M2 revised (28 Nov 2026, after the submission census)
-GTA VI submits no compute-only work: 22,468 submissions mix draws and dispatches, about 148 dispatches each.
+The title submits no compute-only work: 22,468 submissions mix draws and dispatches, about 148 dispatches each.
 
 Native compute alone would need ordering at every switch between D3DMetal's queue and ours. Through the CPU that costs more than it saves.
 

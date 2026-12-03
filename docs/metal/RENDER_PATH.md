@@ -3,7 +3,7 @@
 Status: design, with the draw-list encoder built (see "Native draw lists" below). The measurements it rests on are in PROGRESS.md and PERFORMANCE.md. This file says what the native backend records for a title list, and where VIctory has that state today.
 
 ## Why whole submissions
-Every GTA VI submission mixes draws and dispatches: 22,468 of them in the prison cell, about 148 dispatches each, and none compute-only (N5).
+Every submission the title makes mixes draws and dispatches: 22,468 of them in the prison cell, about 148 dispatches each, and none compute-only (N5).
 
 D3DMetal's results reach title memory only through VIctory's CPU copy-back. So native work can't consume D3D12 results inside a submission, and the reverse is the same.
 

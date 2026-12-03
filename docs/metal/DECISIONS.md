@@ -45,7 +45,7 @@ This avoids what made #653 run out of memory on 24 GB.
 - To verify inside the Wine process, with real section views.
 
 ## D8: shaders through MSC with target macOS 26 and Apple9, on our wave32 path (28 Nov 2026)
-- 30,725 of 30,725 unique GTA VI shaders from the cache convert: 14,135 pixel, 9,494 mesh, 4,874 compute, 2,222 vertex.
+- 30,725 of 30,725 unique shaders in the title from the cache convert: 14,135 pixel, 9,494 mesh, 4,874 compute, 2,222 vertex.
 - They need `--deployment-os=macOS --minimum-os-build-version=26.0.0 --minimum-gpu-family=Apple9`.
 - Without the target, 1,190 shaders with our locked 64-bit image atomics are refused (globally coherent textures need macOS 15 or later).
 - MSC refuses WaveSize(64) and native 64-bit atomics, so the backend keeps the narrow-waves and atomic-locks translation that Wine mode uses.
@@ -61,7 +61,7 @@ Measured:
 So each read-write commit of whole pages (`XMemVirtualAlloc`) gets its own buffer, and a commit overlapping earlier regions replaces their buffers, with a command buffer boundary in between (D6). The title's own decommits go through the host unseen, but every recommit passes through `xmem`.
 
 ## D10: interleave with D3DMetal on the GPU through its Metal 4 queue and events (28 Nov 2026)
-GTA VI mixes draws and dispatches in every submission, so native dispatches have to be ordered against D3DMetal's work in between.
+The title mixes draws and dispatches in every submission, so native dispatches have to be ordered against D3DMetal's work in between.
 
 The spy shows D3DMetal commits on Metal 4 queues and signals Metal events after each commit (2 per commit, 13 events in all). So:
 - **native after D3D:** the native command buffer waits for D3DMetal's latest signal on that queue;

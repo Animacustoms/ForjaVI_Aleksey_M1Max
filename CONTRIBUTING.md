@@ -1,6 +1,6 @@
 # Contributing to VIctory for macOS
 
-Thank you for wanting to help. The goal is simple to state: GTA VI on an Apple Silicon Mac, from a copy that the player owns. There is work here for people who know Rust, graphics, Wine, macOS or none of these yet.
+Thank you for wanting to help. The goal is simple to state: the title on an Apple Silicon Mac, from a copy that the player owns. There is work here for people who know Rust, graphics, Wine, macOS or none of these yet.
 
 ## The one rule
 

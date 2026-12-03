@@ -6,7 +6,7 @@ Screenshots and videos that testers posted in the issues, newest first within ea
 
 These two pictures were embedded at the top and bottom of the README until the README was rebuilt on 30 November 2026. They are links here, not embedded images. Both show the game window only, on the maintainers' M4 Pro, from their own copy of the game.
 
-- [GTA VI on an M4 Pro: player control in the prison cell at sunset, VIctory's fps line in the window title](https://github.com/user-attachments/assets/3ef3c9ee-b506-40e6-a2e9-7ec69acc906a)
+- [The title on an M4 Pro: player control in the prison cell at sunset, VIctory's fps line in the window title](https://github.com/user-attachments/assets/3ef3c9ee-b506-40e6-a2e9-7ec69acc906a)
 - [Four scenes on an M4 Pro: beach at sunset, boat in daylight, night street, apartment](https://github.com/user-attachments/assets/c89e61c0-9552-4217-b547-7fa180598d32)
 
 More pictures, questions and results from other Macs: [issue #1](https://github.com/halfwave50/VIctory-macOS-halfwave50/issues/1).
@@ -79,4 +79,3 @@ More pictures, questions and results from other Macs: [issue #1](https://github.
 
   <img src="https://github.com/pragyaangaur/VIctory-macOS/releases/download/gallery-media/m4-opening-credits.webp" width="480" alt="The opening credits of the game on an M4 under VIctory" loading="lazy">
 
-- [Video](https://github.com/pragyaangaur/VIctory-macOS/releases/download/gallery-media/macgaming-gta6-progress.mp4): A 27 second clip of the game running through VIctory on a Mac, posted by a user on r/macgaming as "GTA VI progress" (the post's title). Shared here with credit to its author.

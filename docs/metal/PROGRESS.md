@@ -22,7 +22,7 @@
   - Wrong: *partially overlapping* buffer objects within one command buffer. Lost updates: 250–295k of 2M words. No barrier form helps (`memoryBarrierWithScope`, a concurrent encoder plus a barrier, a new encoder). Only a command buffer boundary does.
   - Rule (DECISIONS D6): one Metal buffer per title mapping, bindings as offsets.
 
-- **MSC probe done** (DECISIONS D8): all 30,725 unique GTA VI shaders convert on target macOS 26 and Apple9.
+- **MSC probe done** (DECISIONS D8): all 30,725 unique shaders in the title convert on target macOS 26 and Apple9.
 - **Binding/sync study done** (BINDING_SYNC.md): explicit root signature, a 24-byte table entry per heap slot, typed buffers as texture views, GPU-side bottom-of-pipe writes.
 - **Section views at different offsets also race** → canonical buffer per section (DECISIONS D7). Measured with 4 and 8 GiB: not wired, the first use costs 0.1–0.5 s once.
 - `VICTORY_METAL=1` in `tools/macos/victory.sh`: builds and injects the dylib through `/usr/bin/env`, since `caffeinate` (SIP) drops `DYLD_*`. victory-gpu connects after the D3D12 device (`native_metal.rs`); nothing is routed yet. The release build is clean.
@@ -68,7 +68,7 @@
   - Private regions in the game: 8 regions, 4.5 GB, beside 7.1 GB of physical sections.
 
 - **Submission census** (N5): 7,479 empty, **0 compute only**, 2,448 draws only, 22,468 both (3,319,351 dispatches, about 148 per submission).
-  - Routing whole compute-only submissions natively is not possible in GTA VI.
+  - Routing whole compute-only submissions natively is not possible in the title.
   - Routing single dispatches needs GPU-side ordering against D3DMetal's queue.
 - **DXIL → pipeline inside the dylib** (`victory-metal-host/src/msc.rs`, `libmetalirconverter` via `dlopen`, macOS 26 and Apple9, entry `victory_main`; ring command `MakeComputeDxil`, VERSION 3):
   - the smoke test passes with DXIL instead of a prebuilt metallib;
@@ -95,7 +95,7 @@
   - Consequence: order on the GPU (D10), but exchange data only through title memory the backend shares itself, never through D3DMetal's mapped heaps or its shadows.
   - Native dispatches pay off where their inputs and outputs live in title memory and the D3D12 work in the same submission does not depend on them. Otherwise whole submissions natively (M3).
 
-- **All GTA VI pipeline stages are made natively in the game (runs N9 and N10):**
+- **All of the title's pipeline stages are made natively in the game (runs N9 and N10):**
 
   | Stage | Made | Refused |
   |---|---:|---:|
