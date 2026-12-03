@@ -22,7 +22,7 @@ MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, Series S profile, 1280×720, native M
 
 | Profile | fps | Notes |
 |---|---|---|
-| Recommended | ~8.5–9.3 | 16× anisotropic filtering, no motion blur. The best balance. |
+| Recommended | ~9.9 (10–11 in light areas) | 16× anisotropic filtering, no motion blur. The best balance. |
 | Balanced | ~9–10 | Slightly worse image, same frame rate. |
 | Ultra Quality | ~6 | Best image. |
 
