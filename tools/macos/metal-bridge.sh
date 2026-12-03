@@ -1275,12 +1275,62 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
+// VICTORY_METAL_HOLD_RELEASE=1: command buffers are made without retained references, so a released
+// buffer, texture or heap-backed resource is held (and kept in the residency set) until the GPU has
+// finished every command buffer committed up to the next serial after its release, then let go at a
+// later submit. Without it, an object leaves at once (or at the next half-second batch) even while a
+// command buffer still in flight reads it: a GPU address fault (kIOGPUCommandBufferCallbackErrorPageFault)
+// after long play with much memory churn. Off by default.
+static int hold_release(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_HOLD_RELEASE"); on = v && strcmp(v, "1") == 0; if (on) fprintf(stderr, "victory_metal: released objects held until the GPU is past them (VICTORY_METAL_HOLD_RELEASE)\n"); } return on; }
+static NSMutableArray *held_objects;     // released objects, oldest first
+static NSMutableArray *held_serials;     // NSNumber: the serial each must see completed
+static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
+static NTSTATUS release_now(void *raw);
+// Lets go of held objects the GPU is past; called at submit, outside the submit lock's encoding.
+static void release_held(void)
+{
+    if (!hold_release()) return;
+    u64 done = event.signaledValue;
+    NSMutableArray *ready = nil;
+    os_unfair_lock_lock(&held_lock);
+    NSUInteger n = 0;
+    while (n < held_serials.count && [held_serials[n] unsignedLongLongValue] <= done) n++;
+    if (n) {
+        ready = [[held_objects subarrayWithRange:NSMakeRange(0, n)] mutableCopy];
+        [held_objects removeObjectsInRange:NSMakeRange(0, n)];
+        [held_serials removeObjectsInRange:NSMakeRange(0, n)];
+    }
+    os_unfair_lock_unlock(&held_lock);
+    // Each handed over at +1, as a handle is, so it is freed inside release_now as before.
+    while (ready.count) {
+        void *raw;
+        @autoreleasepool { raw = (__bridge_retained void *)ready.lastObject; [ready removeLastObject]; }
+        release_now(raw);
+    }
+}
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
     conc_drop(a->handle);
+    if (hold_release()) {
+        @autoreleasepool {
+            id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+            // A command buffer being encoded now commits as last_serial + 1.
+            u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
+            os_unfair_lock_lock(&held_lock);
+            if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
+            [held_objects addObject:object];
+            [held_serials addObject:@(after)];
+            os_unfair_lock_unlock(&held_lock);
+        }
+        return 0;
+    }
+    return release_now((void *)(uintptr_t)a->handle);
+}
+static NTSTATUS release_now(void *raw)
+{
     @autoreleasepool {
-        id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+        id object = (__bridge_transfer id)raw;
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
@@ -2804,9 +2854,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+static void release_held(void);
 static NTSTATUS submit(void *p)
 {
     fast_cores();
+    release_held();
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
