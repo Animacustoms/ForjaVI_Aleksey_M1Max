@@ -1287,9 +1287,16 @@ static NSMutableArray *held_serials;     // NSNumber: the serial each must see c
 static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
 static NTSTATUS release_now(void *raw);
 // Lets go of held objects the GPU is past; called at submit, outside the submit lock's encoding.
+static void release_held_in_pool(void);
 static void release_held(void)
 {
     if (!hold_release()) return;
+    // submit runs on a Wine thread with no autorelease pool of its own: without one, the autoreleased
+    // subarray below kept every released object alive for ever (device memory 14.5 -> 19.7 GiB).
+    @autoreleasepool { release_held_in_pool(); }
+}
+static void release_held_in_pool(void)
+{
     u64 done = event.signaledValue;
     NSMutableArray *ready = nil;
     os_unfair_lock_lock(&held_lock);
