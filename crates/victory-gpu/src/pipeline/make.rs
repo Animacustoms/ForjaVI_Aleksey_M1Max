@@ -426,6 +426,30 @@ fn queue(p: Arc<Pending>, now: bool) {
     work.notify_one();
 }
 
+/// `VICTORY_PIPELINE_WAITED_FAST=1`: a background worker (below normal, so
+/// early starts leave the title's threads alone) makes a pipeline a draw waits
+/// for at `THREAD_PRIORITY_HIGHEST` and drops back after it. A Wine thread's
+/// Mach priority decides its core kind on Apple silicon. Off by default.
+fn waited_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PIPELINE_WAITED_FAST").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_PIPELINE_WAITED_FAST: pipelines a draw waits for are made at THREAD_PRIORITY_HIGHEST");
+        }
+        on
+    })
+}
+
+/// Sets the calling thread's Windows priority.
+fn set_priority(priority: windows::Win32::System::Threading::THREAD_PRIORITY) {
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
 /// A worker: makes queued pipelines (the screen passes if `kind` is 1, else
 /// the others), those draws wait for first, and saves the cache when idle
 /// (first uses of pipelines made before).
@@ -462,7 +486,16 @@ fn work(kind: usize) {
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
+        // A pipeline a draw waits for is made at THREAD_PRIORITY_HIGHEST (`waited_fast`), so the
+        // below-normal worker does not keep the title's frame waiting from an efficiency core.
+        let raised = kind == 0 && p.now.load(Ordering::Relaxed) && waited_fast();
+        if raised {
+            set_priority(windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
+        }
         p.make();
+        if raised {
+            set_priority(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+        }
         if p.screen {
             screen::made();
         }
