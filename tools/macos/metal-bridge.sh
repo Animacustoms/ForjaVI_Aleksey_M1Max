@@ -1276,7 +1276,7 @@ static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
 // VICTORY_METAL_HOLD_RELEASE=1: command buffers are made without retained references, so a released
-// buffer, texture or heap-backed resource is held (and kept in the residency set) until the GPU has
+// buffer or texture not in a heap (a wrap of title memory, mostly) is held (and kept in the residency set) until the GPU has
 // finished every command buffer committed up to the next serial after its release, then let go at a
 // later submit. Without it, an object leaves at once (or at the next half-second batch) even while a
 // command buffer still in flight reads it: a GPU address fault (kIOGPUCommandBufferCallbackErrorPageFault)
@@ -1314,6 +1314,14 @@ static NTSTATUS release_handle(void *p)
     conc_drop(a->handle);
     if (hold_release()) {
         @autoreleasepool {
+            id peek = (__bridge id)(void *)(uintptr_t)a->handle;
+            // Heap-backed resources go at once as before: held, their heap space is not reused and the
+            // texture heaps grow without end (about 160 to 590 heaps in 6 minutes).
+            if ([peek conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)peek heap] != nil) {
+                peek = nil;
+                return release_now((void *)(uintptr_t)a->handle);
+            }
+            peek = nil;
             id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
             // A command buffer being encoded now commits as last_serial + 1.
             u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
