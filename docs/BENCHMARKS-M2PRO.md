@@ -1,6 +1,6 @@
 # Benchmarks on an M2 Pro
 
-**Machine:** MacBook Pro, Apple M2 Pro (12 CPU cores, 19 GPU cores), 32 GB, macOS 27.2.1.
+**Machine:** MacBook Pro 14-inch, 2023 (Mac14,9), Apple M2 Pro (10-core CPU: 6 performance + 4 efficiency; 16-core GPU), 32 GB unified memory, macOS 27.2.1 (26B131).
 **Shared by every run:** native Metal, Series S profile, 1280×720 output unless noted, warm shader cache.
 **Dates:** 1–2 December 2026.
 
