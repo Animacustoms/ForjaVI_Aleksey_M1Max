@@ -12,13 +12,17 @@ ForjaVI is a build of ApplePickerVI tuned for playing on Apple Silicon Macs. It 
 - **Smoothness metrics:** every 5 seconds the log reports fps, the slowest frame, and how many frames dropped below 5 and 8 fps.
 - **Sleeping waits** (`VICTORY_MWAITX_WAKE=1`): the title sleeps while it waits on the GPU instead of spinning the CPU.
 
+## Tech stack
+
+**Rust** (about 334k lines) built as a Windows program, running under **Wine** (built from CrossOver's source) and **Rosetta 2**, with a **native Metal bridge** in Objective-C. Console shaders become DXIL and then Metal through Apple's **Metal Shader Converter**. The details, layer by layer: [docs/TECH-STACK.md](docs/TECH-STACK.md).
+
 ## Measured performance
 
 MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, Series S profile, 1280×720, native Metal:
 
 | Profile | fps | Notes |
 |---|---|---|
-| Recommended | ~8.5–9.3 | 16× anisotropic filtering, no motion blur. The best balance. |
+| Recommended | ~9.9 (10–11 in light areas) | 16× anisotropic filtering, no motion blur. The best balance. |
 | Balanced | ~9–10 | Slightly worse image, same frame rate. |
 | Ultra Quality | ~6 | Best image. |
 
@@ -38,7 +42,7 @@ The full walkthrough is in [docs/USAGE.md](docs/USAGE.md). In short:
 ./setup.sh                                   # dependencies and Wine
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-sh tools/macos/metal-bridge.sh target/metal-sharp tools/macos/gnullvm-cc.sh   # Metal bridge
+sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh   # Metal bridge
 tools/macos/forjavi-play.sh recomendado '<Wine path to the executable>'
 ```
 

@@ -2,7 +2,7 @@
 
 **Machine:** MacBook Pro 14-inch, 2023 (Mac14,9), Apple M2 Pro (10-core CPU: 6 performance + 4 efficiency; 16-core GPU), 32 GB unified memory, macOS 27.2.1 (26B131).
 **Shared by every run:** native Metal, Series S profile, 1280×720 output unless noted, warm shader cache.
-**Dates:** 1–2 December 2026.
+**Dates:** 1–3 December 2026.
 
 ## Method
 
@@ -17,7 +17,8 @@
 
 | Profile | n | fps | min | ms/frame | GPU ms | <8 | <5 | Notes |
 |---|---|---|---|---|---|---|---|---|
-| **Recommended** (with sleeping waits) | 164 | **8.5** | 5.3 | 122 | 109 | 34% | **0%** | Long run through the city and the café; no window below 5 fps |
+| **Recommended v2** (3 Dec: high-priority submit threads, fast waited pipelines, background residency, a second effect in parallel) | 129 | **9.9** | 6.0 | 104 | 97 | 7% | **0%** | Still: 10.3 fps; moving: 9.6. Heavy areas with fast camera turns still dip to 3–7 fps (same with every build tried) |
+| Recommended (with sleeping waits) | 164 | 8.5 | 5.3 | 122 | 109 | 34% | **0%** | Long run through the city and the café; no window below 5 fps |
 | Recommended (before sleeping waits) | 18 | 9.3 | 6.0 | 113 | 93 | 33% | 0% | Light area |
 | High, 1664×936 | 54 | 7.8 | 5.1 | 135 | 114 | 57% | 0% | |
 | Ultra Quality, 1080p | 42 | 6.0 | 3.4 | 179 | 134 | 90% | 29% | Best image, too slow |
@@ -37,6 +38,9 @@
 | Fast cores (`VICTORY_METAL_QOS=1`) | 114 | 9.6 | 6.2 | 0% | No real effect: macOS refuses it (EPERM) |
 | All compute in parallel (`SERIAL_COMPUTE=0`) | 108 | 7.1 | 2.2 | 26% | **Dropped:** worse |
 | "Fast" shaders (`FAST_MATH` / `SHADER_CLEAN`) | 9 | 7.9 | 6.3 | 0% | **Dropped:** GPU memory faults and a black screen |
+| High-priority submit and completion threads (`VICTORY_METAL_HIGH_PRIORITY=1`) + `PIPELINE_WAITED_FAST=1` + `ASYNC_RESIDENCY=1` + effect `e09a85fc9ec0122c` in parallel | 129 | 9.9 | 6.0 | 0% | **Adopted** in Recommended v2 |
+| Also the texture pool at high priority (`VICTORY_METAL_HIGH_PRIORITY=2`) | — | 9.45 median | — | 11% | **Dropped:** 10 high-priority threads exceed the 6 performance cores; worse load-in |
+| Hold released memory until the GPU is past it (`VICTORY_METAL_HOLD_RELEASE=1`, against a GPU page fault after ~45 min) | 65 | 8.0 | 3.7 | 5% | **Not adopted:** no leak in 2 h 15 min, but measured in a heavier area, so unproven either way; off by default |
 | Spread-out texture uploads (`UPLOAD_BUDGET_MB=24` + `NMT_PAGES=1`) | 33 | 7.6 | 3.0 | 3% | **Dropped:** corrupted textures and slower loading |
 | Asynchronous residency (`ASYNC_RESIDENCY`) | — | — | — | — | **Dropped:** the title quits |
 

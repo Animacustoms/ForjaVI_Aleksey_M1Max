@@ -28,7 +28,7 @@ It installs anything missing through Homebrew, builds Wine from CrossOver's sour
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-sh tools/macos/metal-bridge.sh target/metal-sharp tools/macos/gnullvm-cc.sh
+sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 
 `-j4` and `nice` keep the Mac usable while it builds. Repeat this step whenever you change the code.

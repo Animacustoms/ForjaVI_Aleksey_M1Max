@@ -1275,12 +1275,85 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
+// VICTORY_METAL_HOLD_RELEASE=1: command buffers are made without retained references, so a released
+// buffer or texture not in a heap (a wrap of title memory, mostly) is held (and kept in the residency set) until the GPU has
+// finished every command buffer committed up to the next serial after its release, then let go at a
+// later submit. Without it, an object leaves at once (or at the next half-second batch) even while a
+// command buffer still in flight reads it: a GPU address fault (kIOGPUCommandBufferCallbackErrorPageFault)
+// after long play with much memory churn. Off by default.
+static int hold_release(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_HOLD_RELEASE"); on = v && strcmp(v, "1") == 0; if (on) fprintf(stderr, "victory_metal: released objects held until the GPU is past them (VICTORY_METAL_HOLD_RELEASE)\n"); } return on; }
+static NSMutableArray *held_objects;     // released objects, oldest first
+static NSMutableArray *held_serials;     // NSNumber: the serial each must see completed
+static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
+static NTSTATUS release_now(void *raw);
+// Lets go of held objects the GPU is past; called at submit, outside the submit lock's encoding.
+static void release_held_in_pool(void);
+static void release_held(void)
+{
+    if (!hold_release()) return;
+    // submit runs on a Wine thread with no autorelease pool of its own: without one, the autoreleased
+    // subarray below kept every released object alive for ever (device memory 14.5 -> 19.7 GiB).
+    // Freed on a queue of its own, not here: letting go of a wrap unmaps its memory and leaves the residency
+    // set, and while moving thousands come due at once, which held submit for 400-550 ms frames.
+    static dispatch_queue_t q;
+    static _Atomic int queued;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("victory.metal.release_held", DISPATCH_QUEUE_SERIAL); });
+    int no = 0;
+    if (!atomic_compare_exchange_strong(&queued, &no, 1)) return;
+    dispatch_async(q, ^{ atomic_store(&queued, 0); @autoreleasepool { release_held_in_pool(); } });
+}
+static void release_held_in_pool(void)
+{
+    u64 done = event.signaledValue;
+    NSMutableArray *ready = nil;
+    os_unfair_lock_lock(&held_lock);
+    NSUInteger n = 0;
+    while (n < held_serials.count && [held_serials[n] unsignedLongLongValue] <= done) n++;
+    if (n) {
+        ready = [[held_objects subarrayWithRange:NSMakeRange(0, n)] mutableCopy];
+        [held_objects removeObjectsInRange:NSMakeRange(0, n)];
+        [held_serials removeObjectsInRange:NSMakeRange(0, n)];
+    }
+    os_unfair_lock_unlock(&held_lock);
+    // Each handed over at +1, as a handle is, so it is freed inside release_now as before.
+    while (ready.count) {
+        void *raw;
+        @autoreleasepool { raw = (__bridge_retained void *)ready.lastObject; [ready removeLastObject]; }
+        release_now(raw);
+    }
+}
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
     conc_drop(a->handle);
+    if (hold_release()) {
+        @autoreleasepool {
+            id peek = (__bridge id)(void *)(uintptr_t)a->handle;
+            // Heap-backed resources go at once as before: held, their heap space is not reused and the
+            // texture heaps grow without end (about 160 to 590 heaps in 6 minutes).
+            if ([peek conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)peek heap] != nil) {
+                peek = nil;
+                return release_now((void *)(uintptr_t)a->handle);
+            }
+            peek = nil;
+            id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+            // A command buffer being encoded now commits as last_serial + 1.
+            u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
+            os_unfair_lock_lock(&held_lock);
+            if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
+            [held_objects addObject:object];
+            [held_serials addObject:@(after)];
+            os_unfair_lock_unlock(&held_lock);
+        }
+        return 0;
+    }
+    return release_now((void *)(uintptr_t)a->handle);
+}
+static NTSTATUS release_now(void *raw)
+{
     @autoreleasepool {
-        id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+        id object = (__bridge_transfer id)raw;
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
@@ -2750,6 +2823,12 @@ static struct {
     // Render passes summed per size (the top five hide how many small ones add up).
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
 } gt;
+// VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
+// costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
+#define GP_MAX 128
+static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
+static double gp_ms[GP_MAX];
+static int gp_n;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
@@ -2767,6 +2846,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            if (k == 0 && rec[i].pipe) {
+                int g = -1;
+                for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
+                if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; }
+                if (g >= 0) { gp_ms[g] += ms; gp_enc[g]++; gp_calls[g] += rec[i].calls; }
+            }
             if (k == 1) {
                 int b = -1;
                 for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
@@ -2791,6 +2876,17 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
         }
+        if (gt.last_ns && gp_n) {
+            for (int r = 0; r < 10; r++) {
+                int best = -1;
+                for (int j = 0; j < gp_n; j++) if (gp_ms[j] > 0 && (best < 0 || gp_ms[j] > gp_ms[best])) best = j;
+                if (best < 0) break;
+                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %#llx %.0f ms in %llu encoders, %llu dispatches\n",
+                        gp_h[best], gp_ms[best], gp_enc[best], gp_calls[best]);
+                gp_ms[best] = -1;
+            }
+            gp_n = 0;
+        }
         if (gt.last_ns) {
             char line[400]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
             for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
@@ -2804,9 +2900,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+static void release_held(void);
 static NTSTATUS submit(void *p)
 {
     fast_cores();
+    release_held();
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
