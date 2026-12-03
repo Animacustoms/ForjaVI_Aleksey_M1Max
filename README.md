@@ -1,72 +1,72 @@
 # ForjaVI
 
-ForjaVI es una versión de ApplePickerVI preparada para jugar en Macs con Apple Silicon. Corre la versión Xbox Series del título como programa de Windows bajo Wine (Rosetta 2) y dibuja con un **backend Metal nativo** que habla directo con la GPU, sin D3DMetal.
+ForjaVI is a build of ApplePickerVI tuned for playing on Apple Silicon Macs. It runs the title's Xbox Series build as a Windows program under Wine (through Rosetta 2) and renders with a **native Metal backend** that talks straight to the GPU, with no D3DMetal in the way.
 
-**Solo código fuente.** Aquí no hay ningún archivo del juego: hace falta tu propia copia.
+**Source code only.** There are no game files in this repository: you need your own copy.
 
-## Qué aporta ForjaVI
+## What ForjaVI adds
 
-- **Perfiles listos para jugar**, de más rápido a más bonito: Baja, Balanceado, Medio, Alto, Ultra calidad y Ultra fps, más un **Recomendado** (el mejor equilibrio medido en un M2 Pro).
-- **Teclado y ratón al estilo PC**, con controles que cambian solos al conducir (ver abajo).
-- **Arreglos de Metal para M1/M2:** flags Apple10 y exposición, que quitaban el mundo 3D negro y los textos rotos.
-- **Medición de fluidez:** cada 5 s el registro da fps, el cuadro más lento y cuántos cuadros cayeron por debajo de 5 y de 8 fps.
-- **Espera dormida** (`VICTORY_MWAITX_WAKE=1`): el juego duerme mientras espera a la GPU en lugar de gastar procesador.
+- **Ready-to-play profiles**, from fastest to best-looking: Low, Balanced, Medium, High, Ultra Quality and Ultra FPS, plus **Recommended**, the best balance we measured on an M2 Pro.
+- **PC-style keyboard and mouse controls**, which switch to a driving layout on their own (see below).
+- **Metal fixes for M1/M2:** the Apple10 flags and the exposure fix, which cure a black 3D world and garbled text.
+- **Smoothness metrics:** every 5 seconds the log reports fps, the slowest frame, and how many frames dropped below 5 and 8 fps.
+- **Sleeping waits** (`VICTORY_MWAITX_WAKE=1`): the title sleeps while it waits on the GPU instead of spinning the CPU.
 
-## Rendimiento medido
+## Measured performance
 
-MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, perfil Series S, 1280x720, Metal nativo:
+MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, Series S profile, 1280×720, native Metal:
 
-| Perfil | fps | Comentario |
+| Profile | fps | Notes |
 |---|---|---|
-| Recomendado | ~8,5–9,3 | Filtrado 16x, sin desenfoque. El mejor equilibrio. |
-| Balanceado | ~9–10 | Imagen algo peor, mismos fps. |
-| Ultra calidad | ~6 | La mejor imagen. |
+| Recommended | ~8.5–9.3 | 16× anisotropic filtering, no motion blur. The best balance. |
+| Balanced | ~9–10 | Slightly worse image, same frame rate. |
+| Ultra Quality | ~6 | Best image. |
 
-Todas las pruebas y el método: [docs/BENCHMARKS-M2PRO.md](docs/BENCHMARKS-M2PRO.md). Con estos fps aún hay **tirones a 3–5 fps** al cargar texturas y zonas nuevas; es el siguiente objetivo.
+Every test and how it was measured: [docs/BENCHMARKS-M2PRO.md](docs/BENCHMARKS-M2PRO.md). At these frame rates there are still **stutters down to 3–5 fps** while new textures and areas stream in; that is the next thing to fix.
 
-## Requisitos
+## Requirements
 
-- Mac con Apple Silicon y **32 GB** (con 16 GB se queda sin memoria de GPU).
-- Xcode Command Line Tools, rustup, Homebrew y MinGW-w64.
-- Tu copia del título.
+- An Apple Silicon Mac with **32 GB** of memory (16 GB runs out of GPU memory).
+- Xcode Command Line Tools, rustup, Homebrew and MinGW-w64.
+- Your own copy of the title.
 
-## Compilar y jugar
+## Build and play
 
-Guía completa paso a paso: [docs/USO.md](docs/USO.md). En resumen:
+The full walkthrough is in [docs/USAGE.md](docs/USAGE.md). In short:
 
 ```bash
-./setup.sh                                   # dependencias y Wine
+./setup.sh                                   # dependencies and Wine
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-sh tools/macos/metal-bridge.sh target/metal-sharp tools/macos/gnullvm-cc.sh   # puente Metal
-tools/macos/forjavi-play.sh recomendado '<ruta Wine del ejecutable>'
+sh tools/macos/metal-bridge.sh target/metal-sharp tools/macos/gnullvm-cc.sh   # Metal bridge
+tools/macos/forjavi-play.sh recomendado '<Wine path to the executable>'
 ```
 
-`play-main-mac.sh` pone los valores medidos por defecto. Cualquier `VICTORY_*` que definas antes manda sobre ellos. Todos los interruptores están en [docs/](docs/).
+`play-main-mac.sh` supplies the measured defaults. Every switch is documented under [docs/](docs/).
 
-## Controles
+## Controls
 
-| Tecla | Acción |
+| Key | Action |
 |---|---|
-| WASD | moverse |
-| ratón | cámara |
-| clic izquierdo / derecho | disparar / apuntar |
-| Shift | correr |
-| Espacio | saltar |
-| Ctrl | agacharse |
-| R | cuerpo a cuerpo |
-| E / F | interactuar, subir y bajar |
-| Q | cubrirse |
-| Tab | rueda de armas |
-| C o clic central | mirar atrás |
-| flechas | teléfono / cruceta |
-| M | mapa |
-| Esc o P | pausa |
+| WASD | move |
+| mouse | camera |
+| left / right click | shoot / aim |
+| Shift | sprint |
+| Space | jump |
+| Ctrl | crouch |
+| R | melee |
+| E / F | interact, enter and exit |
+| Q | take cover |
+| Tab | weapon wheel |
+| C or middle click | look behind |
+| arrow keys | phone / D-pad |
+| M | map |
+| Esc or P | pause |
 
-**Conducción automática (experimental):** cuando el juego hace vibrar los gatillos (motor y frenos de un vehículo) los controles cambian solos (W acelera, S frena, A/D giran, Shift o Espacio freno de mano, F claxon) y vuelven 2,5 s después. Si no lo detecta, `V` cambia a mano; `VICTORY_AUTO_DRIVE=0` lo desactiva.
+**Automatic driving (experimental):** when the title rumbles the triggers (a vehicle's engine and brakes), the controls switch on their own: W accelerates, S brakes, A/D steer, Shift or Space is the handbrake, F honks. They switch back 2.5 s after the rumble stops. If it isn't picked up, press `V` to toggle by hand; `VICTORY_AUTO_DRIVE=0` turns detection off.
 
-## Créditos y licencia
+## Credits and license
 
-ForjaVI se basa en **ApplePickerVI** (antes Halfwave) y en **VIctory**, con el trabajo de halfwave50, Marvis, Pragyaan Gaur, maxdp66 y el resto de autores que aparecen en el historial de git. Los cambios de ForjaVI se añaden encima, conservando ese historial.
+ForjaVI builds on **ApplePickerVI** (formerly Halfwave) and **VIctory**, the work of halfwave50, Marvis, Pragyaan Gaur, maxdp66 and every other author in the git history. ForjaVI's changes sit on top of that history, which is kept intact.
 
-Licencia **GPL-3.0-or-later** (ver [LICENSE](LICENSE)). El README original de ApplePickerVI está en [docs/README-ApplePickerVI.md](docs/README-ApplePickerVI.md).
+Licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)). The original ApplePickerVI README is in [docs/README-ApplePickerVI.md](docs/README-ApplePickerVI.md).

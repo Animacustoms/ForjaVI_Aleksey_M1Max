@@ -2,7 +2,7 @@
 # Plays with a ForjaVI profile (native Metal, Series S, 720p).
 # Usage: tools/macos/forjavi-play.sh <profile> '<Windows path of the game executable>'
 #   profiles: recomendado (default), balanceado, baja, ultra-calidad
-# Run from the repository root after the build and bridge steps of docs/USO.md. Other VICTORY_* switches you set are passed on.
+# Run from the repository root after the build and bridge steps of docs/USAGE.md. Other VICTORY_* switches you set are passed on.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
 profile=${1:-recomendado}; exe=$2
