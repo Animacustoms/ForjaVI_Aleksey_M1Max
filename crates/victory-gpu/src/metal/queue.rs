@@ -600,11 +600,44 @@ pub(crate) fn run_ready() {
     pump(&mut s);
 }
 
+/// `VICTORY_METAL_HIGH_PRIORITY=1`: the threads a frame waits for (the submit
+/// and completion workers, and the pool that detiles textures inside the
+/// title's submission) run at Wine's `THREAD_PRIORITY_HIGHEST`. On Apple
+/// silicon a Wine thread's core kind follows its Mach priority (a QoS class is
+/// refused with EPERM), so this keeps them off the efficiency cores. Off by default.
+fn high_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_HIGH_PRIORITY").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("metal: submit, completion and texture threads at THREAD_PRIORITY_HIGHEST (VICTORY_METAL_HIGH_PRIORITY)");
+        }
+        on
+    })
+}
+
+/// Raises the calling thread to `THREAD_PRIORITY_HIGHEST` when [`high_priority`].
+fn raise_priority() {
+    if high_priority() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        // SAFETY: a plain call on our own thread.
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        if ok == 0 {
+            tracing::warn!("metal: SetThreadPriority(THREAD_PRIORITY_HIGHEST) failed");
+        }
+    }
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
+        if high_priority() {
+            // The global pool detiles viewed textures (`texture::refresh_viewed`) while the title's submission waits.
+            rayon::broadcast(|_| raise_priority());
+        }
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
+            raise_priority();
             let Some(m) = super::metal() else { return };
             loop {
                 let job = {
@@ -778,6 +811,7 @@ fn workers() {
             }
         });
         let _ = std::thread::Builder::new().name("victory metal completion".into()).spawn(|| {
+            raise_priority();
             let Some(m) = super::metal() else { return };
             loop {
                 let next = {
