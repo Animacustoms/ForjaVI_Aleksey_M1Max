@@ -600,20 +600,24 @@ pub(crate) fn run_ready() {
     pump(&mut s);
 }
 
-/// `VICTORY_METAL_HIGH_PRIORITY=1`: the threads a frame waits for (the submit
-/// and completion workers, and the pool that detiles textures inside the
-/// title's submission) run at Wine's `THREAD_PRIORITY_HIGHEST`. On Apple
-/// silicon a Wine thread's core kind follows its Mach priority (a QoS class is
-/// refused with EPERM), so this keeps them off the efficiency cores. Off by default.
-fn high_priority() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_METAL_HIGH_PRIORITY").is_ok_and(|v| v == "1");
-        if on {
-            tracing::info!("metal: submit, completion and texture threads at THREAD_PRIORITY_HIGHEST (VICTORY_METAL_HIGH_PRIORITY)");
+/// `VICTORY_METAL_HIGH_PRIORITY`: `1` runs the submit and completion workers
+/// at Wine's `THREAD_PRIORITY_HIGHEST`; `2` also the global pool that detiles
+/// textures inside the title's submission (one thread a CPU, more than the
+/// performance cores). On Apple silicon a Wine thread's core kind follows its
+/// Mach priority (a QoS class is refused with EPERM). Off (0) by default.
+fn priority_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = std::env::var("VICTORY_METAL_HIGH_PRIORITY").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(2);
+        if level > 0 {
+            tracing::info!(level, "metal: submit and completion threads (2: and the texture pool) at THREAD_PRIORITY_HIGHEST (VICTORY_METAL_HIGH_PRIORITY)");
         }
-        on
+        level
     })
+}
+
+fn high_priority() -> bool {
+    priority_level() > 0
 }
 
 /// Raises the calling thread to `THREAD_PRIORITY_HIGHEST` when [`high_priority`].
@@ -632,7 +636,7 @@ fn raise_priority() {
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        if high_priority() {
+        if priority_level() >= 2 {
             // The global pool detiles viewed textures (`texture::refresh_viewed`) while the title's submission waits.
             rayon::broadcast(|_| raise_priority());
         }
