@@ -12,6 +12,10 @@ ForjaVI is a build of ApplePickerVI tuned for playing on Apple Silicon Macs. It 
 - **Smoothness metrics:** every 5 seconds the log reports fps, the slowest frame, and how many frames dropped below 5 and 8 fps.
 - **Sleeping waits** (`VICTORY_MWAITX_WAKE=1`): the title sleeps while it waits on the GPU instead of spinning the CPU.
 
+## Tech stack
+
+**Rust** (about 334k lines) built as a Windows program, running under **Wine** (built from CrossOver's source) and **Rosetta 2**, with a **native Metal bridge** in Objective-C. Console shaders become DXIL and then Metal through Apple's **Metal Shader Converter**. The details, layer by layer: [docs/TECH-STACK.md](docs/TECH-STACK.md).
+
 ## Measured performance
 
 MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, Series S profile, 1280×720, native Metal:
