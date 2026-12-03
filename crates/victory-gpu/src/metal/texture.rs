@@ -435,6 +435,18 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     }
 }
 
+/// `VICTORY_METAL_UPLOAD_BUDGET_MB` in bytes; 0 when unset.
+fn upload_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let mb = std::env::var("VICTORY_METAL_UPLOAD_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if mb > 0 {
+            tracing::info!(mb, "metal: texture uploads looked at a frame capped (VICTORY_METAL_UPLOAD_BUDGET_MB)");
+        }
+        mb << 20
+    })
+}
+
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -501,7 +513,21 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
-    for t in todo {
+    // mac: `VICTORY_METAL_UPLOAD_BUDGET_MB=<n>`: at most about n MB of texture memory is looked at a frame (whole
+    // textures counted, at least one); the rest stay dirty for the next frames, taken from a rotating start so none
+    // waits for ever. Spreads streaming bursts that made single frames last 300 ms or more. Off when unset.
+    let budget = upload_budget();
+    let start = if budget > 0 && !todo.is_empty() { (frame as usize).wrapping_mul(7) % todo.len() } else { 0 };
+    let mut spent = 0u64;
+    for k in 0..todo.len() {
+        let t = &todo[(start + k) % todo.len()];
+        if budget > 0 {
+            let bytes = t.layout.as_ref().map_or(0, |l| l.size as u64);
+            if spent > 0 && spent + bytes > budget {
+                continue;
+            }
+            spent += bytes;
+        }
         if let Some(dw) = t.take_dirty(frame) {
             work.push(dw);
         }
