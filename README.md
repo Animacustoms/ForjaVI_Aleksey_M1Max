@@ -42,7 +42,7 @@ The full walkthrough is in [docs/USAGE.md](docs/USAGE.md). In short:
 ./setup.sh                                   # dependencies and Wine
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-sh tools/macos/metal-bridge.sh target/metal-sharp tools/macos/gnullvm-cc.sh   # Metal bridge
+sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh   # Metal bridge
 tools/macos/forjavi-play.sh recomendado '<Wine path to the executable>'
 ```
 

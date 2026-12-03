@@ -10,7 +10,7 @@ profile=${1:-recomendado}; exe=$2
 case "$profile" in recomendado|balanceado|baja|ultra-calidad) ;; *) echo "unknown profile: $profile"; exit 2 ;; esac
 export WINEMSYNC=1 VICTORY_PIPELINE_WAIT_MS=50 VICTORY_METAL_MSC_APPLE10_FLAGS=1 VICTORY_EXPOSURE_REALTIME=0
 export VICTORY_METAL_RESIDENCY_BATCH=1 VICTORY_METAL_WRITABLE_ALIAS=1 VICTORY_METAL_SERIAL_NO_BARRIER=1 VICTORY_PATCH_AMD=wait
-B=metal-sharp
+B=metal-forja
 case "$profile" in
   recomendado)   export VICTORY_METAL_CONCURRENT_PIPES=c52d2de583aa484a,e09a85fc9ec0122c VICTORY_MWAITX_WAKE=1 VICTORY_MWAITX_US=250
                  export VICTORY_METAL_HIGH_PRIORITY=1 VICTORY_PIPELINE_WAITED_FAST=1 VICTORY_METAL_ASYNC_RESIDENCY=1 ;;
