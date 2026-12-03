@@ -18,11 +18,11 @@ MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, perfil Series S, 1280x720, Metal nati
 
 | Perfil | fps | Comentario |
 |---|---|---|
-| Recomendado | ~8–10 | Filtrado 16x, sin desenfoque. El mejor equilibrio. |
+| Recomendado | ~8,5–9,3 | Filtrado 16x, sin desenfoque. El mejor equilibrio. |
 | Balanceado | ~9–10 | Imagen algo peor, mismos fps. |
-| Ultra calidad | ~7 | La mejor imagen. |
+| Ultra calidad | ~6 | La mejor imagen. |
 
-Con estos fps aún hay **tirones a 3–5 fps** al cargar texturas y zonas nuevas; es el siguiente objetivo.
+Todas las pruebas y el método: [docs/BENCHMARKS-M2PRO.md](docs/BENCHMARKS-M2PRO.md). Con estos fps aún hay **tirones a 3–5 fps** al cargar texturas y zonas nuevas; es el siguiente objetivo.
 
 ## Requisitos
 
@@ -32,12 +32,14 @@ Con estos fps aún hay **tirones a 3–5 fps** al cargar texturas y zonas nuevas
 
 ## Compilar y jugar
 
+Guía completa paso a paso: [docs/USO.md](docs/USO.md). En resumen:
+
 ```bash
 ./setup.sh                                   # dependencias y Wine
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
 sh tools/macos/metal-bridge.sh target/metal-sharp tools/macos/gnullvm-cc.sh   # puente Metal
-tools/macos/play-main-mac.sh '<ruta del ejecutable del juego>' --console series-s
+tools/macos/forjavi-play.sh recomendado '<ruta Wine del ejecutable>'
 ```
 
 `play-main-mac.sh` pone los valores medidos por defecto. Cualquier `VICTORY_*` que definas antes manda sobre ellos. Todos los interruptores están en [docs/](docs/).
