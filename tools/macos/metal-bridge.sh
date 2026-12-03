@@ -1293,7 +1293,15 @@ static void release_held(void)
     if (!hold_release()) return;
     // submit runs on a Wine thread with no autorelease pool of its own: without one, the autoreleased
     // subarray below kept every released object alive for ever (device memory 14.5 -> 19.7 GiB).
-    @autoreleasepool { release_held_in_pool(); }
+    // Freed on a queue of its own, not here: letting go of a wrap unmaps its memory and leaves the residency
+    // set, and while moving thousands come due at once, which held submit for 400-550 ms frames.
+    static dispatch_queue_t q;
+    static _Atomic int queued;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("victory.metal.release_held", DISPATCH_QUEUE_SERIAL); });
+    int no = 0;
+    if (!atomic_compare_exchange_strong(&queued, &no, 1)) return;
+    dispatch_async(q, ^{ atomic_store(&queued, 0); @autoreleasepool { release_held_in_pool(); } });
 }
 static void release_held_in_pool(void)
 {
