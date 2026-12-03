@@ -399,6 +399,12 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// mac: the last present, the slowest frame since the report, and the
+    /// frames slower than 200 ms (under 5 fps) and 125 ms (under 8 fps).
+    last: Option<Instant>,
+    worst_ns: u64,
+    under5: u32,
+    under8: u32,
 }
 
 /// How often the frame line is written.
@@ -431,6 +437,12 @@ impl Metal {
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         let since = *p.since.get_or_insert(now);
+        if let Some(last) = p.last.replace(now) {
+            let ns = (now - last).as_nanos() as u64;
+            p.worst_ns = p.worst_ns.max(ns);
+            p.under5 += u32::from(ns > 200_000_000);
+            p.under8 += u32::from(ns > 125_000_000);
+        }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
@@ -459,9 +471,13 @@ impl Metal {
                 pipelines = ?crate::pipeline::metal::made(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
+                worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
+                under5 = p.under5,
+                under8 = p.under8,
                 "metal frame summary"
             );
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.worst_ns, p.under5, p.under8) = (0, 0, 0);
         }
     }
 

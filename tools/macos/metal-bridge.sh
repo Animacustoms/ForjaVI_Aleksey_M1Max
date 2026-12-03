@@ -47,10 +47,27 @@ dll="$out/x86_64-windows/victory_metal.dll"
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+// VICTORY_METAL_QOS=1: a thread that submits or presents is raised to the user-interactive class once, so macOS
+// keeps it on the performance cores (Wine gives the title's threads Mach priorities that let them drift to the
+// efficiency cores). Off by default.
+static void fast_cores(void)
+{
+    static int on = -1;
+    static __thread int done;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_QOS"); on = e && strcmp(e, "0") != 0; }
+    if (!on || done) return;
+    done = 1;
+    int r = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    static _Atomic int told;
+    if (atomic_fetch_add(&told, 1) < 4) fprintf(stderr, "victory_metal: thread raised to user-interactive (VICTORY_METAL_QOS): %s\n", r ? strerror(r) : "ok");
+}
 #include <unistd.h>
 
 typedef uint32_t NTSTATUS;
@@ -984,6 +1001,7 @@ static void fg_submit(struct present_args *a)
 
 static NTSTATUS present(void *p)
 {
+    fast_cores();
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -2788,6 +2806,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
 
 static NTSTATUS submit(void *p)
 {
+    fast_cores();
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
