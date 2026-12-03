@@ -129,6 +129,8 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    // Patched fence waits sleeping for a write (`VICTORY_MWAITX_WAKE=1`).
+    moved();
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
@@ -139,6 +141,23 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
         !reached
     });
     S_OK
+}
+
+/// Told after every write of a title fence's value and after every landing:
+/// victory-hle sets it to wake the title's patched fence waits
+/// (`VICTORY_MWAITX_WAKE=1`, victory-loader's `amd`).
+static ON_MOVED: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what [`moved`] calls.
+pub fn on_moved(f: fn()) {
+    let _ = ON_MOVED.set(f);
+}
+
+/// A value the title may poll was written.
+pub(crate) fn moved() {
+    if let Some(f) = ON_MOVED.get() {
+        f();
+    }
 }
 
 /// Events the title waited on for a fence value, and their summed waits in

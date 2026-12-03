@@ -89,5 +89,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
     }
+    // `VICTORY_MWAITX_WAKE=1` (with `VICTORY_PATCH_AMD`): the patched fence
+    // waits sleep until a fence value is written.
+    #[cfg(windows)]
+    if victory_loader::amd::wake_mode() {
+        victory_gpu::fence::on_moved(victory_loader::amd::fence_moved);
+    }
     all
 }

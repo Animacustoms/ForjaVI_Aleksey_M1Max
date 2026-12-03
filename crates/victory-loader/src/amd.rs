@@ -251,6 +251,116 @@ extern "system" fn wait(line: *const u64) {
     WAITED[2].fetch_add(woken, Relaxed);
 }
 
+/// What a patched site calls: [`wait`], or with `VICTORY_MWAITX_WAKE=1`
+/// [`wake_wait`], which also gets the wait's target from `rsi` (the title's
+/// fence wait keeps it there, and the trampoline leaves it as it is: `rdx`
+/// is free, the instruction behind the site loads it).
+#[cfg(windows)]
+#[unsafe(naked)]
+extern "system" fn wait_from_site(_line: *const u64) {
+    core::arch::naked_asm!("mov rdx, rsi", "jmp {f}", f = sym wait_for)
+}
+
+#[cfg(windows)]
+extern "system" fn wait_for(line: *const u64, target: u64) {
+    if wake_mode() {
+        wake_wait(line, target)
+    } else {
+        wait(line)
+    }
+}
+
+/// `VICTORY_MWAITX_WAKE=1`: the patched fence waits sleep until a fence value
+/// is written ([`fence_moved`], which victory-gpu's fence writes call) or
+/// `VICTORY_MWAITX_US` (here 1000 by default) has passed, instead of
+/// yielding in a loop; and return at once if the value is at the target.
+#[cfg(windows)]
+pub fn wake_mode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MWAITX_WAKE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Bumped by every write of a title fence's value; what [`wake_wait`] waits
+/// on, and how many wait there.
+static FENCE_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FENCE_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+type WaitOnAddress = unsafe extern "system" fn(*const u32, *const u32, usize, *const i64) -> i32;
+#[cfg(windows)]
+type WakeAll = unsafe extern "system" fn(*const u32);
+
+#[cfg(windows)]
+fn ntdll_waits() -> Option<(WaitOnAddress, WakeAll)> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static FNS: std::sync::OnceLock<Option<(WaitOnAddress, WakeAll)>> = std::sync::OnceLock::new();
+    *FNS.get_or_init(|| {
+        // SAFETY: ntdll's exports by name, with these signatures.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            let wait = GetProcAddress(ntdll, c"RtlWaitOnAddress".as_ptr().cast())?;
+            let wake = GetProcAddress(ntdll, c"RtlWakeAddressAll".as_ptr().cast())?;
+            Some((
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddress>(wait),
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, WakeAll>(wake),
+            ))
+        }
+    })
+}
+
+/// A title fence's value was written: the patched waits wake
+/// (`VICTORY_MWAITX_WAKE=1`).
+#[cfg(windows)]
+pub fn fence_moved() {
+    use std::sync::atomic::Ordering::SeqCst;
+    FENCE_EPOCH.fetch_add(1, SeqCst);
+    if FENCE_WAITERS.load(SeqCst) > 0
+        && let Some((_, wake)) = ntdll_waits()
+    {
+        // SAFETY: our own word.
+        unsafe { wake(FENCE_EPOCH.as_ptr()) };
+    }
+}
+
+/// [`wait`] by sleeping: returns at once if the value at `line` is at
+/// `target` (the title's test: the difference's bit 55 clear), else once a
+/// fence value is written or the time is up. The title's loop tests the
+/// value again after it, as after any return of `mwaitx`.
+#[cfg(windows)]
+fn wake_wait(line: *const u64, target: u64) {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    static LIMIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let us: i64 = std::env::var("VICTORY_MWAITX_US")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1000);
+        -10 * us.max(1)
+    });
+    let started = std::time::Instant::now();
+    let reached = |v: u64| v.wrapping_sub(target) & (1 << 55) == 0;
+    FENCE_WAITERS.fetch_add(1, SeqCst);
+    let epoch = FENCE_EPOCH.load(SeqCst);
+    // SAFETY: the title's fence, which it reads right before and after.
+    let woken = if reached(unsafe { line.read_volatile() }) {
+        1
+    } else if let Some((wait_on, _)) = ntdll_waits() {
+        // SAFETY: our own word and a relative timeout of ours.
+        unsafe { wait_on(FENCE_EPOCH.as_ptr(), &epoch, 4, &limit) };
+        // SAFETY: as above.
+        u64::from(
+            unsafe { line.read_volatile() } != target && reached(unsafe { line.read_volatile() }),
+        )
+    } else {
+        std::thread::yield_now();
+        0
+    };
+    FENCE_WAITERS.fetch_sub(1, SeqCst);
+    WAITED[0].fetch_add(1, Relaxed);
+    WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    WAITED[2].fetch_add(woken, Relaxed);
+}
+
 /// `insertq dst, src, length, index` (`f2 [rex] 0f 78 /r ib ib`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Insert {
@@ -409,7 +519,9 @@ fn counts(found: &[(u64, Kind)]) -> [usize; 3] {
 pub fn wanted(value: Option<&str>) -> [bool; 3] {
     match value.map(str::trim) {
         Some("1") => [true; 3],
-        Some(names) => ["insertq", "clzero", "wait"].map(|k| names.split(',').any(|n| n.trim() == k)),
+        Some(names) => {
+            ["insertq", "clzero", "wait"].map(|k| names.split(',').any(|n| n.trim() == k))
+        }
         None => [false; 3],
     }
 }
@@ -516,7 +628,7 @@ pub fn patch(base: u64, info: &victory_pe::ImageInfo, wanted: [bool; 3]) -> Patc
             Kind::Wait => (
                 2,
                 WAIT_LEN,
-                wait_trampoline(wait as *const () as u64, *site, at),
+                wait_trampoline(wait_from_site as *const () as u64, *site, at),
             ),
         };
         let (Some(code), Some(jump)) = (code, crate::masked::jump(*site, len, at)) else {
@@ -767,7 +879,9 @@ mod tests {
             let mut site = super::LOOP_R10.to_vec();
             site.extend([0x9c, 0x41, 0x5b, 0xc3]);
             let s = zero_loop(&site).unwrap();
-            let code = page(&site, ZERO_LOOP, |site, at| zero_trampoline(&s, site, at).unwrap());
+            let code = page(&site, ZERO_LOOP, |site, at| {
+                zero_trampoline(&s, site, at).unwrap()
+            });
             let base = lines.0.as_mut_ptr() as usize;
             let (mut rax, flags): (usize, u64);
             let rcx_after: u64;
@@ -795,18 +909,33 @@ mod tests {
         fn a_patched_clzero_loop_zeroes_its_lines_and_ends_like_the_loop() {
             // Three lines from a line's start: rax ends on the limit.
             let (zeroed, rax, flags) = zero(128, 320);
-            assert!(zeroed.iter().enumerate().all(|(i, &z)| z == (128..320).contains(&i)));
+            assert!(
+                zeroed
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &z)| z == (128..320).contains(&i))
+            );
             assert_eq!(rax, 320);
             assert_eq!(flags & (CF | ZF), ZF);
             // From inside a line, the limit inside another: whole lines, and
             // rax past the limit.
             let (zeroed, rax, flags) = zero(128 + 5, 256 + 9);
-            assert!(zeroed.iter().enumerate().all(|(i, &z)| z == (128..320).contains(&i)));
+            assert!(
+                zeroed
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &z)| z == (128..320).contains(&i))
+            );
             assert_eq!(rax, 128 + 5 + 192);
             assert_eq!(flags & (CF | ZF), 0);
             // The limit not above the start: one pass all the same.
             let (zeroed, rax, _) = zero(512, 512);
-            assert!(zeroed.iter().enumerate().all(|(i, &z)| z == (512..576).contains(&i)));
+            assert!(
+                zeroed
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &z)| z == (512..576).contains(&i))
+            );
             assert_eq!(rax, 576);
         }
 
@@ -849,7 +978,9 @@ mod tests {
             let mut site = WAIT.to_vec();
             site.extend([0x9c, 0x5e, 0xc3]);
             let wait = victory_amd_test_wait as *const () as u64;
-            let code = page(&site, WAIT_LEN, |site, at| wait_trampoline(wait, site, at).unwrap());
+            let code = page(&site, WAIT_LEN, |site, at| {
+                wait_trampoline(wait, site, at).unwrap()
+            });
             for (value, pad) in [(7u64, 0usize), (u64::MAX, 8)] {
                 let fence = value;
                 let (rax, rcx, rdx, flags): (u64, u64, u64, u64);
@@ -885,7 +1016,11 @@ mod tests {
                         inout("xmm5") x[5],
                     );
                 }
-                assert_eq!(SEEN.load(Relaxed), (&raw const fence) as u64, "the fence's address");
+                assert_eq!(
+                    SEEN.load(Relaxed),
+                    (&raw const fence) as u64,
+                    "the fence's address"
+                );
                 assert_eq!((rax, rcx, rdx), (0, 2, value));
                 assert_eq!(r, [8, 9, 10, 11]);
                 assert_eq!(x, [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]);
@@ -912,9 +1047,52 @@ mod tests {
             assert!(n >= 2 && ns > 0 && woken <= n, "{n} {ns} {woken}");
         }
 
+        #[test]
+        fn a_waking_wait_returns_at_its_target_or_when_a_fence_moves() {
+            // At the target: at once.
+            let fence = AtomicU64::new(5);
+            let started = std::time::Instant::now();
+            wake_wait(fence.as_ptr(), 5);
+            assert!(started.elapsed() < std::time::Duration::from_millis(100));
+            // Below it: until another thread writes and tells (well before
+            // the 1 ms limit would have mattered, on an idle machine).
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    fence.store(6, Relaxed);
+                    fence_moved();
+                });
+                let mut passes = 0;
+                while fence.load(Relaxed) < 6 {
+                    wake_wait(fence.as_ptr(), 6);
+                    passes += 1;
+                }
+                assert!(passes >= 1);
+            });
+            // The trampoline's way in: the target from rsi.
+            let fence = AtomicU64::new(9);
+            let started = std::time::Instant::now();
+            // SAFETY: sets rsi to the target and calls the shim as a
+            // patched site does (rsi is callee-saved: restored around it).
+            unsafe {
+                core::arch::asm!(
+                    "push rsi", "mov rsi, {t}", "sub rsp, 0x28", "call {f}", "add rsp, 0x28", "pop rsi",
+                    t = in(reg) 9u64, f = sym wait_from_site, inout("rcx") fence.as_ptr() => _,
+                    clobber_abi("system"),
+                );
+            }
+            if wake_mode() {
+                assert!(started.elapsed() < std::time::Duration::from_millis(100));
+            }
+        }
+
         /// `insertq` as the exception handler emulates it (`crash::sse4a`).
         fn inserted(dst: u64, src: u64, bits: u8, at: u8) -> u64 {
-            let mask = if bits == 0 { u64::MAX } else { (1u64 << bits) - 1 };
+            let mask = if bits == 0 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
             dst & !(mask << at) | (src & mask) << at
         }
 
@@ -924,7 +1102,9 @@ mod tests {
                 // insertq xmm2, xmm3, bits, at; ret
                 let site = [0xf2, 0x0f, 0x78, 0xd3, bits, at, 0xc3];
                 let s = decode(&site).unwrap();
-                let code = page(&site, s.len, |site, at| insert_trampoline(&s, site, at).unwrap());
+                let code = page(&site, s.len, |site, at| {
+                    insert_trampoline(&s, site, at).unwrap()
+                });
                 let (dst, src) = (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64);
                 let (mut d, mut t) = (f64::from_bits(dst), f64::from_bits(0x5555_aaaa_5555_aaaa));
                 let mut source = f64::from_bits(src);
@@ -939,7 +1119,11 @@ mod tests {
                         inout("xmm0") t,
                     );
                 }
-                assert_eq!(d.to_bits(), inserted(dst, src, bits, at), "{bits} bits at {at}");
+                assert_eq!(
+                    d.to_bits(),
+                    inserted(dst, src, bits, at),
+                    "{bits} bits at {at}"
+                );
                 assert_eq!(source.to_bits(), src);
                 assert_eq!(t.to_bits(), 0x5555_aaaa_5555_aaaa);
             }
