@@ -2808,6 +2808,12 @@ static struct {
     // Render passes summed per size (the top five hide how many small ones add up).
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
 } gt;
+// VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
+// costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
+#define GP_MAX 128
+static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
+static double gp_ms[GP_MAX];
+static int gp_n;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
@@ -2825,6 +2831,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            if (k == 0 && rec[i].pipe) {
+                int g = -1;
+                for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
+                if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; }
+                if (g >= 0) { gp_ms[g] += ms; gp_enc[g]++; gp_calls[g] += rec[i].calls; }
+            }
             if (k == 1) {
                 int b = -1;
                 for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
@@ -2848,6 +2860,17 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 if (r->kind == 0) fprintf(stderr, "victory_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe);
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
+        }
+        if (gt.last_ns && gp_n) {
+            for (int r = 0; r < 10; r++) {
+                int best = -1;
+                for (int j = 0; j < gp_n; j++) if (gp_ms[j] > 0 && (best < 0 || gp_ms[j] > gp_ms[best])) best = j;
+                if (best < 0) break;
+                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %#llx %.0f ms in %llu encoders, %llu dispatches\n",
+                        gp_h[best], gp_ms[best], gp_enc[best], gp_calls[best]);
+                gp_ms[best] = -1;
+            }
+            gp_n = 0;
         }
         if (gt.last_ns) {
             char line[400]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
