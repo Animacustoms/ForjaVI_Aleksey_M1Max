@@ -238,7 +238,9 @@ pub(crate) fn present(
         return;
     };
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
+        let flushed = std::time::Instant::now();
         flush_submits();
+        super::waits::add(super::waits::Wait::RefitFlush, flushed.elapsed());
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
@@ -246,11 +248,14 @@ pub(crate) fn present(
         return;
     }
     {
+        let queued = std::time::Instant::now();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
         while *pending >= 1 {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         *pending += 1;
+        drop(pending);
+        super::waits::add(super::waits::Wait::PresentQueue, queued.elapsed());
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
 }
@@ -509,7 +514,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     super::pages::drain_bitmap();
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
+    let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
+    super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
     upload_viewed();
     complete();
     let mut s = state();

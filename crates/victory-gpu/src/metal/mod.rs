@@ -16,6 +16,7 @@ pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]
 mod tests;
+pub(crate) mod waits;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -445,6 +446,9 @@ impl Metal {
         }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        if args.waited_ns > 0 {
+            waits::add(waits::Wait::Drawable, Duration::from_nanos(args.waited_ns));
+        }
         if args.ok != 0 {
             p.size = (args.width, args.height);
         }
@@ -455,6 +459,7 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let waits = waits::line(&waits::take(), frames);
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
@@ -474,6 +479,8 @@ impl Metal {
                 worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
                 under5 = p.under5,
                 under8 = p.under8,
+                // Per frame: CPU time outside the GPU's command buffers, milliseconds/spans (`waits`).
+                waits = %waits,
                 "metal frame summary"
             );
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
