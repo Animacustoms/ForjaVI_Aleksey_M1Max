@@ -342,6 +342,10 @@ static void merge_bind(id<MTLRenderCommandEncoder> render, int stage, id<MTLBuff
 }
 // Encoders made, and the blit-type commands behind the blit ones.
 static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_copytex, cmd_download, cmd_clearuav;
+// VICTORY_METAL_CPU_TIMES=1: compute encoders by why they were opened (ENC_*), and depth twin syncs by mode
+// (K_SYNC_DEPTH: 0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8) with the texels' bytes they move.
+enum { ENC_TITLE, ENC_PASS_PREP, ENC_INDIRECT_SPLIT, ENC_DEPTH_SYNC, ENC_CLEAR_UAV, ENC_CAUSES };
+static _Atomic u64 enc_cause[ENC_CAUSES], sync_depth_n[6], sync_depth_bytes;
 // VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
 struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
@@ -3098,6 +3102,7 @@ static NTSTATUS submit(void *p)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
+        int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
         // on the same UAV without an intervening UAV barrier.
@@ -3122,6 +3127,7 @@ static NTSTATUS submit(void *p)
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+            atomic_fetch_add(&enc_cause[compute_cause], 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -3134,7 +3140,8 @@ static NTSTATUS submit(void *p)
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
-            [compute waitForFence:fence]; }
+            [compute waitForFence:fence]; } \
+        compute_cause = ENC_TITLE;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -3333,6 +3340,7 @@ static NTSTATUS submit(void *p)
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
                             // buffer reads, not indirect dispatch fetches).
                             END_COMPUTE
+                            compute_cause = ENC_INDIRECT_SPLIT;
                             COMPUTE
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
@@ -3682,6 +3690,7 @@ static NTSTATUS submit(void *p)
                             }
                             i += l;
                         }
+                        compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -3691,6 +3700,7 @@ static NTSTATUS submit(void *p)
                         RESET_COMPUTE_CACHE();
                     }
                     if (merge_jobs) {
+                        compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -3715,6 +3725,7 @@ static NTSTATUS submit(void *p)
                         if (n_rects_pass > 0) {
                             id<MTLComputePipelineState> ep = expand_rects_pipeline(0);
                             id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
+                            compute_cause = ENC_PASS_PREP;
                             COMPUTE
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
@@ -4043,11 +4054,16 @@ static NTSTATUS submit(void *p)
                 if (len != 6) { ok = 0; break; }
                 u64 mode = o[0], w = o[3], h = o[4];
                 if (!o[1] || !o[2] || !w || !h) break;
+                if (mode < 6) {
+                    atomic_fetch_add(&sync_depth_n[mode], 1);
+                    atomic_fetch_add(&sync_depth_bytes, w * h * (mode <= 1 ? 2 : mode <= 3 ? 4 : 1));
+                }
                 if (mode == 1 || mode == 3 || mode == 5) {
                     // Depth/stencil -> color uint twin: compute read of depth/stencil is valid on Metal.
                     u64 pidx = mode == 1 ? 1 : (mode == 3 ? 2 : 3);
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
+                    compute_cause = ENC_DEPTH_SYNC;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [compute setComputePipelineState:sp];
@@ -4081,6 +4097,7 @@ static NTSTATUS submit(void *p)
                         id<MTLBuffer> scratch = sp ? sync_depth_scratch_buf(bytes) : nil;
                         if (!scratch) break;
                         uint32_t stride = (uint32_t)(bpr / 4);
+                        compute_cause = ENC_DEPTH_SYNC;
                         COMPUTE
                         if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:sp];
@@ -4121,6 +4138,7 @@ static NTSTATUS submit(void *p)
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
+                compute_cause = ENC_CLEAR_UAV;
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:ap];
@@ -4154,6 +4172,7 @@ static NTSTATUS submit(void *p)
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
+                    compute_cause = ENC_CLEAR_UAV;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     [compute setComputePipelineState:cp];
@@ -4166,6 +4185,7 @@ static NTSTATUS submit(void *p)
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
+                    compute_cause = ENC_CLEAR_UAV;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
@@ -4693,6 +4713,14 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));
+    n += snprintf(line + n, sizeof line - n, " | compute encoders by cause: title %llu pass prep %llu indirect split %llu depth sync %llu clear uav %llu",
+                  atomic_exchange(&enc_cause[ENC_TITLE], 0), atomic_exchange(&enc_cause[ENC_PASS_PREP], 0),
+                  atomic_exchange(&enc_cause[ENC_INDIRECT_SPLIT], 0), atomic_exchange(&enc_cause[ENC_DEPTH_SYNC], 0),
+                  atomic_exchange(&enc_cause[ENC_CLEAR_UAV], 0));
+    n += snprintf(line + n, sizeof line - n, " | depth twin syncs u16->d %llu d->u16 %llu u32->d %llu d->u32 %llu u8->s %llu s->u8 %llu (%llu MB)",
+                  atomic_exchange(&sync_depth_n[0], 0), atomic_exchange(&sync_depth_n[1], 0), atomic_exchange(&sync_depth_n[2], 0),
+                  atomic_exchange(&sync_depth_n[3], 0), atomic_exchange(&sync_depth_n[4], 0), atomic_exchange(&sync_depth_n[5], 0),
+                  atomic_exchange(&sync_depth_bytes, 0) >> 20);
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0));
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
