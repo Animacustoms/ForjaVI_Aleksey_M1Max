@@ -243,6 +243,14 @@ static int merge_draws_on(void)
 enum { MERGE_IN, MERGE_OUT, MERGE_RUNS, MERGE_MERGED, MERGE_NOT_ARGS_ONLY, MERGE_OUTSIDE, MERGE_COUNTED,
        MERGE_NO_VARIANT, MERGE_SPLIT, MERGE_NO_SPACE, MERGE_COUNTERS };
 static _Atomic u64 merge_n[MERGE_COUNTERS];
+// MERGE_NOT_ARGS_ONLY by the kind (K_*, 31 for any above) of the first command other than arguments after
+// the run's last draw: what breaks runs (VICTORY_METAL_GPU_TIMES prints it with the merge line).
+static _Atomic u64 merge_break[32];
+static const char *const k_name[32] = {
+    "?", "dispatch", "barrier", "copy", "fill", "pass", "end pass", "render pipeline", "raster", "viewports",
+    "scissors", "blend color", "stencil ref", "args", "draw", "draw indexed", "draw mesh", "upload", "download",
+    "draw geometry", "copy texture", "indirect", "vertex buffers", "sync depth", "ambient", "clear uav",
+    "expand rects indirect", "margs", "?", "?", "?", "other"};
 // At most 128 draws a run (the merged program's search takes seven steps), 512 runs a pass.
 #define MERGE_MAX_RUN 128
 struct merge_run {
@@ -3095,6 +3103,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                         "128-draw split %llu; no merged pipeline %llu, count buffer or several records %llu, no scratch room %llu)\n",
                         mv[MERGE_IN], mv[MERGE_OUT], mv[MERGE_RUNS], mv[MERGE_MERGED], singles, mv[MERGE_NOT_ARGS_ONLY],
                         mv[MERGE_OUTSIDE], mv[MERGE_SPLIT], mv[MERGE_NO_VARIANT], mv[MERGE_COUNTED], mv[MERGE_NO_SPACE]);
+                char brk[600]; int bn = snprintf(brk, sizeof brk, "victory_metal: draw merge (5 s): other commands between, by the first after a run's last draw:");
+                for (int q = 0; q < 32; q++) {
+                    u64 v = atomic_exchange(&merge_break[q], 0);
+                    if (v && bn < (int)sizeof brk - 40) bn += snprintf(brk + bn, sizeof brk - bn, " %s %llu;", k_name[q], v);
+                }
+                fprintf(stderr, "%s\n", brk);
             }
         }
         if (gt.last_ns && gp_n) {
@@ -3596,6 +3610,7 @@ static NTSTATUS submit(void *p)
                     u64 run_n = 0;
                     const u64 *pend[4] = {NULL, NULL, NULL, NULL}; // K_MARGS since the last indirect draw
                     int args_only = 0;
+                    u64 breaker = 0; // the first command other than arguments since the last indirect draw
                     struct merge_job jobs_here[512];
                     u64 jobs_n = 0;
                     // Ends the run collected so far: two draws or more become a merged run.
@@ -3661,6 +3676,7 @@ static NTSTATUS submit(void *p)
                                     if (joins && !args_only) {
                                         joins = 0;
                                         atomic_fetch_add(&merge_n[MERGE_NOT_ARGS_ONLY], 1);
+                                        atomic_fetch_add(&merge_break[breaker < 32 ? breaker : 31], 1);
                                     } else if (joins && (!margs_alike(run_m[0][2], mm) || !margs_alike(run_m[0][1], pend[1]))) {
                                         joins = 0; atomic_fetch_add(&merge_n[MERGE_OUTSIDE], 1);
                                     } else if (joins && run_n >= MERGE_MAX_RUN) { joins = 0; atomic_fetch_add(&merge_n[MERGE_SPLIT], 1); }
@@ -3675,6 +3691,7 @@ static NTSTATUS submit(void *p)
                             for (int st = 0; st < 4; st++) pend[st] = NULL;
                             args_only = 1;
                         } else if (hk != K_ARGS) {
+                            if (args_only) breaker = hk;
                             args_only = 0;
                         }
                         i += l;
