@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod bridge;
+pub(crate) mod discards;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
@@ -463,6 +464,9 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            if discards::on() {
+                tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
+            }
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
