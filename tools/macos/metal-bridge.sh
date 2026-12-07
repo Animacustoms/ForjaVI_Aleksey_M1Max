@@ -1988,8 +1988,11 @@ static NTSTATUS make_pipeline(void *p)
         if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
             if (getenv("VICTORY_METAL_GPU_TIMES"))
-                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu width %lu group memory %lu\n",
+                        a->handle, a->len, h, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
             if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
