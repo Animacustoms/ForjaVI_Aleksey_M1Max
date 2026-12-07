@@ -2977,7 +2977,8 @@ static id<MTLCounterSet> gt_set;
 // groups and threads, a pass's size). For finding what the GPU time is spent
 // on; off by default (a counter sample buffer is made for every submission).
 #define GT_MAX 1024
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; };
+// `cause`: a compute encoder's ENC_* (why it was opened); render and blit go by `kind`.
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause; u64 pipe; };
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -2999,6 +3000,11 @@ static struct {
     double top_ms[5]; struct gt_rec top[5];
     // Render passes summed per size (the top five hide how many small ones add up).
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
+    // GPU time between one encoder's end and the next one's start in the same command buffer, by the
+    // next encoder: compute by cause (ENC_*), then render, then blit. `gap_none`: the next started at
+    // or before the last one ended; `gap_unsampled`: a timestamp missing. Command buffers' fill of
+    // GT_MAX: the most encoders timed in one, those that reached GT_MAX, encoders left untimed.
+    double gap_ms[ENC_CAUSES + 2]; u64 gap_n[ENC_CAUSES + 2], gap_none, gap_unsampled, max_n, full_cbs, untimed;
 } gt;
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
@@ -3006,7 +3012,7 @@ static struct {
 static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
 static double gp_ms[GP_MAX];
 static int gp_n;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
     if (!data || data.length < 16 * (NSUInteger)n) return;
@@ -3039,7 +3045,21 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             for (int j = 1; j < 5; j++) if (gt.top_ms[j] < gt.top_ms[worst]) worst = j;
             if (ms > gt.top_ms[worst]) { gt.top_ms[worst] = ms; gt.top[worst] = rec[i]; }
         }
+        // The records are the command buffer's first `n` encoders in the order they were encoded (timing
+        // stops only at GT_MAX), so record i - 1 is the encoder before record i.
+        for (int i = 1; i < n; i++) {
+            uint64_t end_prev = t[2 * i - 1], start_cur = t[2 * i];
+            if (end_prev == ~0ull || start_cur == ~0ull) { gt.gap_unsampled++; continue; }
+            if (start_cur <= end_prev) { gt.gap_none++; continue; }
+            int g = rec[i].kind == 1 ? ENC_CAUSES : rec[i].kind == 2 ? ENC_CAUSES + 1
+                  : rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
+            gt.gap_ms[g] += (double)(start_cur - end_prev) * gt.ns_per_tick / 1e6;
+            gt.gap_n[g]++;
+        }
     }
+    if ((u64)n > gt.max_n) gt.max_n = (u64)n;
+    if (n >= GT_MAX) gt.full_cbs++;
+    gt.untimed += (u64)(untimed > 0 ? untimed : 0);
     gt.submits++;
     u64 now = now_ns();
     if (now - gt.last_ns > 5000000000ull) {
@@ -3053,6 +3073,17 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 else if (r->kind == 2) fprintf(stderr, "victory_metal:   %6.2f ms blit, %u commands\n", gt.top_ms[j], r->calls);
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
+            // A render pass is timed from its vertex start to its fragment end: its load and store actions
+            // fall in the gaps before and after it.
+            fprintf(stderr, "victory_metal: gpu gaps before encoders (5 s, within a command buffer): compute title %.0f ms/%llu, "
+                    "pass prep %.0f ms/%llu, indirect split %.0f ms/%llu, depth sync %.0f ms/%llu, clear uav %.0f ms/%llu, "
+                    "render %.0f ms/%llu, blit %.0f ms/%llu; none or overlapping %llu, unsampled %llu; timed encoders per "
+                    "command buffer at most %llu of %d, command buffers full %llu, encoders untimed %llu\n",
+                    gt.gap_ms[ENC_TITLE], gt.gap_n[ENC_TITLE], gt.gap_ms[ENC_PASS_PREP], gt.gap_n[ENC_PASS_PREP],
+                    gt.gap_ms[ENC_INDIRECT_SPLIT], gt.gap_n[ENC_INDIRECT_SPLIT], gt.gap_ms[ENC_DEPTH_SYNC], gt.gap_n[ENC_DEPTH_SYNC],
+                    gt.gap_ms[ENC_CLEAR_UAV], gt.gap_n[ENC_CLEAR_UAV], gt.gap_ms[ENC_CAUSES], gt.gap_n[ENC_CAUSES],
+                    gt.gap_ms[ENC_CAUSES + 1], gt.gap_n[ENC_CAUSES + 1], gt.gap_none, gt.gap_unsampled,
+                    gt.max_n, GT_MAX, gt.full_cbs, gt.untimed);
             if (merge_draws_on()) {
                 u64 mv[MERGE_COUNTERS];
                 for (int q = 0; q < MERGE_COUNTERS; q++) mv[q] = atomic_exchange(&merge_n[q], 0);
@@ -3086,6 +3117,8 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
+        memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n);
+        gt.gap_none = 0; gt.gap_unsampled = 0; gt.max_n = 0; gt.full_cbs = 0; gt.untimed = 0;
     }
     os_unfair_lock_unlock(&gt_lock);
 }
@@ -3104,7 +3137,7 @@ static NTSTATUS submit(void *p)
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
         id<MTLCounterSampleBuffer> gt_sb = nil;
         struct gt_rec gt_rec[GT_MAX];
-        int gt_n = 0;
+        int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
             MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
@@ -3156,9 +3189,9 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
-                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->cause = (uint32_t)compute_cause; \
             } else { \
-                gt_cur = NULL; \
+                gt_cur = NULL; if (gt_sb) gt_untimed++; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             [compute waitForFence:fence]; } \
@@ -3172,7 +3205,7 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
                 gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; \
             } else { \
-                gt_cur = NULL; \
+                gt_cur = NULL; if (gt_sb) gt_untimed++; \
                 blit = [commands blitCommandEncoder]; \
             } \
             [blit waitForFence:fence]; } \
@@ -3872,6 +3905,7 @@ static NTSTATUS submit(void *p)
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
                 } else {
                     gt_cur = NULL;
+                    if (gt_sb) gt_untimed++;
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
@@ -4280,7 +4314,7 @@ static NTSTATUS submit(void *p)
         [commands encodeSignalEvent:event value:serial];
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
-        int gt_count = gt_n;
+        int gt_count = gt_n, gt_missed = gt_untimed;
         double tl_commit = tl_on() ? tl_now() : 0;
         unsigned tl_nec = 0, tl_nd = 0, tl_ner = 0, tl_ndraw = 0;
         for (int q = 0; tl_commit > 0 && gt_copy && q < gt_count; q++) {
@@ -4292,7 +4326,7 @@ static NTSTATUS submit(void *p)
             (void)scratch;
             (void)tlab;
             if (gt_copy) {
-                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
+                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed);
                 free(gt_copy);
             }
             if (done.status == MTLCommandBufferStatusError && error_word) {
