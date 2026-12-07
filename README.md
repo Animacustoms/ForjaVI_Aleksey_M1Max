@@ -1,76 +1,77 @@
-# ForjaVI
+# ForjaVI — Apple M1 Max Fork (32 GB)
 
-ForjaVI is a build of ApplePickerVI tuned for playing on Apple Silicon Macs. It runs the title's Xbox Series build as a Windows program under Wine (through Rosetta 2) and renders with a **native Metal backend** that talks straight to the GPU, with no D3DMetal in the way.
+A performance-focused fork of [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI) tuned, patched, and benchmarked specifically for **MacBook Pro 16" (Apple M1 Max, 32-core GPU, 32 GB RAM)**.
 
-**Source code only.** There are no game files in this repository: you need your own copy.
+**Source code only.** Like the upstream project, this repository contains no game files — you need your own copy of the Xbox Series build.
 
-## What ForjaVI adds
+---
 
-- **Ready-to-play profiles**, from fastest to best-looking: Low, Balanced, Medium, High, Ultra Quality and Ultra FPS, plus **Recommended**, the best balance we measured on an M2 Pro.
-- **PC-style keyboard and mouse controls**, which switch to a driving layout on their own (see below).
-- **Metal fixes for M1/M2:** the Apple10 flags and the exposure fix, which cure a black 3D world and garbled text.
-- **Smoothness metrics:** every 5 seconds the log reports fps, the slowest frame, and how many frames dropped below 5 and 8 fps.
-- **Sleeping waits** (`VICTORY_MWAITX_WAKE=1`): the title sleeps while it waits on the GPU instead of spinning the CPU.
+## What This Fork Adds (Code + Tuning)
 
-## Tech stack
+### 1. Code-Level Optimizations
+* **Indirect Mesh Draw Merging (`VICTORY_MERGE_DRAWS=1`):** Merges consecutive indirect mesh draws sharing the same pipeline and state into single calls (up to 128 draws per run, parallel prefix sums in `merge_runs`, 7-step binary search in `victory-shader`). Cuts Metal's ~4.3 µs per-draw dispatch overhead on Apple7 (M1) GPUs.
+* **Fast Zero-Multiply Path (`VICTORY_LEGACY_MUL=plain`):** Local patch that removes legacy zero-mul checks for extra shader throughput (visually clean in tested scenes).
 
-**Rust** (about 334k lines) built as a Windows program, running under **Wine** (built from CrossOver's source) and **Rosetta 2**, with a **native Metal bridge** in Objective-C. Console shaders become DXIL and then Metal through Apple's **Metal Shader Converter**. The details, layer by layer: [docs/TECH-STACK.md](docs/TECH-STACK.md).
+### 2. Performance-Boosting Launch Flags
+Combined with the patches above, these runtime flags squeeze out significant extra FPS on M1 Max:
+* **`VICTORY_METAL_SERIAL_COMPUTE=0`** — removes forced serialization between compute dispatches, unlocking major GPU throughput gains.
+* **`VICTORY_F16_HOST=1`** — enables host-side F16 handling (~3 ms / +3–5% frame time reduction).
+* **`VICTORY_TIME_STEP_MAX=0.05`** — caps frame delta at 50 ms so animations don't run sped up at 12–16 fps.
+* **`VICTORY_AUTO_DRIVE=0`** — disables automatic driving control switching for consistent KB/M input.
 
-## Measured performance
+---
 
-MacBook Pro **M2 Pro, 32 GB**, macOS 27.2, Series S profile, 1280×720, native Metal:
+## Measured Performance (M1 Max, 32 GB, Recommended, 1280×720)
 
-| Profile | fps | Notes |
-|---|---|---|
-| Recommended | ~9.9 (10–11 in light areas) | 16× anisotropic filtering, no motion blur. The best balance. |
-| Balanced | ~9–10 | Slightly worse image, same frame rate. |
-| Ultra Quality | ~6 | Best image. |
+| Scenario | Baseline (no merge) | With `VICTORY_MERGE_DRAWS=1` + Flags | Gain |
+|---|---|---|---|
+| Standing still (A2/B2) | 10.57 fps (93.9 ms GPU) | **11.90 fps** (83.2 ms GPU) | **−10.7 ms (+12.6%)** |
+| Standing still (tuned stack) | — | **12.4–13.3 fps** (~75–79 ms GPU) | — |
+| Camera rotation | ~14.6 fps (~67.5 ms GPU) | **~16.2 fps** (~61.0 ms GPU) | **−6.5 ms (+11.0%)** |
+| Live driving (open world) | — | **~12 fps avg** (10.5–14.5 fps) | 0 GPU errors |
 
-Every test and how it was measured: [docs/BENCHMARKS-M2PRO.md](docs/BENCHMARKS-M2PRO.md). At these frame rates there are still **stutters down to 3–5 fps** while new textures and areas stream in; that is the next thing to fix.
+* **Indirect mesh draw calls:** reduced **3.5×** standing (`~4,450 → ~1,270` per frame) and **3.8×** while driving (`~264k → ~70k` per 5 s, ~84% merged).
 
-## Requirements
+---
 
-- An Apple Silicon Mac with **32 GB** of memory (16 GB runs out of GPU memory).
-- Xcode Command Line Tools, rustup, Homebrew and MinGW-w64.
-- Your own copy of the title.
+## Build & Launch (M1 Max)
 
-## Build and play
+### Requirements
+* Apple Silicon Mac with **32 GB RAM** (16 GB runs out of GPU memory).
+* Xcode Command Line Tools, `rustup`, Homebrew, and MinGW-w64.
 
-The full walkthrough is in [docs/USAGE.md](docs/USAGE.md). In short:
-
+### Build
 ```bash
 ./setup.sh                                   # dependencies and Wine
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh   # Metal bridge
-tools/macos/forjavi-play.sh recomendado '<Wine path to the executable>'
-```
+sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 
-`play-main-mac.sh` supplies the measured defaults. Every switch is documented under [docs/](docs/).
+### Recommended Launch Command
+```bash
+VICTORY_MERGE_DRAWS=1 \
+VICTORY_F16_HOST=1 \
+VICTORY_LEGACY_MUL=plain \
+VICTORY_METAL_SERIAL_COMPUTE=0 \
+VICTORY_TIME_STEP_MAX=0.05 \
+VICTORY_AUTO_DRIVE=0 \
+VICTORY_DATA_DIR='Z:\Users\<you>\forja-data' \
+tools/macos/forjavi-play.sh recomendado '<Wine game_scarlett_master.exe path to>'
 
-## Controls
+Tested & Discarded on M1 Max (Not Included)
+Encoder overlap (OVERLAP=1): 93% of encoders follow a title barrier anyway; 13.3 → 13.1 fps.
 
-| Key | Action |
-|---|---|
-| WASD | move |
-| mouse | camera |
-| left / right click | shoot / aim |
-| Shift | sprint |
-| Space | jump |
-| Ctrl | crouch |
-| R | melee |
-| E / F | interact, enter and exit |
-| Q | take cover |
-| Tab | weapon wheel |
-| C or middle click | look behind |
-| arrow keys | phone / D-pad |
-| M | map |
-| Esc or P | pause |
+Object-stage mesh dispatch (MESH_OBJECT=1): Cut bridge pre-pass compute by ~75%, but increased render → render idle (~95 → ~430 ms per 5 s); net slowdown 12.5 → 11.9–12.1 fps.
 
-**Automatic driving (experimental):** when the title rumbles the triggers (a vehicle's engine and brakes), the controls switch on their own: W accelerates, S brakes, A/D steer, Shift or Space is the handbrake, F honks. They switch back 2.5 s after the rumble stops. If it isn't picked up, press `V` to toggle by hand; `VICTORY_AUTO_DRIVE=0` turns detection off.
+Mid-frame MTLTextureUsageShaderWrite removal: Causes GPU faults and ~1 fps on M1 Max.
 
-## Credits and license
+FLOAT_EMU=plain: No measurable effect on M1.
 
-ForjaVI builds on **ApplePickerVI** (formerly Halfwave) and **VIctory**, the work of halfwave50, Marvis, Pragyaan Gaur, maxdp66 and every other author in the git history. ForjaVI's changes sit on top of that history, which is kept intact.
+Upstream Base, Controls & License
+This fork builds on devkingsos/ForjaVI (originally based on ApplePickerVI and VIctory by halfwave50, Marvis, Pragyaan Gaur, maxdp66, and contributors):
 
-Licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)). The original ApplePickerVI README is in [docs/README-ApplePickerVI.md](docs/README-ApplePickerVI.md).
+Architecture: ~334k lines of Rust running under Wine + Rosetta 2, with a native Objective-C Metal bridge and Apple's Metal Shader Converter (see docs/TECH-STACK.md).
+
+Controls & Switches: Full keyboard/mouse layout, profiles, and environment switches are documented in docs/USAGE.md and docs/.
+
+License: Licensed under GPL-3.0-or-later (see LICENSE).
