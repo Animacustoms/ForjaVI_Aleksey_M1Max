@@ -3009,10 +3009,13 @@ static struct {
     // Render passes summed per size (the top five hide how many small ones add up).
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
     // GPU time between one encoder's end and the next one's start in the same command buffer, by the
-    // next encoder: compute by cause (ENC_*), then render, then blit. `gap_none`: the next started at
-    // or before the last one ended; `gap_unsampled`: a timestamp missing. Command buffers' fill of
-    // GT_MAX: the most encoders timed in one, those that reached GT_MAX, encoders left untimed.
-    double gap_ms[ENC_CAUSES + 2]; u64 gap_n[ENC_CAUSES + 2], gap_none, gap_unsampled, max_n, full_cbs, untimed;
+    // next encoder: compute by cause (ENC_*), then render, then blit, then (ENC_CAUSES + 2) any encoder
+    // after one or more without timestamps, from the last that had them. `gap_none`: the next started
+    // at or before the last one ended; `gap_unsampled`: encoders without timestamps; `gap_wild`: gaps
+    // over a second, left out. Command buffers' fill of GT_MAX: the most encoders timed in one, those
+    // that reached GT_MAX, encoders left untimed.
+    double gap_ms[ENC_CAUSES + 3];
+    u64 gap_n[ENC_CAUSES + 3], gap_none, gap_unsampled, gap_wild, max_n, full_cbs, untimed;
 } gt;
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
@@ -3033,7 +3036,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     if (gt.ns_per_tick > 0) {
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
-            if (a == ~0ull || b == ~0ull || b < a) continue;
+            if (a == ~0ull || b == ~0ull || b < a || (a == 0 && b != 0)) continue;
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
@@ -3054,15 +3057,30 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             if (ms > gt.top_ms[worst]) { gt.top_ms[worst] = ms; gt.top[worst] = rec[i]; }
         }
         // The records are the command buffer's first `n` encoders in the order they were encoded (timing
-        // stops only at GT_MAX), so record i - 1 is the encoder before record i.
-        for (int i = 1; i < n; i++) {
-            uint64_t end_prev = t[2 * i - 1], start_cur = t[2 * i];
-            if (end_prev == ~0ull || start_cur == ~0ull) { gt.gap_unsampled++; continue; }
-            if (start_cur <= end_prev) { gt.gap_none++; continue; }
-            int g = rec[i].kind == 1 ? ENC_CAUSES : rec[i].kind == 2 ? ENC_CAUSES + 1
-                  : rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
-            gt.gap_ms[g] += (double)(start_cur - end_prev) * gt.ns_per_tick / 1e6;
-            gt.gap_n[g]++;
+        // stops only at GT_MAX). A render pass is sampled at stage boundaries, and a stage that did not
+        // run leaves its sample 0 (not ~0): taken from 0, a gap was the GPU clock itself (thousands of
+        // seconds). So 0 is no timestamp too, and the gap is from the last encoder that had both.
+        uint64_t last_end = 0;
+        int across = 0;
+        for (int i = 0; i < n; i++) {
+            uint64_t start_cur = t[2 * i], end_cur = t[2 * i + 1];
+            if (!start_cur || !end_cur || start_cur == ~0ull || end_cur == ~0ull || end_cur < start_cur) {
+                gt.gap_unsampled++;
+                if (last_end) across = 1;
+                continue;
+            }
+            if (last_end) {
+                if (start_cur <= last_end) gt.gap_none++;
+                else {
+                    double ms = (double)(start_cur - last_end) * gt.ns_per_tick / 1e6;
+                    int g = across ? ENC_CAUSES + 2 : rec[i].kind == 1 ? ENC_CAUSES : rec[i].kind == 2 ? ENC_CAUSES + 1
+                          : rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
+                    if (ms > 1000.0) gt.gap_wild++;
+                    else { gt.gap_ms[g] += ms; gt.gap_n[g]++; }
+                }
+            }
+            last_end = end_cur;
+            across = 0;
         }
     }
     if ((u64)n > gt.max_n) gt.max_n = (u64)n;
@@ -3085,12 +3103,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             // fall in the gaps before and after it.
             fprintf(stderr, "victory_metal: gpu gaps before encoders (5 s, within a command buffer): compute title %.0f ms/%llu, "
                     "pass prep %.0f ms/%llu, indirect split %.0f ms/%llu, depth sync %.0f ms/%llu, clear uav %.0f ms/%llu, "
-                    "render %.0f ms/%llu, blit %.0f ms/%llu; none or overlapping %llu, unsampled %llu; timed encoders per "
+                    "render %.0f ms/%llu, blit %.0f ms/%llu, after encoders without timestamps %.0f ms/%llu; none or overlapping %llu, "
+                    "encoders without timestamps %llu, over 1 s (left out) %llu; timed encoders per "
                     "command buffer at most %llu of %d, command buffers full %llu, encoders untimed %llu\n",
                     gt.gap_ms[ENC_TITLE], gt.gap_n[ENC_TITLE], gt.gap_ms[ENC_PASS_PREP], gt.gap_n[ENC_PASS_PREP],
                     gt.gap_ms[ENC_INDIRECT_SPLIT], gt.gap_n[ENC_INDIRECT_SPLIT], gt.gap_ms[ENC_DEPTH_SYNC], gt.gap_n[ENC_DEPTH_SYNC],
                     gt.gap_ms[ENC_CLEAR_UAV], gt.gap_n[ENC_CLEAR_UAV], gt.gap_ms[ENC_CAUSES], gt.gap_n[ENC_CAUSES],
-                    gt.gap_ms[ENC_CAUSES + 1], gt.gap_n[ENC_CAUSES + 1], gt.gap_none, gt.gap_unsampled,
+                    gt.gap_ms[ENC_CAUSES + 1], gt.gap_n[ENC_CAUSES + 1], gt.gap_ms[ENC_CAUSES + 2], gt.gap_n[ENC_CAUSES + 2],
+                    gt.gap_none, gt.gap_unsampled, gt.gap_wild,
                     gt.max_n, GT_MAX, gt.full_cbs, gt.untimed);
             if (merge_draws_on()) {
                 u64 mv[MERGE_COUNTERS];
@@ -3132,7 +3152,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
         memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n);
-        gt.gap_none = 0; gt.gap_unsampled = 0; gt.max_n = 0; gt.full_cbs = 0; gt.untimed = 0;
+        gt.gap_none = 0; gt.gap_unsampled = 0; gt.gap_wild = 0; gt.max_n = 0; gt.full_cbs = 0; gt.untimed = 0;
     }
     os_unfair_lock_unlock(&gt_lock);
 }
