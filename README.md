@@ -57,7 +57,7 @@ VICTORY_METAL_SERIAL_COMPUTE=0 \
 VICTORY_TIME_STEP_MAX=0.05 \
 VICTORY_AUTO_DRIVE=0 \
 VICTORY_DATA_DIR='Z:\Users\<you>\forja-data' \
-tools/macos/forjavi-play.sh recomendado '<Wine game_scarlett_master.exe path to>'
+tools/macos/forjavi-play.sh recomendado '<Wine game.exe path to>'
 ```
 
 ---
