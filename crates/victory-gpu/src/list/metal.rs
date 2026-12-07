@@ -808,8 +808,11 @@ impl Recording {
                         Some(Root::View(a)) => Some(*a),
                         _ => None,
                     });
+                    // A merged draw's table (VICTORY_MERGE_DRAWS): the bridge writes its address.
+                    let draw_table = matches!(param.kind, ParamKind::Srv) && title_slot == Some(victory_shader::emit::DRAW_TABLE);
                     let gpu = match slot_addr {
                         _ if strides => self.view_twin().and_then(|t| t.strides()).unwrap_or(0),
+                        _ if draw_table => 0,
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
                             let cap: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 256 << 20 };
@@ -2443,6 +2446,9 @@ impl Recording {
             _ => None,
         };
         let Some(p) = self.bind_draw() else { return true };
+        if kind == 3 && p.mesh && count.is_null() && max == 1 && crate::pipeline::merge_draws() {
+            self.merge_args();
+        }
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
@@ -2467,6 +2473,75 @@ impl Recording {
         }
         true
     }
+}
+
+impl Recording {
+    /// `VICTORY_MERGE_DRAWS`: the merged pipeline's arguments for the
+    /// indirect mesh draw about to be recorded, each stage's with where its
+    /// user data and its draw-table address sit (`Stream::merge_args`), so
+    /// the bridge can merge a run of such draws; nothing without a merged
+    /// pipeline or where a stage's arguments cannot be made.
+    fn merge_args(&mut self) {
+        let Some(m) = crate::pipeline::metal_merged(self.pipeline as This) else { return };
+        let heaps = self.heap_handles();
+        let mut made = Vec::with_capacity(m.stages.len());
+        for i in 0..m.stages.len() {
+            let stage = match m.stages[i].1 {
+                Visibility::Pixel => RenderStage::Fragment,
+                Visibility::Mesh => RenderStage::Mesh,
+                _ => return,
+            };
+            let (mut args, mut fixes) = (Vec::new(), Vec::new());
+            if !self.arguments_into(m, i, false, &mut args, &mut fixes) {
+                return;
+            }
+            made.push((stage, args, fixes, merged_layout(m, i)));
+        }
+        let s = &mut self.current.stream;
+        for (stage, args, fixes, (user_at, user_dwords, table_at)) in &made {
+            s.merge_args(*stage, heaps, args, *user_at, *user_dwords, *table_at, m.handle);
+            s.fix_bytes(fixes);
+        }
+    }
+}
+
+/// Where stage `stage`'s root arguments for pipeline `p` hold its user data
+/// (byte offset, dwords) and its draw table's address (byte offset,
+/// `u64::MAX` for none), as `Recording::arguments_into` lays them out.
+fn merged_layout(p: &crate::pipeline::metal::MetalPipeline, stage: usize) -> (u64, u64, u64) {
+    let (_, visibility) = &p.stages[stage];
+    let binding = &p.layout.stages[stage];
+    let seen = |v: Visibility| v == *visibility || v == Visibility::All;
+    let (mut off, mut user, mut table) = (0usize, (0u64, 0u64), u64::MAX);
+    for (index, param) in p.layout.root.params.iter().enumerate() {
+        if !seen(param.visibility) {
+            continue;
+        }
+        let index = index as u32;
+        match param.kind {
+            ParamKind::Constants { dwords } => {
+                if binding.user_data.is_some_and(|(at, _)| at == index) {
+                    user = (off as u64, dwords as u64);
+                }
+                off += dwords as usize * 4;
+            }
+            _ => {
+                off = off.next_multiple_of(8);
+                let slot = binding
+                    .root_cbvs
+                    .iter()
+                    .chain(&binding.root_srvs)
+                    .chain(&binding.root_uavs)
+                    .find(|(_, at)| *at == index)
+                    .map(|(slot, _)| *slot);
+                if matches!(param.kind, ParamKind::Srv) && slot == Some(victory_shader::emit::DRAW_TABLE) {
+                    table = off as u64;
+                }
+                off += 8;
+            }
+        }
+    }
+    (user.0, user.1, table)
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {

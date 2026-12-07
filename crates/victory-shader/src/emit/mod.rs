@@ -315,6 +315,8 @@ mod clean_tests;
 #[cfg(test)]
 mod mac_tests;
 #[cfg(test)]
+mod merged_tests;
+#[cfg(test)]
 mod mark_tests;
 #[cfg(test)]
 mod mask_flag_tests;
@@ -364,7 +366,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
-    ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
+    ATOMIC_LOCKS_GAVE_UP_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
@@ -1005,6 +1007,39 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// notmytempo's `FAST_MATH`). The shader cache keys on it.
     pub fast_flush: bool,
+    /// Mac (the draw merge, `VICTORY_MERGE_DRAWS`): a mesh program and its
+    /// pixel program run as one draw for a run of up to 128 indirect
+    /// draws. The program finds its draw in the draw table, root SRV
+    /// `t`[`DRAW_TABLE`] in [`ROOT_CBV_SPACE`] ([`HostShader::root_srvs`]),
+    /// by a binary search of seven steps, and reads its user data there
+    /// instead of from `b0`. The table, in
+    /// dwords: 0 the draws, 1 and 2 the mesh program's user-data stride and
+    /// first dword, 3 and 4 the pixel program's, from 8 each draw's first
+    /// thread group in the merged grid and then the grid's end (one more
+    /// than the draws). The mesh program passes its draw to the pixel
+    /// program in a per-primitive element of its own ([`DRAW_SEMANTIC`]).
+    /// The merged grid is one-dimensional, as every draw's is.
+    pub merged_draws: bool,
+    /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
+    /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
+    /// `0 × anything = 0`) is the plain product, without its zero tests.
+    /// It differs where one operand is zero or denormal and the other
+    /// infinite or NaN (NaN instead of 0), and in the sign of a zero. The
+    /// shader cache keys on it. Mac.
+    pub plain_legacy_mul: bool,
+    /// `VICTORY_LEGACY_MUL=min`: a legacy multiply's zero tests as one
+    /// float compare of the smaller magnitude, `min(|a|, |b|) < 2^-126`,
+    /// instead of two integer tests of the exponent bits. Exact: the same
+    /// operands count as zero (zeros and denormals), and a NaN operand
+    /// still gives NaN unless the other is zero (min ignores a NaN). The
+    /// shader cache keys on it. Mac.
+    pub min_legacy_mul: bool,
+    /// Measurement (`VICTORY_FLOAT_EMU`), not exact: the console float
+    /// rules the lowering emulates are left out, by bit: 1 the flush of
+    /// denormal operands (`Lower::ftz`), 2 the signed-zero fix-up of a
+    /// minimum or maximum, 4 the turn reduction and exact zeros of sine and
+    /// cosine (a plain `sin(2πx)`). The shader cache keys on it. Mac.
+    pub plain_float: u8,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
     /// texture views a program takes from the heap reads, so views left
@@ -1591,6 +1626,10 @@ fn emit_form_with(
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             fast_flush: options.fast_flush,
+            merged_draws: options.merged_draws,
+            plain_legacy_mul: options.plain_legacy_mul,
+            min_legacy_mul: options.min_legacy_mul,
+            plain_float: options.plain_float,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,

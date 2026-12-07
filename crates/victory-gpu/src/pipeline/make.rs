@@ -43,6 +43,8 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`VICTORY_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
+    /// `VICTORY_MERGE_DRAWS`: a mesh pipeline's merged-draw variant.
+    merged: OnceLock<Option<super::metal::MetalPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
@@ -89,6 +91,7 @@ impl Pending {
             taken: AtomicBool::new(false),
             made,
             metal: OnceLock::new(),
+            merged: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
         }
@@ -119,6 +122,15 @@ impl Pending {
                     "metal pipeline made"
                 );
                 let _ = self.metal.set(made);
+                if super::merge_draws() && self.metal.get().is_some_and(|m| m.as_ref().is_some_and(|m| m.mesh)) {
+                    let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        super::metal::MetalPipeline::new_merged(&self.shaders, self.graphics.as_deref())
+                    }))
+                    .ok()
+                    .flatten();
+                    tracing::debug!(shaders = ?self.shaders, made = merged.is_some(), "metal merged-draw pipeline made");
+                    let _ = self.merged.set(merged);
+                }
                 return None;
             }
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
@@ -264,6 +276,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
     p.metal.get()?.as_ref()
+}
+
+/// `p`'s merged-draw variant (`VICTORY_MERGE_DRAWS`), once made.
+pub(crate) fn ready_merged(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
+    p.merged.get()?.as_ref()
 }
 
 /// Starts making `p` now, without waiting for it.

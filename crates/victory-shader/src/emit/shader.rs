@@ -69,6 +69,12 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
+/// The root SRV slot (`t254` in [`ROOT_CBV_SPACE`]) of the draw table of a
+/// merged run of draws (`emit::Options::merged_draws`).
+pub const DRAW_TABLE: u8 = 254;
+/// The semantic of the per-primitive element in which a merged mesh
+/// program passes its draw to the pixel program.
+pub const DRAW_SEMANTIC: &str = "VICTORYDRAW";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits

@@ -12,8 +12,8 @@ use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{
-    Shader, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
-    flags,
+    DRAW_SEMANTIC, DRAW_TABLE, Shader, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
 };
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -414,6 +414,12 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
+    /// A merged run of draws (`Mac::merged_draws`): this program's draw in
+    /// the run and, in a mesh program, its thread group in that draw; made
+    /// in the entry block on first use ([`Lower::merged_draw`]).
+    merged: Option<(V, V)>,
+    /// And the first table dword of its user data ([`Lower::merged_user`]).
+    merged_row: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
@@ -1016,6 +1022,10 @@ impl<'a> Lower<'a> {
             if let Some(keep) = keep {
                 prune_signature(&mut s.prims, keep);
             }
+            if x.mac.merged_draws {
+                let row = s.prims.iter().filter_map(|e| e.row.map(|r| r + e_rows(e))).max().unwrap_or(0);
+                s.prims.push(draw_element(row));
+            }
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             let mut max_vertices = ms.max_vertices;
@@ -1089,6 +1099,8 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            merged: None,
+            merged_row: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
@@ -2187,11 +2199,19 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
+            Input::GroupId(c) if self.x.mac.merged_draws && self.x.native.stage == HwStage::Ms => {
+                return Val::I32(if c == 0 { self.merged_draw().1 } else { self.s.m.i32(0) });
+            }
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
+                let g = if self.x.mac.merged_draws {
+                    self.merged_draw().1
+                } else {
+                    let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                        unreachable!()
+                    };
+                    g
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -2440,6 +2460,9 @@ impl<'a> Lower<'a> {
         let index = u.index;
         self.user_reads.insert(index, u);
         self.s.user_data = self.s.user_data.max(index + 1);
+        if self.x.mac.merged_draws {
+            return self.merged_user(index);
+        }
         let h = match self.user_data {
             Some(h) => h,
             None => {
@@ -2958,6 +2981,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if self.x.mac.plain_float & 1 != 0 {
+            return f;
+        }
         if let Some(r) = self.ftz_known(f) {
             return r;
         }
@@ -2997,6 +3023,9 @@ impl<'a> Lower<'a> {
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if self.x.mac.plain_float & 2 != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -3280,6 +3309,11 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        if self.x.mac.plain_float & 4 != 0 {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, x, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -3337,6 +3371,22 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if self.x.mac.plain_legacy_mul {
+            return m;
+        }
+        if self.x.mac.min_legacy_mul {
+            // An operand counts as zero when its exponent bits are 0, that is
+            // when its magnitude is below the smallest normal, 2^-126. The
+            // smaller magnitude of the two decides; FMin returns the other
+            // operand of a NaN, so NaN times a zero is still 0 and NaN times
+            // anything else still NaN (the product).
+            let (fa, fb) = (self.unary(6, a), self.unary(6, b));
+            let small = self.binary(36, fa, fb);
+            let min_normal = self.s.m.f32(0x0080_0000);
+            let z = self.s.m.cmp(c, pred::OLT, small, min_normal);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
         let is_zero = |l: &mut Self, v: V| {
@@ -10883,9 +10933,107 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.x.mac.merged_draws {
+            // The lane's primitive carries the merged run's draw to the pixel program.
+            let id = self.s.prims.iter().position(|e| e.name == DRAW_SEMANTIC).ok_or("the draw element")?;
+            self.s.prims[id].usage |= 1;
+            let draw = self.merged_draw().0;
+            let thread = self.mesh_thread();
+            let c = self.cur;
+            let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(0), draw, thread];
+            self.s
+                .op(c, "storePrimitiveOutput.i32", Attr::NoUnwind, void, 172, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
+
+    /// A merged run of draws (`Mac::merged_draws`): this program's draw and,
+    /// in a mesh program, its thread group in that draw, made in the entry
+    /// block. A mesh program finds the last draw whose first group in the
+    /// merged grid is at or before its own (the table holds the grid's end
+    /// past the last draw, so the search never passes it); a pixel program
+    /// reads the draw its primitive carries.
+    fn merged_draw(&mut self) -> (V, V) {
+        if let Some(m) = self.merged {
+            return m;
+        }
+        let saved = self.cur;
+        self.cur = self.s.entry;
+        let c = self.cur;
+        let table = self.s.root_srv_handle(DRAW_TABLE);
+        let m = if self.x.native.stage == HwStage::Ms {
+            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+            let zero = self.s.m.i32(0);
+            let draws = self.raw_dword(table, zero);
+            let mut draw = zero;
+            let (four, first) = (self.s.m.i32(4), self.s.m.i32(8));
+            // A run has 128 draws at most (the bridge's limit): seven steps.
+            for k in (0..7).rev() {
+                let step = self.s.m.i32(1 << k);
+                let at = self.s.m.bin(c, Bin::Add, draw, step);
+                let fits = self.s.m.cmp(c, pred::IULT, at, draws);
+                let clamped = self.s.m.select(c, fits, at, draws);
+                let word = self.s.m.bin(c, Bin::Add, first, clamped);
+                let byte = self.s.m.bin(c, Bin::Mul, word, four);
+                let start = self.raw_dword(table, byte);
+                let at_or_before = self.s.m.cmp(c, pred::IULE, start, group);
+                let take = self.s.m.bin(c, Bin::And, fits, at_or_before);
+                draw = self.s.m.select(c, take, at, draw);
+            }
+            let word = self.s.m.bin(c, Bin::Add, first, draw);
+            let byte = self.s.m.bin(c, Bin::Mul, word, four);
+            let start = self.raw_dword(table, byte);
+            let local = self.s.m.bin(c, Bin::Sub, group, start);
+            (draw, local)
+        } else {
+            let id = match self.s.inputs.iter().position(|e| e.name == DRAW_SEMANTIC) {
+                Some(id) => id,
+                None => {
+                    let row = self.s.inputs.iter().filter_map(|e| e.row.map(|r| r + e_rows(e))).max().unwrap_or(0);
+                    self.s.inputs.push(draw_element(row));
+                    self.s.inputs.len() - 1
+                }
+            };
+            let Val::I32(draw) = self.load_any_input(id, 0) else { unreachable!() };
+            (draw, self.s.m.i32(0))
+        };
+        self.cur = saved;
+        self.merged = Some(m);
+        m
+    }
+
+    /// User-data dword `index` of this program's draw in a merged run of
+    /// draws, from the draw table (`Mac::merged_draws`), in the entry block.
+    fn merged_user(&mut self, index: u32) -> V {
+        let draw = self.merged_draw().0;
+        let saved = self.cur;
+        self.cur = self.s.entry;
+        let c = self.cur;
+        let table = self.s.root_srv_handle(DRAW_TABLE);
+        let word = match self.merged_row {
+            Some(w) => w,
+            None => {
+                let mesh = self.x.native.stage == HwStage::Ms;
+                let (stride_at, first_at) = if mesh { (4, 8) } else { (12, 16) };
+                let (stride_at, first_at) = (self.s.m.i32(stride_at), self.s.m.i32(first_at));
+                let stride = self.raw_dword(table, stride_at);
+                let first = self.raw_dword(table, first_at);
+                let row = self.s.m.bin(c, Bin::Mul, draw, stride);
+                let w = self.s.m.bin(c, Bin::Add, first, row);
+                self.merged_row = Some(w);
+                w
+            }
+        };
+        let index = self.s.m.i32(index);
+        let word = self.s.m.bin(c, Bin::Add, word, index);
+        let four = self.s.m.i32(4);
+        let byte = self.s.m.bin(c, Bin::Mul, word, four);
+        let v = self.raw_dword(table, byte);
+        self.cur = saved;
+        v
+    }
+
 
     /// The per-vertex arbitrary row no mesh output entry names but one
     /// (the 2020 compiler's zeroed entry).
@@ -11677,3 +11825,25 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod tests;
+/// The rows a signature element takes (one: elements here are a row each).
+fn e_rows(_e: &SigElement) -> u32 {
+    1
+}
+
+/// The per-primitive element in which a merged mesh program passes its draw
+/// to the pixel program (`Mac::merged_draws`), at `row`: one unsigned
+/// integer, not interpolated.
+fn draw_element(row: u32) -> SigElement {
+    SigElement {
+        name: DRAW_SEMANTIC.into(),
+        index: 0,
+        kind: 0,
+        comp: 5,
+        interp: 1,
+        row: Some(row),
+        col: 0,
+        cols: 1,
+        usage: 0,
+        half: false,
+    }
+}

@@ -593,6 +593,44 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a merged run of draws' variant (`VICTORY_MERGE_DRAWS`); off, nothing.
+    let key = if options.merged_draws {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"merged draws");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And legacy multiplies as plain products (`VICTORY_LEGACY_MUL=plain`);
+    // off, nothing.
+    let key = if options.plain_legacy_mul {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"plain legacy mul");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the console float rules left out (`VICTORY_FLOAT_EMU`); none, nothing.
+    let key = if options.plain_float != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"plain float");
+        h.update(&[options.plain_float]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And legacy multiplies' zero tests as one compare (`VICTORY_LEGACY_MUL=min`).
+    let key = if options.min_legacy_mul {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min legacy mul");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -693,6 +731,11 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
         fast_flush: crate::mac_switches::fast_flush(),
+        // Only for a merged run's variant, which asks for it.
+        merged_draws: false,
+        plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
+        min_legacy_mul: crate::mac_switches::min_legacy_mul(),
+        plain_float: crate::mac_switches::plain_float(),
         // mac (prep115): `VICTORY_READ_MARKS`, `VICTORY_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),

@@ -254,6 +254,18 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// A run of indirect draws runs as one (`emit::Options::merged_draws`).
+    pub merged_draws: bool,
+    /// A legacy multiply is the plain product (`emit::Options::plain_legacy_mul`,
+    /// a measurement: not exact for zero times infinity or NaN).
+    pub plain_legacy_mul: bool,
+    /// A legacy multiply's zero tests as `min(|a|, |b|) < 2^-126`
+    /// (`emit::Options::min_legacy_mul`; exact).
+    pub min_legacy_mul: bool,
+    /// Console float rules left out (`emit::Options::plain_float`, a
+    /// measurement): 1 denormal flushes, 2 min/max signed-zero fix-ups,
+    /// 4 sine/cosine turn reduction.
+    pub plain_float: u8,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").

@@ -210,6 +210,61 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// `VICTORY_LEGACY_MUL=plain` (a measurement, off by default): legacy
+/// multiplies are translated as plain products, without the zero tests
+/// (`victory_shader::emit::Options::plain_legacy_mul`). Not exact: zero
+/// times infinity or NaN gives NaN instead of 0.
+pub(crate) fn plain_legacy_mul() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LEGACY_MUL").is_ok_and(|v| v.trim() == "plain");
+        if on {
+            tracing::warn!("VICTORY_LEGACY_MUL=plain: legacy multiplies are plain products (a measurement; not exact)");
+        }
+        on
+    })
+}
+
+/// `VICTORY_FLOAT_EMU` (off by default; a measurement, not exact): the
+/// console float rules left out of translations
+/// (`victory_shader::emit::Options::plain_float`): `ftz` denormal flushes,
+/// `minmax` the signed-zero fix-ups of min and max, `trig` the turn
+/// reduction of sine and cosine, comma-separated, or `plain` for all three.
+pub(crate) fn plain_float() -> u8 {
+    static BITS: OnceLock<u8> = OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_FLOAT_EMU").unwrap_or_default();
+        let mut bits = 0u8;
+        for part in value.split(',').map(str::trim) {
+            bits |= match part {
+                "plain" => 7,
+                "ftz" => 1,
+                "minmax" => 2,
+                "trig" => 4,
+                _ => 0,
+            };
+        }
+        if bits != 0 {
+            tracing::warn!(bits, "VICTORY_FLOAT_EMU: console float rules left out of translations (1 ftz, 2 minmax, 4 trig; a measurement, not exact)");
+        }
+        bits
+    })
+}
+
+/// `VICTORY_LEGACY_MUL=min` (off by default): a legacy multiply's zero
+/// tests as one float compare, `min(|a|, |b|) < 2^-126`
+/// (`victory_shader::emit::Options::min_legacy_mul`). The same results.
+pub(crate) fn min_legacy_mul() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LEGACY_MUL").is_ok_and(|v| v.trim() == "min");
+        if on {
+            tracing::info!("VICTORY_LEGACY_MUL=min: legacy multiplies test their zeros as min(|a|, |b|) < 2^-126");
+        }
+        on
+    })
+}
+
 /// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/victory-shader-speed.patch`,
 /// the fused pair exchange): whether, with `VICTORY_HALVES_WHOLE_WAVE=1`, a
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane

@@ -257,12 +257,14 @@ impl Shader {
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
-                    let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
+                    // And, with the draw merge, every mesh and pixel shader's:
+                    // their merged variants are translated from it.
+                    let keep = (link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
                                 && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
-                    });
+                    })) || (merge_draws() && done.0.is_ok() && matches!(self.stage, "mesh" | "pixel"));
                     if !keep {
                         *container = Vec::new();
                     }
@@ -717,6 +719,107 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
+}
+
+/// `VICTORY_MERGE_DRAWS`: the merged-draw variant of a mesh pipeline, once
+/// made (by the worker that makes the pipeline); `None` before that, for
+/// other pipelines and where it is refused.
+#[cfg(windows)]
+pub(crate) fn metal_merged<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_merged(&pipeline(this).host)
+}
+
+/// `VICTORY_MERGE_DRAWS=1` (Mac, a measurement while it is new): every mesh
+/// pipeline also gets a variant for merged runs of draws
+/// (`victory_shader::emit::Options::merged_draws`), and the bridge runs each
+/// run of indirect mesh draws of one pipeline, whose user data alone change
+/// between them, as one draw.
+#[cfg(windows)]
+pub(crate) fn merge_draws() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MERGE_DRAWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_MERGE_DRAWS=1: runs of indirect mesh draws run as one draw of a merged pipeline");
+        }
+        on
+    })
+}
+
+/// `VICTORY_MERGE_DRAWS`: a mesh shader and its pixel shader translated
+/// together for merged runs of draws; `None` where that fails or the mesh
+/// outputs are over Metal's limit.
+#[cfg(windows)]
+pub(crate) fn translate_merged(
+    ms: &Shader,
+    ps: Option<&Shader>,
+) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    static MERGED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    let key = (ms.full_hash, ps.map(|p| p.full_hash));
+    if let Some(hit) = MERGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit
+            .as_ref()
+            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    }
+    let mut options = crate::shader_cache::runtime_options();
+    options.merged_draws = true;
+    let (translated, from_cache) = crate::shader_cache::host_linked(
+        &ms.full_hash,
+        ps.map(|p| &p.full_hash),
+        options,
+        merge_mesh_rows(),
+        || {
+            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            (mesh_bytes, pixel_bytes)
+        },
+    );
+    let result = match translated {
+        Ok((ms_host, ps_host)) => {
+            let metal_bytes = victory_shader::emit::mesh_outputs(&ms_host.dxil).map(|o| o.metal_bytes());
+            if metal_bytes.is_some_and(|b| b > victory_shader::emit::METAL_MESH_OUTPUT_BYTES) {
+                tracing::info!(mesh = %ms.hash, metal_bytes, "merged draws: mesh outputs over Metal's limit; not merged");
+                None
+            } else {
+                let mesh = ms.with_translation(Translated {
+                    host: ms_host,
+                    used: ms.translated()?.used.clone(),
+                    format: ms.translated()?.format,
+                });
+                let pixel = match (ps, ps_host) {
+                    (Some(p), Some(host)) => Some(p.with_translation(Translated {
+                        host,
+                        used: p.translated()?.used.clone(),
+                        format: p.translated()?.format,
+                    })),
+                    _ => None,
+                };
+                tracing::debug!(mesh = %ms.hash, pixel = ps.map_or("none", |p| p.hash.as_str()), from_cache, "merged draws: pair translated");
+                Some(LinkedPair { mesh, pixel })
+            }
+        }
+        Err(e) => {
+            tracing::info!(mesh = %ms.hash, pixel = ps.map_or("none", |p| p.hash.as_str()), error = %e, "merged draws: pair not translated; not merged");
+            None
+        }
+    };
+    let out = result
+        .as_ref()
+        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    MERGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, result);
+    out
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs

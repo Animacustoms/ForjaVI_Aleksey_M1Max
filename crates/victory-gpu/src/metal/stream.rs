@@ -63,6 +63,9 @@ pub(crate) enum Kind {
     ClearUav = 25,
     /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
     ExpandRectsIndirect = 26,
+    /// A merged draw's arguments for the indirect mesh draw that follows
+    /// (`VICTORY_MERGE_DRAWS`, [`Stream::merge_args`]).
+    MergeArgs = 27,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -414,6 +417,30 @@ impl Stream {
 
     pub(crate) fn stencil_ref(&mut self, front: u32, back: u32) {
         self.push(Kind::StencilRef, &[u64::from(front), u64::from(back)]);
+    }
+
+    /// `VICTORY_MERGE_DRAWS`: one stage's root arguments for the merged
+    /// pipeline `merged` of the indirect mesh draw that follows, with where
+    /// its user data are (`user_at` bytes in, `user_dwords` long) and where
+    /// its draw-table address goes (`table_at`, `u64::MAX` for none). The
+    /// bridge merges a run of such draws into one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_args(
+        &mut self,
+        stage: RenderStage,
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        user_at: u64,
+        user_dwords: u64,
+        table_at: u64,
+        merged: Handle,
+    ) {
+        let at = self.keep(arguments);
+        self.patches.push((self.words.len() + 2, at));
+        self.push(
+            Kind::MergeArgs,
+            &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1, user_at, user_dwords, table_at, merged],
+        );
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).

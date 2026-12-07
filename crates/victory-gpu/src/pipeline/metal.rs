@@ -260,6 +260,16 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        Self::build(shaders, g, false)
+    }
+
+    /// `VICTORY_MERGE_DRAWS`: a mesh pipeline's variant for merged runs of
+    /// draws (`super::translate_merged`); `None` for other pipelines.
+    pub(crate) fn new_merged(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        Self::build(shaders, g, true)
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, merged: bool) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -285,6 +295,11 @@ impl MetalPipeline {
         if stages.iter().any(|(s, _)| s.translated().is_none()) {
             return refuse(3, "a stage not translated", shaders);
         }
+        if merged {
+            let (ms, ps) = super::translate_merged(mesh?, find("pixel").map(Arc::as_ref))?;
+            stages = vec![(ms, Visibility::Mesh)];
+            stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+        } else
         // Mesh outputs over Metal's 32 KiB: translated again together with
         // the pixel shader, as the D3D12 path does.
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
@@ -379,11 +394,24 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
-                return refuse(2, "render pipeline", shaders);
+        // The system's shader compiler can drop its connection under load
+        // (XPC_ERROR_CONNECTION_INTERRUPTED, seen while merged-draw variants
+        // are made beside the pipelines): such a pipeline is tried again, three
+        // times at most. A few merged variants crash the compiler every time;
+        // those are refused, and their runs are drawn one by one.
+        let mut tries = 0u64;
+        let pipeline = loop {
+            match m.render_pipeline(first, fragment, &targets, &inputs) {
+                Ok(p) => break p,
+                Err(e) if tries < 3 && e.contains("XPC_ERROR") => {
+                    tries += 1;
+                    tracing::info!(error = %e, tries, ?shaders, "metal: render pipeline compile interrupted; trying again");
+                    std::thread::sleep(std::time::Duration::from_millis(250 * tries));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
+                    return refuse(2, "render pipeline", shaders);
+                }
             }
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };

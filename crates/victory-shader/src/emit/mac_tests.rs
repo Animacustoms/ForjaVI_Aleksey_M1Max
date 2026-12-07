@@ -123,6 +123,10 @@ fn lowered_with(
 }
 
 const EARLY: Mac = Mac {
+    merged_draws: false,
+    plain_legacy_mul: false,
+    min_legacy_mul: false,
+    plain_float: 0,
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
@@ -297,6 +301,10 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
+    merged_draws: false,
+    plain_legacy_mul: false,
+    min_legacy_mul: false,
+    plain_float: 0,
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,
