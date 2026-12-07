@@ -329,7 +329,11 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            return match m.compute_pipeline(&c) {
+            let made = m.compute_pipeline(&c);
+            if let (Ok(p), Some(cs)) = (&made, compute) {
+                note_compute(&cs.hash, p.handle, &c, p.threads);
+            }
+            return match made {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -433,6 +437,37 @@ impl MetalPipeline {
     }
 }
 
+/// mac: with `VICTORY_METAL_GPU_TIMES` set, a line per compute pipeline made
+/// naming its shader: the console hash (as "shader translated" gives it), the
+/// handle and the hash of the container the bridge's lines give ("compute
+/// pipeline <handle> ... fnv ... max threads"), and the group size the
+/// converter read. A group larger than the bridge's "max threads" is bound by
+/// registers. Log only.
+fn note_compute(hash: &str, handle: Handle, container: &[u8], threads: [u64; 3]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some()) {
+        return;
+    }
+    tracing::info!(
+        hash,
+        handle = format_args!("{handle:#x}"),
+        fnv = format_args!("{:016x}", bridge_fnv(container)),
+        threads = ?threads,
+        dxil_bytes = container.len(),
+        "metal compute pipeline"
+    );
+}
+
+/// The bridge's hash of a pipeline's container: FNV-1a's 64-bit prime, but
+/// started from 1469598103934665603 (FNV's offset basis without its last
+/// digit, `metal-bridge.sh` `make_pipeline`), which this keeps so that the
+/// hashes match the bridge's lines and `VICTORY_METAL_CONCURRENT_PIPES`.
+fn bridge_fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(1_469_598_103_934_665_603, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(1_099_511_628_211)
+    })
+}
+
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).
 fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
     MADE[kind].fetch_add(1, Ordering::Relaxed);
@@ -442,6 +477,14 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fnv_is_the_bridges() {
+        // The bridge's loop over these bytes gives these.
+        assert_eq!(bridge_fnv(b""), 0x1465_0fb0_739d_0383);
+        assert_eq!(bridge_fnv(b"a"), 0x44bd_8ad4_73cd_9906);
+        assert_eq!(bridge_fnv(b"foobar"), 0x88fa_d7c0_a8ff_07f2);
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {
