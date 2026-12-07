@@ -109,6 +109,11 @@ static id<MTLBuffer> ambient_cells, ambient_points;
 // flags below Apple 10 (LOD bias 8, sample NaN to zero 32, 0x100) are left out, as on an
 // M5, whose picture is right where an M2 Pro's world arrives black. Its own cache folder.
 static int apple10_flags(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_APPLE10_FLAGS"); on = v && strcmp(v, "1") == 0; } return on; }
+// VICTORY_METAL_MSC_COHERENT=0 (a probe, default 1): the converter leaves `globallycoherent` UAVs as ordinary
+// ones (IRCompilerSupportGloballyCoherent false), to measure what device coherence costs. Not exact: groups that
+// hand data to each other through device memory may read stale values. Its own cache folder (`-c0`) and its own
+// IR cache keys, so programs converted either way never mix; the default keeps today's folder.
+static int msc_coherent(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_COHERENT"); on = !(v && strcmp(v, "0") == 0); } return on; }
 
 static void init_cache(void)
 {
@@ -126,7 +131,8 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s", gpu_family, apple10_flags() ? "-a10" : ""];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s", gpu_family, apple10_flags() ? "-a10" : "",
+                     msc_coherent() ? "" : "-c0"];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
@@ -1627,7 +1633,7 @@ static void configure(IRCompiler *compiler)
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, msc_coherent());
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
@@ -1674,6 +1680,12 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+    // VICTORY_METAL_MSC_COHERENT=0 converts differently: its keys differ too. The default adds nothing, so
+    // the keys (and files) made before the switch stay the ones read.
+    if (!msc_coherent()) {
+        static const char probe[] = "msc coherent 0";
+        CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+    }
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
