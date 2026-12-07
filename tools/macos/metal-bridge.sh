@@ -203,6 +203,23 @@ static _Atomic u64 *completion_word;
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
+// The present command buffers' GPU time (not in the PE side's gpu_ns, which sums the title's command buffers).
+static _Atomic u64 present_gpu_ns;
+// Notes command buffer `done` in the busy and idle sums above (VICTORY_METAL_CPU_TIMES=1).
+static void gap_note(id<MTLCommandBuffer> done)
+{
+    if (done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= done.GPUStartTime) return;
+    os_unfair_lock_lock(&gap_lock);
+    double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
+    if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
+    os_unfair_lock_unlock(&gap_lock);
+    atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+    atomic_fetch_add(&gap_cbs, 1);
+    if (gap > 0 && gap < 1.0) {
+        atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
+        if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
+    }
+}
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
@@ -1235,6 +1252,10 @@ static NTSTATUS present(void *p)
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
+            if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
+                atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -4289,18 +4310,7 @@ static NTSTATUS submit(void *p)
                 else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("VICTORY_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
-                os_unfair_lock_lock(&gap_lock);
-                double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
-                if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
-                os_unfair_lock_unlock(&gap_lock);
-                atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-                atomic_fetch_add(&gap_cbs, 1);
-                if (gap > 0 && gap < 1.0) {
-                    atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
-                    if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
-                }
-            }
+            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -4697,8 +4707,11 @@ static void ct_note(int i, u64 ns)
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
     // Room for every part below (about 1,400 bytes in all): a part that did not fit would leave `n` past the end.
     char line[2048]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
+    u64 submit_ns = 0, presents = 0;
     for (int k = 0; k < CT_N; k++) {
         u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
+        if (k == 7) submit_ns = t;
+        if (k == 3) presents = c;
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
         else if (c && k == 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " (wait %llu ms/%llu)", t / 1000000, c);
     }
@@ -4723,11 +4736,18 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&sync_depth_bytes, 0) >> 20);
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0));
+    u64 idle_ns = atomic_exchange(&gap_idle_ns, 0), commit_ns = atomic_exchange(&res_commit_ns, 0);
+    u64 pgpu_ns = atomic_exchange(&present_gpu_ns, 0);
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
-                  atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
+                  atomic_exchange(&gap_busy_ns, 0) / 1000000, idle_ns / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
     n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms)",
-                  atomic_exchange(&res_commits, 0), atomic_exchange(&res_commit_ns, 0) / 1000000);
+                  atomic_exchange(&res_commits, 0), commit_ns / 1000000);
+    // Per presented frame, to set beside the frame summary's frame_ms and gpu_ms (whose gpu_ms leaves out the present):
+    // frame_ms ~ gpu_ms + present gpu + gpu idle; submit is encoding and committing (with the wait for submit_lock).
+    if (presents)
+        n += snprintf(line + n, sizeof line - n, " | per frame (%llu presents): present gpu %.2f ms gpu idle %.2f ms submit %.2f ms residency commit %.2f ms",
+                      presents, pgpu_ns / 1e6 / presents, idle_ns / 1e6 / presents, submit_ns / 1e6 / presents, commit_ns / 1e6 / presents);
     fprintf(stderr, "%s\n", line);
 }
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { if (!ct_on()) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); ct_note(i, now_ns() - t); return r; }
