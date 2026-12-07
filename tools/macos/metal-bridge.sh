@@ -2985,8 +2985,13 @@ static id<MTLCounterSet> gt_set;
 // groups and threads, a pass's size). For finding what the GPU time is spent
 // on; off by default (a counter sample buffer is made for every submission).
 #define GT_MAX 1024
-// `cause`: a compute encoder's ENC_* (why it was opened); render and blit go by `kind`.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause; u64 pipe; };
+// `cause`: a compute encoder's ENC_* (why it was opened); render and blit go by `kind`. `loads`, `stores`:
+// a render pass's attachments (colour, depth, stencil) with load action Load and store action Store.
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores; u64 pipe; };
+// Render pass gaps by attachments x pass area (pixels): none, under 0.5 M, 0.5-2 M, 2-8 M, 8 M or more.
+#define RG_CLASSES 5
+static int rg_class(u64 px) { return px == 0 ? 0 : px < 500000 ? 1 : px < 2000000 ? 2 : px < 8000000 ? 3 : 4; }
+static const char *const rg_class_name[RG_CLASSES] = {"0", "<0.5M", "0.5-2M", "2-8M", ">=8M"};
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -3016,6 +3021,11 @@ static struct {
     // that reached GT_MAX, encoders left untimed.
     double gap_ms[ENC_CAUSES + 3];
     u64 gap_n[ENC_CAUSES + 3], gap_none, gap_unsampled, gap_wild, max_n, full_cbs, untimed;
+    // The gaps before render passes again: by the encoder before (compute by cause, ENC_CAUSES render,
+    // + 1 blit, + 2 after encoders without timestamps); by the pass's loaded attachments x area; and,
+    // after a render pass, by that pass's stored and this pass's loaded attachments x area.
+    double rg_prev_ms[ENC_CAUSES + 3], rg_load_ms[RG_CLASSES], rg_rr_ms[RG_CLASSES][RG_CLASSES];
+    u64 rg_prev_n[ENC_CAUSES + 3], rg_load_n[RG_CLASSES], rg_rr_n[RG_CLASSES][RG_CLASSES];
 } gt;
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
@@ -3061,7 +3071,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         // run leaves its sample 0 (not ~0): taken from 0, a gap was the GPU clock itself (thousands of
         // seconds). So 0 is no timestamp too, and the gap is from the last encoder that had both.
         uint64_t last_end = 0;
-        int across = 0;
+        int across = 0, last_i = -1;
         for (int i = 0; i < n; i++) {
             uint64_t start_cur = t[2 * i], end_cur = t[2 * i + 1];
             if (!start_cur || !end_cur || start_cur == ~0ull || end_cur == ~0ull || end_cur < start_cur) {
@@ -3076,10 +3086,25 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     int g = across ? ENC_CAUSES + 2 : rec[i].kind == 1 ? ENC_CAUSES : rec[i].kind == 2 ? ENC_CAUSES + 1
                           : rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
                     if (ms > 1000.0) gt.gap_wild++;
-                    else { gt.gap_ms[g] += ms; gt.gap_n[g]++; }
+                    else {
+                        gt.gap_ms[g] += ms; gt.gap_n[g]++;
+                        if (rec[i].kind == 1 && last_i >= 0) {
+                            const struct gt_rec *pr = &rec[last_i];
+                            int pk = across ? ENC_CAUSES + 2 : pr->kind == 1 ? ENC_CAUSES : pr->kind == 2 ? ENC_CAUSES + 1
+                                   : pr->cause < ENC_CAUSES ? (int)pr->cause : ENC_TITLE;
+                            int lc = rg_class((u64)rec[i].loads * rec[i].w * rec[i].h);
+                            gt.rg_prev_ms[pk] += ms; gt.rg_prev_n[pk]++;
+                            gt.rg_load_ms[lc] += ms; gt.rg_load_n[lc]++;
+                            if (pk == ENC_CAUSES) {
+                                int sc = rg_class((u64)pr->stores * pr->w * pr->h);
+                                gt.rg_rr_ms[sc][lc] += ms; gt.rg_rr_n[sc][lc]++;
+                            }
+                        }
+                    }
                 }
             }
             last_end = end_cur;
+            last_i = i;
             across = 0;
         }
     }
@@ -3112,6 +3137,28 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     gt.gap_ms[ENC_CAUSES + 1], gt.gap_n[ENC_CAUSES + 1], gt.gap_ms[ENC_CAUSES + 2], gt.gap_n[ENC_CAUSES + 2],
                     gt.gap_none, gt.gap_unsampled, gt.gap_wild,
                     gt.max_n, GT_MAX, gt.full_cbs, gt.untimed);
+            fprintf(stderr, "victory_metal: gpu gaps before render passes (5 s), by the encoder before: render %.0f ms/%llu, "
+                    "compute title %.0f ms/%llu, pass prep %.0f ms/%llu, indirect split %.0f ms/%llu, depth sync %.0f ms/%llu, "
+                    "clear uav %.0f ms/%llu, blit %.0f ms/%llu, without timestamps %.0f ms/%llu\n",
+                    gt.rg_prev_ms[ENC_CAUSES], gt.rg_prev_n[ENC_CAUSES], gt.rg_prev_ms[ENC_TITLE], gt.rg_prev_n[ENC_TITLE],
+                    gt.rg_prev_ms[ENC_PASS_PREP], gt.rg_prev_n[ENC_PASS_PREP], gt.rg_prev_ms[ENC_INDIRECT_SPLIT],
+                    gt.rg_prev_n[ENC_INDIRECT_SPLIT], gt.rg_prev_ms[ENC_DEPTH_SYNC], gt.rg_prev_n[ENC_DEPTH_SYNC],
+                    gt.rg_prev_ms[ENC_CLEAR_UAV], gt.rg_prev_n[ENC_CLEAR_UAV], gt.rg_prev_ms[ENC_CAUSES + 1],
+                    gt.rg_prev_n[ENC_CAUSES + 1], gt.rg_prev_ms[ENC_CAUSES + 2], gt.rg_prev_n[ENC_CAUSES + 2]);
+            {
+                // Attachments x pass area in pixels: loaded (load action Load) by this pass; after a render
+                // pass, stored (store action Store) by it, against this pass's loaded, nonzero cells only.
+                char rl[1600]; int rn = snprintf(rl, sizeof rl, "victory_metal: gpu gaps before render passes (5 s), by loaded attachments x area:");
+                for (int c = 0; c < RG_CLASSES; c++)
+                    rn += snprintf(rl + rn, sizeof rl - rn, " %s %.0f ms/%llu;", rg_class_name[c], gt.rg_load_ms[c], gt.rg_load_n[c]);
+                rn += snprintf(rl + rn, sizeof rl - rn, " after a render pass, by its stored x this one's loaded:");
+                for (int sc = 0; sc < RG_CLASSES; sc++)
+                    for (int lc = 0; lc < RG_CLASSES; lc++)
+                        if (gt.rg_rr_n[sc][lc] && rn < (int)sizeof rl - 60)
+                            rn += snprintf(rl + rn, sizeof rl - rn, " stored %s loaded %s %.0f ms/%llu;", rg_class_name[sc],
+                                           rg_class_name[lc], gt.rg_rr_ms[sc][lc], gt.rg_rr_n[sc][lc]);
+                fprintf(stderr, "%s\n", rl);
+            }
             if (merge_draws_on()) {
                 u64 mv[MERGE_COUNTERS];
                 for (int q = 0; q < MERGE_COUNTERS; q++) mv[q] = atomic_exchange(&merge_n[q], 0);
@@ -3153,6 +3200,9 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
         memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n);
         gt.gap_none = 0; gt.gap_unsampled = 0; gt.gap_wild = 0; gt.max_n = 0; gt.full_cbs = 0; gt.untimed = 0;
+        memset(gt.rg_prev_ms, 0, sizeof gt.rg_prev_ms); memset(gt.rg_prev_n, 0, sizeof gt.rg_prev_n);
+        memset(gt.rg_load_ms, 0, sizeof gt.rg_load_ms); memset(gt.rg_load_n, 0, sizeof gt.rg_load_n);
+        memset(gt.rg_rr_ms, 0, sizeof gt.rg_rr_ms); memset(gt.rg_rr_n, 0, sizeof gt.rg_rr_n);
     }
     os_unfair_lock_unlock(&gt_lock);
 }
@@ -3940,6 +3990,13 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
+                    // Attachments loaded (load code 0, Load) and stored (store code 0, Store): 8 colours, depth, stencil.
+                    for (int q = 0; q < 10; q++) {
+                        const u64 *at = q < 8 ? o + 5 * q : q == 8 ? o + 40 : o + 44;
+                        if (!at[0]) continue;
+                        if ((at[2] & 0xff) % 3 == 0) gt_cur->loads++;
+                        if ((at[2] >> 8 & 0xff) % 2 == 0) gt_cur->stores++;
+                    }
                 } else {
                     gt_cur = NULL;
                     if (gt_sb) gt_untimed++;
