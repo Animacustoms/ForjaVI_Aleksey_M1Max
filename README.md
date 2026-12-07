@@ -46,6 +46,7 @@ Combined with the patches above, these runtime flags squeeze out significant ext
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
+```
 
 ### Recommended Launch Command
 ```bash
@@ -57,21 +58,20 @@ VICTORY_TIME_STEP_MAX=0.05 \
 VICTORY_AUTO_DRIVE=0 \
 VICTORY_DATA_DIR='Z:\Users\<you>\forja-data' \
 tools/macos/forjavi-play.sh recomendado '<Wine game_scarlett_master.exe path to>'
+```
 
-Tested & Discarded on M1 Max (Not Included)
-Encoder overlap (OVERLAP=1): 93% of encoders follow a title barrier anyway; 13.3 → 13.1 fps.
+---
 
-Object-stage mesh dispatch (MESH_OBJECT=1): Cut bridge pre-pass compute by ~75%, but increased render → render idle (~95 → ~430 ms per 5 s); net slowdown 12.5 → 11.9–12.1 fps.
+## Tested & Discarded on M1 Max (Not Included)
+* **Encoder overlap (`OVERLAP=1`):** 93% of encoders follow a title barrier anyway; `13.3 → 13.1 fps`.
+* **Object-stage mesh dispatch (`MESH_OBJECT=1`):** Cut bridge pre-pass compute by ~75%, but increased `render → render` idle (`~95 → ~430 ms` per 5 s); net slowdown `12.5 → 11.9–12.1 fps`.
+* **Mid-frame `MTLTextureUsageShaderWrite` removal:** Causes GPU faults and ~1 fps on M1 Max.
+* **`FLOAT_EMU=plain`:** No measurable effect on M1.
 
-Mid-frame MTLTextureUsageShaderWrite removal: Causes GPU faults and ~1 fps on M1 Max.
+---
 
-FLOAT_EMU=plain: No measurable effect on M1.
-
-Upstream Base, Controls & License
-This fork builds on devkingsos/ForjaVI (originally based on ApplePickerVI and VIctory by halfwave50, Marvis, Pragyaan Gaur, maxdp66, and contributors):
-
-Architecture: ~334k lines of Rust running under Wine + Rosetta 2, with a native Objective-C Metal bridge and Apple's Metal Shader Converter (see docs/TECH-STACK.md).
-
-Controls & Switches: Full keyboard/mouse layout, profiles, and environment switches are documented in docs/USAGE.md and docs/.
-
-License: Licensed under GPL-3.0-or-later (see LICENSE).
+## Upstream Base, Controls & License
+This fork builds on [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI) (originally based on **ApplePickerVI** and **VIctory** by halfwave50, Marvis, Pragyaan Gaur, maxdp66, and contributors):
+* **Architecture:** ~334k lines of Rust running under Wine + Rosetta 2, with a native Objective-C Metal bridge and Apple's Metal Shader Converter (see [docs/TECH-STACK.md](docs/TECH-STACK.md)).
+* **Controls & Switches:** Full keyboard/mouse layout, profiles, and environment switches are documented in [docs/USAGE.md](docs/USAGE.md) and [docs/](docs/).
+* **License:** Licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)).
