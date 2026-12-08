@@ -13,6 +13,7 @@ pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
+pub(crate) mod rt_usage;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]
@@ -466,6 +467,12 @@ impl Metal {
             crate::texback::log(frames);
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
+            }
+            if rt_usage::on() {
+                tracing::info!(
+                    "metal render target usage census (shader write, pixel format views): {}",
+                    rt_usage::line()
+                );
             }
             tracing::info!(
                 frame,

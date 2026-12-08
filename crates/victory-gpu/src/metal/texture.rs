@@ -138,6 +138,9 @@ pub(crate) struct MetalTexture {
     /// The frame the GPU last wrote it in, as a target or a copy's
     /// destination (`u64::MAX`: never).
     pub(crate) written: AtomicU64,
+    /// mac: its bits in the census of render targets that could go without
+    /// shader write and pixel format views (`super::rt_usage`).
+    pub(crate) census: AtomicU8,
 }
 
 #[derive(Default)]
@@ -157,6 +160,9 @@ unsafe impl Sync for MetalTexture {}
 
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        if self.census.load(Ordering::Relaxed) & super::rt_usage::CANDIDATE != 0 {
+            super::rt_usage::note_gone(self.handle);
+        }
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
@@ -653,6 +659,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
+            if desc.flags & UNORDERED != 0 && super::rt_usage::on() {
+                super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::AliasedUav);
+            }
             let f = crate::frame::current();
             if t.last_used.load(Ordering::Relaxed) != f {
                 t.last_used.store(f, Ordering::Relaxed);
@@ -674,6 +683,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
+            if desc.flags & UNORDERED != 0 && super::rt_usage::on() {
+                super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::AliasedUav);
+            }
             let f = crate::frame::current();
             if t.last_used.load(Ordering::Relaxed) != f {
                 t.last_used.store(f, Ordering::Relaxed);
@@ -681,6 +693,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return Some(t.clone());
         }
         more = t.usage;
+        if super::rt_usage::on() {
+            super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::Remade);
+        }
     }
     let t = Arc::new(make(memory, desc, more)?);
     let inserted_new = map.insert(key, t.clone());
@@ -806,6 +821,14 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         storage: 2,
         ..Default::default()
     })?;
+    let candidate = super::rt_usage::candidate(desc.flags, samples, raw_format, more);
+    let census = if candidate && super::rt_usage::on() {
+        let width = (desc.width >> drop).max(1) as u32;
+        super::rt_usage::note_made(made.handle, width, desc.height.max(1), layers, format);
+        super::rt_usage::CANDIDATE
+    } else {
+        0
+    };
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -841,6 +864,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         drop,
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
+        census: AtomicU8::new(census),
     })
 }
 
@@ -881,6 +905,9 @@ pub(crate) fn keep_all_mips(t: &MetalTexture) {
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+    if super::rt_usage::on() {
+        super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::Uav);
+    }
 }
 
 /// Marks `t` as GPU-written when a render pass targets it.
@@ -1187,6 +1214,9 @@ impl MetalTexture {
         if let Some(v) = views.get(&key) {
             return Some(*v);
         }
+        if super::rt_usage::on() && super::rt_usage::layout_view(self.format, format) {
+            super::rt_usage::note_need(self.handle, &self.census, super::rt_usage::Need::View);
+        }
         let v = super::metal()?.texture_view(ViewArgs {
             texture: self.handle,
             format,
@@ -1272,6 +1302,7 @@ impl MetalTexture {
                         drop: 0,
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
+                        census: AtomicU8::new(0),
                     }));
                 }
                 tracing::info!(
