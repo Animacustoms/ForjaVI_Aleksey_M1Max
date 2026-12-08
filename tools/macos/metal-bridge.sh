@@ -260,6 +260,8 @@ static void gap_note(id<MTLCommandBuffer> done)
 }
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
+// VICTORY_METAL_RR_FRAG_WAIT=1: render passes that waited for the fence only before their fragment stage.
+static _Atomic u64 rr_frag_waits;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // VICTORY_MERGE_DRAWS=1: a run of indirect mesh draws of one pipeline with only their user data changing between
@@ -3485,6 +3487,12 @@ static NTSTATUS submit(void *p)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
+        // VICTORY_METAL_RR_FRAG_WAIT=1: the last encoder ended (0 none, 1 compute, 2 blit, 3 render) and whether a
+        // barrier came since the last render pass began; a pass right after a pass, with no barrier since the one
+        // before began, waits for the fence only before its fragment stage, so its vertex/object/mesh work overlaps.
+        static int rr_frag_wait = -1;
+        if (rr_frag_wait < 0) { const char *e = getenv("VICTORY_METAL_RR_FRAG_WAIT"); rr_frag_wait = e && strcmp(e, "0") != 0; }
+        int last_enc = 0, bar_since_render = 1;
         int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
         int sw_chain = 0; // VICTORY_METAL_SPLIT_FNV: the place of the next compute encoder in a chain, 0 in none
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
@@ -3506,9 +3514,9 @@ static NTSTATUS submit(void *p)
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_COMPUTE if (compute) { last_enc = 1; [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { last_enc = 2; [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
+#define END_RENDER if (render) { last_enc = 3; [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
             atomic_fetch_add(&enc_cause[compute_cause], 1); \
@@ -3938,6 +3946,7 @@ static NTSTATUS submit(void *p)
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
+                bar_since_render = 1;
                 if (compute && compute_dirty) {
                     // A serial encoder already runs each dispatch after the one before it, memory effects included,
                     // so VICTORY_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
@@ -4332,7 +4341,11 @@ static NTSTATUS submit(void *p)
                 if (!render) { ok = 0; break; }
                 if (shot_dir()) shot_note_pass(pass);
                 RESET_RENDER_CACHE();
-                [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (rr_frag_wait && last_enc == 3 && !bar_since_render) {
+                    [render waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    atomic_fetch_add(&rr_frag_waits, 1);
+                } else [render waitForFence:fence beforeStages:ALL_RENDER];
+                bar_since_render = 0;
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
@@ -5282,6 +5295,8 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
+    if (getenv("VICTORY_METAL_RR_FRAG_WAIT"))
+        n += snprintf(line + n, sizeof line - n, " | passes waiting before fragment only %llu", atomic_exchange(&rr_frag_waits, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));
