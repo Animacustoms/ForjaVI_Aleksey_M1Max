@@ -762,6 +762,123 @@ fn clamped_indirect_dispatches_read_this_submits_records() {
     m.release(pipeline.handle);
 }
 
+#[cfg(victory_dxc_metal)]
+const DRAW_FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-four.dxil"));
+
+/// mac: what a render target's `MTLTextureUsage` costs a pass that loads and
+/// stores it, on this GPU: Apple GPUs compress a texture losslessly only
+/// when its usage has neither shader write nor pixel format views, and the
+/// backend gives render targets both (`metal::texture::make`). Passes of
+/// 1280x720 into four private RGBA16Float targets, each loaded, drawn over
+/// whole (draw-test.hlsl's ps_four) and stored, 200 to a command buffer,
+/// timed from commit to completion; usage render target and shader read
+/// alone, with pixel format views, with shader write, with both. Flat
+/// colour is the best case for compression, noise the worst. A measurement,
+/// so ignored: `tools/macos/test-wine.sh -p victory-gpu render_target_usage_costs
+/// -- --ignored --nocapture`.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "a measurement of this GPU, not a check"]
+fn render_target_usage_costs() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "render_target_usage_costs";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_FOUR, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA16_FLOAT: u64 = 115;
+    const PRIVATE: u64 = 2;
+    const TRIANGLE: u64 = 3;
+    const PASSES: usize = 200;
+    const ROUNDS: usize = 3;
+    let (width, height) = (1280u32, 720u32);
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    for i in 0..4 {
+        targets.colors[i] = RGBA16_FLOAT;
+        targets.blend[i] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    }
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // MTLTextureUsage: shader read 1, shader write 2, render target 4, pixel format view 0x10.
+    let usages: [(&str, u64); 4] = [("RT|SR", 1 | 4), ("+PFV", 1 | 4 | 0x10), ("+SW", 1 | 2 | 4), ("both", 1 | 2 | 4 | 0x10)];
+    let sets: Vec<[Handle; 4]> = usages
+        .iter()
+        .map(|&(_, usage)| {
+            [0; 4].map(|_| {
+                m.texture(TextureArgs {
+                    kind: 2,
+                    format: RGBA16_FLOAT,
+                    width: u64::from(width),
+                    height: u64::from(height),
+                    usage,
+                    storage: PRIVATE,
+                    ..Default::default()
+                })
+                .expect("target")
+                .handle
+            })
+        })
+        .collect();
+    // One command buffer of `passes` passes over `set`; `load` 0 loads, 1 clears.
+    let run = |set: &[Handle; 4], colour: [f32; 4], load: u8, passes: usize| -> Duration {
+        let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut s = Stream::default();
+        for _ in 0..passes {
+            let colors = set.map(|texture| (stream::Attachment { texture, load, ..Default::default() }, [0.0; 4]));
+            s.pass(&colors, None, None, (width, height), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, width as f32, height as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, width, height]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+            s.end_pass();
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        let start = Instant::now();
+        assert!(m.wait(serial, Duration::from_secs(30)) >= serial, "the GPU did not finish");
+        let took = start.elapsed();
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        took
+    };
+    for (content, colour) in [("flat", [0.25f32, 0.5, 0.125, 0.0]), ("noise", [1.0f32, 0.0, 0.0, 1.0])] {
+        let mut best = [Duration::MAX; 4];
+        for set in &sets {
+            run(set, colour, 1, 1);
+            run(set, colour, 0, 20);
+        }
+        for round in 0..ROUNDS {
+            for i in 0..sets.len() {
+                // Each round in another order, so a drift of the clock or the heat falls on all.
+                let v = (i + round) % sets.len();
+                best[v] = best[v].min(run(&sets[v], colour, 0, PASSES));
+            }
+        }
+        let line: Vec<String> = usages
+            .iter()
+            .zip(best)
+            .map(|(&(label, _), d)| format!("{label} {:.1} us/pass", d.as_secs_f64() * 1e6 / PASSES as f64))
+            .collect();
+        println!("render target usage, {width}x{height} x4 RGBA16Float load+draw+store, {content}: {}", line.join(", "));
+    }
+    for set in &sets {
+        for &t in set {
+            m.release(t);
+        }
+    }
+    m.release(pipeline.handle);
+}
+
 /// Indirect draws, clamped before their render pass: records of
 /// draw-test.hlsl's triangle blended additively, so the target shows how
 /// many ran: 2 of 4 by their count, then 3 indexed ones of 4.

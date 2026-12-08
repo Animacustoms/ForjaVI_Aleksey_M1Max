@@ -57,6 +57,7 @@ fn main() {
         ("vs_6_6", "vs_rect", "metal-draw-rect.dxil"),
         ("ps_6_6", "ps_dual", "metal-draw-dual.dxil"),
         ("vs_6_6", "vs_input", "metal-draw-input.dxil"),
+        ("ps_6_6", "ps_four", "metal-draw-four.dxil"),
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
     }
