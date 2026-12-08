@@ -3036,12 +3036,13 @@ static id<MTLCounterSet> gt_set;
 #define GT_MAX 1024
 // `cause`: a compute encoder's ENC_* (why it was opened); render and blit go by `kind`. `loads`, `stores`:
 // a render pass's attachments (colour, depth, stencil) with load action Load and store action Store.
-// `chain`, `how`, `ind`: a compute encoder's place in a VICTORY_METAL_SPLIT_FNV chain (1 on, 0 none), what it
-// runs there (0 a dispatch, 1 an indirect dispatch, 2 only the clamp of one), its indirect dispatch records.
+// `chain`, `how`, `ind`, `ipipe`: a compute encoder's place in a VICTORY_METAL_SPLIT_FNV chain (1 on, 0 none),
+// what it runs there (0 a dispatch, 1 an indirect dispatch, 2 only the clamp of one, 3 the work its encoder held
+// before the chain's first dispatch), its indirect dispatch records and their first pipeline.
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe, ipipe; };
 // Draw commands as the GPU timestamps see them: a render pass's vertex stage start is sampled at the boundary of
 // its vertex stage, and draws through the converter's mesh path (mesh pipelines, the geometry emulation,
 // merged runs) run object and mesh stages instead.
@@ -3108,7 +3109,7 @@ static int gp_n;
 // VICTORY_METAL_SPLIT_FNV's chains (under gt_lock): encoders by place, pipeline and what they run, and the
 // chains begun (their first encoders timed).
 #define SWT_MAX 256
-static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, enc, calls, ind; double ms; } swt[SWT_MAX];
+static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind; double ms; } swt[SWT_MAX];
 static int swt_n;
 static u64 swt_chains;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed)
@@ -3138,11 +3139,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 const struct gt_rec *r = &rec[i];
                 int s = -1;
                 for (int j = 0; j < swt_n; j++)
-                    if (swt[j].place == r->chain && swt[j].pipe == r->pipe && swt[j].how == r->how) { s = j; break; }
+                    if (swt[j].place == r->chain && swt[j].pipe == r->pipe && swt[j].ipipe == r->ipipe && swt[j].how == r->how) { s = j; break; }
                 if (s < 0 && swt_n < SWT_MAX) {
                     s = swt_n++;
                     memset(&swt[s], 0, sizeof swt[s]);
-                    swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe;
+                    swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe; swt[s].ipipe = r->ipipe;
                     swt[s].gx = r->gx; swt[s].gy = r->gy; swt[s].gz = r->gz; swt[s].tx = r->tx; swt[s].ty = r->ty; swt[s].tz = r->tz;
                 }
                 if (s >= 0) { swt[s].ms += ms; swt[s].enc++; swt[s].calls += r->calls; swt[s].ind += r->ind; }
@@ -3321,8 +3322,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     if (best < 0 || swt[j].place < swt[best].place || (swt[j].place == swt[best].place && swt[j].ms > swt[best].ms)) best = j;
                 }
                 if (best < 0) break;
-                char what[160];
-                if (swt[best].how == 2) snprintf(what, sizeof what, "indirect clamp only");
+                char what[240];
+                if (swt[best].how == 3)
+                    snprintf(what, sizeof what, "its encoder before the chain: %llu dispatches, first pipeline %#llx fnv %016llx; "
+                             "%llu indirect records, first pipeline %#llx fnv %016llx", swt[best].calls, swt[best].pipe,
+                             pf_find(swt[best].pipe), swt[best].ind, swt[best].ipipe, pf_find(swt[best].ipipe));
+                else if (swt[best].how == 2) snprintf(what, sizeof what, "indirect clamp only");
                 else if (swt[best].how == 1)
                     snprintf(what, sizeof what, "pipeline %#llx fnv %016llx, indirect %llu records, groups of %ux%ux%u", swt[best].pipe,
                              pf_find(swt[best].pipe), swt[best].ind, swt[best].tx, swt[best].ty, swt[best].tz);
@@ -3666,8 +3671,18 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
+                    // VICTORY_METAL_SPLIT_FNV: as for a dispatch (K_DISPATCH); ending the encoder here also orders
+                    // the clamp before the indirect fetch, as the split does.
+                    if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && split_pipe(o[8])) {
+                        if (gt_cur->calls || gt_cur->ind) {
+                            gt_cur->chain = 1; gt_cur->how = 3;
+                            END_COMPUTE
+                            COMPUTE
+                            sw_chain = 2;
+                        } else sw_chain = 1;
+                    }
                     if (gt_cur && gt_cur->kind == 0) {
-                        if (split_n && !sw_chain && !gt_cur->calls && !gt_cur->ind && split_pipe(o[8])) sw_chain = 1;
+                        if (!gt_cur->ipipe) gt_cur->ipipe = o[8];
                         if (sw_chain && !gt_cur->chain && !gt_cur->calls && !gt_cur->ind) {
                             gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 1; gt_cur->pipe = o[8];
                             gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
@@ -3782,9 +3797,18 @@ static NTSTATUS submit(void *p)
                     }
                 }
                 COMPUTE
+                // VICTORY_METAL_SPLIT_FNV: a dispatch of a listed pipeline outside a chain starts one in an encoder
+                // of its own. An encoder already holding work (indirect dispatches, as every encoder after a
+                // clamp's split begins; or other dispatches) ends first, and that work is the chain's place 1.
+                if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && compute && split_pipe(o[0])) {
+                    if (gt_cur->calls || gt_cur->ind) {
+                        gt_cur->chain = 1; gt_cur->how = 3;
+                        END_COMPUTE
+                        COMPUTE
+                        sw_chain = 2;
+                    } else sw_chain = 1;
+                }
                 want_conc = 0;
-                if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && compute && !gt_cur->calls && !gt_cur->ind && split_pipe(o[0]))
-                    sw_chain = 1;
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
