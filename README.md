@@ -2,7 +2,7 @@
 
 So, folks, a quick late-night update for December 8.
 Compared to the original ForjaVI, we've managed to gain practically 100%+ FPS on the M1 Max. The rough average FPS is now around 16, with frame times around 60 ms in the open world, and roughly 14 during chases, shootouts, and so on.
-
+(Short update, current rough average will be lower, i decided to not merge some things after new test)
 All in all, the game has become playable for undemanding gamers.
 
 I burn through AI agent quotas pretty fast, so I simply don't have enough tokens to format everything into a release here and write detailed descriptions of what was done and achieved using agents.
