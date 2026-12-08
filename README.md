@@ -1,7 +1,7 @@
 # ForjaVI — Apple M1 Max Fork (32 GB)
 
 So, folks, a quick late-night update for December 8.
-Compared to the original ForjaVI, we've managed to gain practically 100%+ FPS on the M1 Max. The rough average FPS is now around 16, with frame times around 60 ms in the open world, and roughly 14 (give or take) during chases, shootouts, and so on.
+Compared to the original ForjaVI, we've managed to gain practically 100%+ FPS on the M1 Max. The rough average FPS is now around 16, with frame times around 60 ms in the open world, and roughly 14 during chases, shootouts, and so on.
 
 All in all, the game has become playable for undemanding gamers.
 
