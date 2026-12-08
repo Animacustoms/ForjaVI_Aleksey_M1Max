@@ -1966,12 +1966,51 @@ static int conc_pipe(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
     return found;
 }
+// VICTORY_METAL_SPLIT_FNV=<fnv,fnv,...> with VICTORY_METAL_GPU_TIMES=1: a compute encoder whose first dispatch
+// runs one of these pipelines is ended after it, and so is every compute encoder after it up to the next render
+// pass or blit encoder (a chain, at most SW_MAX encoders): each dispatch gets timestamps of its own, where the
+// timing sums an encoder by its first pipeline, and the chain's encoders are summed by place every 5 s. Each
+// extra encoder waits on the fence, so the chain runs a little slower; a probe, off by default. Under conc_lock.
+#define SW_MAX 128
+static u64 split_handles[64];
+static int split_n;
+static int split_pipe(u64 handle)
+{
+    int found = 0;
+    os_unfair_lock_lock(&conc_lock);
+    for (int i = 0; i < split_n; i++) if (split_handles[i] == handle) found = 1;
+    os_unfair_lock_unlock(&conc_lock);
+    return found;
+}
 static void conc_drop(u64 handle)
 {
-    if (!conc_n) return;
+    if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
+    for (int i = 0; i < split_n; i++) if (split_handles[i] == handle) { split_handles[i] = split_handles[--split_n]; break; }
     os_unfair_lock_unlock(&conc_lock);
+}
+// VICTORY_METAL_GPU_TIMES=1: each compute pipeline's FNV by handle, for the chain's lines (a handle made again
+// takes its new hash).
+#define PF_MAX 16384
+static u64 pf_h[PF_MAX], pf_fnv[PF_MAX];
+static int pf_n;
+static os_unfair_lock pf_lock = OS_UNFAIR_LOCK_INIT;
+static void pf_note(u64 handle, u64 fnv)
+{
+    os_unfair_lock_lock(&pf_lock);
+    int i = 0;
+    while (i < pf_n && pf_h[i] != handle) i++;
+    if (i < PF_MAX) { pf_h[i] = handle; pf_fnv[i] = fnv; if (i == pf_n) pf_n++; }
+    os_unfair_lock_unlock(&pf_lock);
+}
+static u64 pf_find(u64 handle)
+{
+    u64 fnv = 0;
+    os_unfair_lock_lock(&pf_lock);
+    for (int i = 0; i < pf_n; i++) if (pf_h[i] == handle) { fnv = pf_fnv[i]; break; }
+    os_unfair_lock_unlock(&pf_lock);
+    return fnv;
 }
 
 static NTSTATUS make_pipeline(void *p)
@@ -2028,6 +2067,16 @@ static NTSTATUS make_pipeline(void *p)
                         (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
+            const char *split_list = getenv("VICTORY_METAL_SPLIT_FNV");
+            if (getenv("VICTORY_METAL_GPU_TIMES")) {
+                pf_note(a->handle, h);
+                if (split_list && strcasestr(split_list, hex) && split_n < 64) {
+                    os_unfair_lock_lock(&conc_lock);
+                    split_handles[split_n++] = a->handle;
+                    os_unfair_lock_unlock(&conc_lock);
+                    fprintf(stderr, "victory_metal: pipeline %#llx (fnv %s) starts a chain of one-dispatch encoders (VICTORY_METAL_SPLIT_FNV)\n", a->handle, hex);
+                }
+            }
             if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
                 os_unfair_lock_lock(&conc_lock);
                 conc_handles[conc_n++] = a->handle;
@@ -2987,7 +3036,9 @@ static id<MTLCounterSet> gt_set;
 #define GT_MAX 1024
 // `cause`: a compute encoder's ENC_* (why it was opened); render and blit go by `kind`. `loads`, `stores`:
 // a render pass's attachments (colour, depth, stencil) with load action Load and store action Store.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores; u64 pipe; };
+// `chain`, `how`, `ind`: a compute encoder's place in a VICTORY_METAL_SPLIT_FNV chain (1 on, 0 none), what it
+// runs there (0 a dispatch, 1 an indirect dispatch, 2 only the clamp of one), its indirect dispatch records.
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind; u64 pipe; };
 // Render pass gaps by attachments x pass area (pixels): none, under 0.5 M, 0.5-2 M, 2-8 M, 8 M or more.
 #define RG_CLASSES 5
 static int rg_class(u64 px) { return px == 0 ? 0 : px < 500000 ? 1 : px < 2000000 ? 2 : px < 8000000 ? 3 : 4; }
@@ -3033,6 +3084,12 @@ static struct {
 static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
 static double gp_ms[GP_MAX];
 static int gp_n;
+// VICTORY_METAL_SPLIT_FNV's chains (under gt_lock): encoders by place, pipeline and what they run, and the
+// chains begun (their first encoders timed).
+#define SWT_MAX 256
+static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, enc, calls, ind; double ms; } swt[SWT_MAX];
+static int swt_n;
+static u64 swt_chains;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
@@ -3055,6 +3112,20 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
                 if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; }
                 if (g >= 0) { gp_ms[g] += ms; gp_enc[g]++; gp_calls[g] += rec[i].calls; }
+            }
+            if (k == 0 && rec[i].chain) {
+                const struct gt_rec *r = &rec[i];
+                int s = -1;
+                for (int j = 0; j < swt_n; j++)
+                    if (swt[j].place == r->chain && swt[j].pipe == r->pipe && swt[j].how == r->how) { s = j; break; }
+                if (s < 0 && swt_n < SWT_MAX) {
+                    s = swt_n++;
+                    memset(&swt[s], 0, sizeof swt[s]);
+                    swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe;
+                    swt[s].gx = r->gx; swt[s].gy = r->gy; swt[s].gz = r->gz; swt[s].tx = r->tx; swt[s].ty = r->ty; swt[s].tz = r->tz;
+                }
+                if (s >= 0) { swt[s].ms += ms; swt[s].enc++; swt[s].calls += r->calls; swt[s].ind += r->ind; }
+                if (r->chain == 1) swt_chains++;
             }
             if (k == 1) {
                 int b = -1;
@@ -3189,6 +3260,32 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
             gp_n = 0;
         }
+        if (gt.last_ns && swt_n) {
+            // In chain order; at one place, the costliest first.
+            double total = 0;
+            for (int j = 0; j < swt_n; j++) total += swt[j].ms;
+            fprintf(stderr, "victory_metal: gpu split chain (VICTORY_METAL_SPLIT_FNV, 5 s): %llu chains, %.0f ms in all\n", swt_chains, total);
+            for (int r = 0; r < swt_n; r++) {
+                int best = -1;
+                for (int j = 0; j < swt_n; j++) {
+                    if (swt[j].ms < 0) continue;
+                    if (best < 0 || swt[j].place < swt[best].place || (swt[j].place == swt[best].place && swt[j].ms > swt[best].ms)) best = j;
+                }
+                if (best < 0) break;
+                char what[160];
+                if (swt[best].how == 2) snprintf(what, sizeof what, "indirect clamp only");
+                else if (swt[best].how == 1)
+                    snprintf(what, sizeof what, "pipeline %#llx fnv %016llx, indirect %llu records, groups of %ux%ux%u", swt[best].pipe,
+                             pf_find(swt[best].pipe), swt[best].ind, swt[best].tx, swt[best].ty, swt[best].tz);
+                else
+                    snprintf(what, sizeof what, "pipeline %#llx fnv %016llx, %llu dispatches, first %ux%ux%u groups of %ux%ux%u", swt[best].pipe,
+                             pf_find(swt[best].pipe), swt[best].calls, swt[best].gx, swt[best].gy, swt[best].gz, swt[best].tx, swt[best].ty, swt[best].tz);
+                fprintf(stderr, "victory_metal:   chain %3u: %s: %.2f ms in %llu encoders (%.0f us each)\n", swt[best].place, what,
+                        swt[best].ms, swt[best].enc, swt[best].enc ? swt[best].ms * 1000.0 / (double)swt[best].enc : 0.0);
+                swt[best].ms = -1;
+            }
+        }
+        swt_n = 0; swt_chains = 0;
         if (gt.last_ns) {
             char line[400]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
             for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
@@ -3241,6 +3338,7 @@ static NTSTATUS submit(void *p)
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
         int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
+        int sw_chain = 0; // VICTORY_METAL_SPLIT_FNV: the place of the next compute encoder in a chain, 0 in none
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
         // on the same UAV without an intervening UAV barrier.
@@ -3280,7 +3378,7 @@ static NTSTATUS submit(void *p)
             } \
             [compute waitForFence:fence]; } \
         compute_cause = ENC_TITLE;
-#define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); \
+#define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
@@ -3487,6 +3585,11 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 RESET_COMPUTE_CACHE();
                             } else {
+                                // In a chain, an encoder holding only this clamp is a place of its own.
+                                if (sw_chain && gt_cur && gt_cur->kind == 0 && !gt_cur->calls && !gt_cur->ind && !gt_cur->chain) {
+                                    gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 2;
+                                    sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0;
+                                }
                                 END_COMPUTE
                                 compute_cause = ENC_INDIRECT_SPLIT;
                                 COMPUTE
@@ -3495,6 +3598,14 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
+                    if (gt_cur && gt_cur->kind == 0) {
+                        if (split_n && !sw_chain && !gt_cur->calls && !gt_cur->ind && split_pipe(o[8])) sw_chain = 1;
+                        if (sw_chain && !gt_cur->chain && !gt_cur->calls && !gt_cur->ind) {
+                            gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 1; gt_cur->pipe = o[8];
+                            gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
+                        }
+                        gt_cur->ind += (uint32_t)records;
+                    }
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -3512,6 +3623,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                     compute_dirty = 1;
+                    if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                     break;
                 }
                 if (!render) { ok = 0; break; }
@@ -3603,9 +3715,12 @@ static NTSTATUS submit(void *p)
                 }
                 COMPUTE
                 want_conc = 0;
+                if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && compute && !gt_cur->calls && !gt_cur->ind && split_pipe(o[0]))
+                    sw_chain = 1;
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
+                    if (sw_chain) gt_cur->chain = (uint32_t)sw_chain;
                 }
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
@@ -3623,6 +3738,7 @@ static NTSTATUS submit(void *p)
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 1;
+                if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                 break;
             case K_BARRIER:
                 // Inside a compute encoder or a render pass, a memory barrier;
@@ -3662,6 +3778,7 @@ static NTSTATUS submit(void *p)
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
+                sw_chain = 0; // a render pass ends a VICTORY_METAL_SPLIT_FNV chain
                 if (len >= 53) {
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
