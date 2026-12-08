@@ -3042,7 +3042,11 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe, ipipe; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe, ipipe, groups; };
+// `groups`: a compute encoder's thread groups, its dispatches' by their sizes and, with VICTORY_METAL_SPLIT_FNV,
+// its indirect dispatches' by their clamped arguments, read back after the command buffer: a `gq_job` each,
+// its records copied from the scratch at the command buffer's end (the scratch is not reused before then).
+struct gq_job { int rec; uint32_t records; u64 off; };
 // Draw commands as the GPU timestamps see them: a render pass's vertex stage start is sampled at the boundary of
 // its vertex stage, and draws through the converter's mesh path (mesh pipelines, the geometry emulation,
 // merged runs) run object and mesh stages instead.
@@ -3109,7 +3113,7 @@ static int gp_n;
 // VICTORY_METAL_SPLIT_FNV's chains (under gt_lock): encoders by place, pipeline and what they run, and the
 // chains begun (their first encoders timed).
 #define SWT_MAX 256
-static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind; double ms; } swt[SWT_MAX];
+static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind, groups; double ms; } swt[SWT_MAX];
 static int swt_n;
 static u64 swt_chains;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed)
@@ -3146,7 +3150,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe; swt[s].ipipe = r->ipipe;
                     swt[s].gx = r->gx; swt[s].gy = r->gy; swt[s].gz = r->gz; swt[s].tx = r->tx; swt[s].ty = r->ty; swt[s].tz = r->tz;
                 }
-                if (s >= 0) { swt[s].ms += ms; swt[s].enc++; swt[s].calls += r->calls; swt[s].ind += r->ind; }
+                if (s >= 0) { swt[s].ms += ms; swt[s].enc++; swt[s].calls += r->calls; swt[s].ind += r->ind; swt[s].groups += r->groups; }
                 if (r->chain == 1) swt_chains++;
             }
             if (k == 1) {
@@ -3334,8 +3338,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 else
                     snprintf(what, sizeof what, "pipeline %#llx fnv %016llx, %llu dispatches, first %ux%ux%u groups of %ux%ux%u", swt[best].pipe,
                              pf_find(swt[best].pipe), swt[best].calls, swt[best].gx, swt[best].gy, swt[best].gz, swt[best].tx, swt[best].ty, swt[best].tz);
-                fprintf(stderr, "victory_metal:   chain %3u: %s: %.2f ms in %llu encoders (%.0f us each)\n", swt[best].place, what,
-                        swt[best].ms, swt[best].enc, swt[best].enc ? swt[best].ms * 1000.0 / (double)swt[best].enc : 0.0);
+                // Thread groups: all the place's, per encoder, and its time per group.
+                char grp[120] = "";
+                if (swt[best].how != 2 && swt[best].enc)
+                    snprintf(grp, sizeof grp, "; %llu groups, %.0f per encoder, %.3f us per group", swt[best].groups,
+                             (double)swt[best].groups / (double)swt[best].enc,
+                             swt[best].groups ? swt[best].ms * 1000.0 / (double)swt[best].groups : 0.0);
+                fprintf(stderr, "victory_metal:   chain %3u: %s: %.2f ms in %llu encoders (%.0f us each)%s\n", swt[best].place, what,
+                        swt[best].ms, swt[best].enc, swt[best].enc ? swt[best].ms * 1000.0 / (double)swt[best].enc : 0.0, grp);
                 swt[best].ms = -1;
             }
         }
@@ -3488,6 +3498,8 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        struct gq_job *gq = NULL; // VICTORY_METAL_SPLIT_FNV: indirect dispatches whose groups are read back
+        int gq_n = 0, gq_cap = 0;
         int32_t *merge_role = NULL; // per indirect: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
         struct merge_run *merge_runs = NULL;
         u64 merge_runs_n = 0, merge_runs_cap = 0;
@@ -3688,6 +3700,14 @@ static NTSTATUS submit(void *p)
                             gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
                         }
                         gt_cur->ind += (uint32_t)records;
+                        if (split_n && scratch) {
+                            if (gq_n == gq_cap) {
+                                int cap = gq_cap ? 2 * gq_cap : 64;
+                                struct gq_job *more = realloc(gq, (size_t)cap * sizeof *gq);
+                                if (more) { gq = more; gq_cap = cap; }
+                            }
+                            if (gq_n < gq_cap) gq[gq_n++] = (struct gq_job){ (int)(gt_cur - gt_rec), (uint32_t)records, off };
+                        }
                     }
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
@@ -3809,6 +3829,7 @@ static NTSTATUS submit(void *p)
                     } else sw_chain = 1;
                 }
                 want_conc = 0;
+                if (gt_cur && gt_cur->kind == 0 && compute) gt_cur->groups += o[5] * o[6] * o[7];
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
@@ -4594,6 +4615,25 @@ static NTSTATUS submit(void *p)
         END_COMPUTE
         END_BLIT
         END_RENDER
+        // VICTORY_METAL_SPLIT_FNV: the clamped arguments of this command buffer's indirect dispatches, copied
+        // after all of its work for the completed handler to count their thread groups.
+        id<MTLBuffer> gq_buf = nil;
+        if (ok && gq_n && gt_sb) {
+            u64 bytes = 0;
+            for (int q = 0; q < gq_n; q++) bytes += 20ull * gq[q].records;
+            gq_buf = bytes ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+            if (gq_buf) {
+                id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+                [copy waitForFence:fence];
+                u64 to = 0;
+                for (int q = 0; q < gq_n; q++) {
+                    [copy copyFromBuffer:scratch sourceOffset:gq[q].off toBuffer:gq_buf destinationOffset:to size:20ull * gq[q].records];
+                    to += 20ull * gq[q].records;
+                }
+                [copy endEncoding];
+            }
+        }
+        if (!gq_buf) { free(gq); gq = NULL; gq_n = 0; }
         free(clamped_at);
         free(merge_role);
         free(merge_runs);
@@ -4606,6 +4646,7 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
+            free(gq);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -4644,6 +4685,17 @@ static NTSTATUS submit(void *p)
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
+            if (gt_copy && gq && done.status == MTLCommandBufferStatusCompleted) {
+                // Each record's thread groups (x, y, z first in its 20 bytes), to its encoder's.
+                const uint8_t *g = gq_buf.contents;
+                for (int q = 0; q < gq_n; q++) {
+                    for (uint32_t r = 0; r < gq[q].records; r++, g += 20) {
+                        const uint32_t *xyz = (const uint32_t *)(const void *)g;
+                        if (gq[q].rec >= 0 && gq[q].rec < gt_count) gt_copy[gq[q].rec].groups += (u64)xyz[0] * xyz[1] * xyz[2];
+                    }
+                }
+            }
+            free(gq);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed);
                 free(gt_copy);
