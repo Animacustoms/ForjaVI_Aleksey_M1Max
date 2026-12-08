@@ -11083,6 +11083,17 @@ impl<'a> Lower<'a> {
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) =
                     if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
+                        // Mac (`emit::walk`'s group skips): the group's
+                        // decision has barriers, so every thread must come
+                        // here together.
+                        let group_skip =
+                            self.lockstep.is_some_and(|l| l.decided.get(b).copied().unwrap_or(false));
+                        if group_skip && !self.exchange_together(b) {
+                            return Err(unsupported(
+                                offset,
+                                "a group skip in a block the group does not run together",
+                            ));
+                        }
                         let stay = self
                             .lockstep_stay(gb)
                             .map_err(|w| unsupported(offset, w))?;

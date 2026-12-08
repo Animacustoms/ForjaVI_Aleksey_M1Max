@@ -308,6 +308,8 @@ mod image_store_tests;
 mod lds_order_tests;
 #[cfg(test)]
 mod lds_rounds_tests;
+#[cfg(test)]
+mod group_skip_tests;
 mod lockstep;
 mod lower;
 #[cfg(test)]
@@ -921,6 +923,14 @@ pub struct Options {
     /// before it came (`VICTORY_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `notes/far-ray.md`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_walk`]: a skip the walk would leave out is
+    /// kept as a branch the whole thread group takes together: round the
+    /// region when no thread of the group is in the EXEC it tests, else
+    /// into it with every thread, as the walk has them (`walk`, "Group
+    /// skips"). The same program for every lane where the walked one is
+    /// exact; a group with no lane inside no longer walks the region. Mac
+    /// (`VICTORY_HALVES_GROUP_SKIP=1`); the shader cache keys on it.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`; from

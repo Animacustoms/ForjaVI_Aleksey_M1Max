@@ -368,6 +368,28 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
+/// Whether a skip the halves' walk would leave out is kept as a branch the
+/// whole thread group takes together (`victory_shader::emit::Options::
+/// halves_group_skip`; `emit::walk`, "Group skips"): only with
+/// `VICTORY_HALVES_GROUP_SKIP=1`, and only where `VICTORY_HALVES_WALK=1`
+/// opens skips. A group with no thread in the EXEC such a branch tests goes
+/// round its region instead of walking it: the ray chain's
+/// `922e1d0ee1e19a85` and `be6ce5d849d51127` walk 18 and 19 regions under
+/// `VICTORY_HALVES_WHOLE_WAVE=1`. Exact where it applies (the walked
+/// form's values); a program it does not apply to is walked as before.
+pub(crate) fn group_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_HALVES_GROUP_SKIP").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_HALVES_GROUP_SKIP=1: skips the halves' walk opens are kept as branches the whole thread group takes together"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the program `container` keeps the LDS part of
 /// `VICTORY_HALVES_WHOLE_WAVE=1` (the walk opening the code round unsynced
 /// one-wave LDS, which barriers then order; `notes/far-ray.md`):

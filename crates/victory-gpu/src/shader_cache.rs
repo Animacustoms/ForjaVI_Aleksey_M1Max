@@ -492,6 +492,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the walk's skips kept as group branches
+    // (`VICTORY_HALVES_GROUP_SKIP=1`); off, it adds nothing.
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And buffer loads of the code's table (`VICTORY_CODE_TABLE_LOADS=1`);
     // off, nothing.
     let key = if options.code_table_loads {
@@ -718,6 +728,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `VICTORY_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
@@ -1320,6 +1331,16 @@ mod tests {
         let no_lds = victory_shader::emit::Options { halves_whole_wave_no_lds: true, ..on };
         assert_ne!(translation_build(on), translation_build(no_lds));
         assert_eq!(translation_build(on), translation_build(victory_shader::emit::Options { halves_whole_wave_no_lds: false, ..on }));
+    }
+
+    /// `VICTORY_HALVES_GROUP_SKIP` changes translations, so the cache keys
+    /// on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_halves_group_skip() {
+        let off = victory_shader::emit::Options { halves_whole_wave: true, ..Default::default() };
+        let on = victory_shader::emit::Options { halves_group_skip: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_group_skip: false, ..off }));
     }
 
     /// The form for dispatches counted in threads (`Options::thread_counts`)

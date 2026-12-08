@@ -452,8 +452,9 @@ impl Lower<'_> {
     /// there as in a block every lane runs: the group's threads all store,
     /// meet and load, or none does; on a cycle they do so each round
     /// ([`Lower::exchange_again`]).
-    fn exchange_together(&mut self, b: usize) -> bool {
+    pub(super) fn exchange_together(&mut self, b: usize) -> bool {
         let (x, kept) = (self.x, self.kept);
+        let group = self.lockstep.map_or(&[][..], |l| &l.decided[..]);
         if self.halves
             && x.mac.exchange
             && x.mac.walk
@@ -466,7 +467,9 @@ impl Lower<'_> {
             && x.mac.exchange
             && x.mac.walk
             && (self.exchange.together)
-                .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x)).clone())
+                .get_or_insert_with(|| {
+                    kept.together.get_or_init(|| together::blocks(x, group)).clone()
+                })
                 .blocks[b];
         together || self.exchange_met(b)
     }
@@ -484,12 +487,13 @@ impl Lower<'_> {
         if !(self.halves && x.mac.exchange && x.mac.walk && x.mac.whole_wave) {
             return false;
         }
+        let group = self.lockstep.map_or(&[][..], |l| &l.decided[..]);
         // (`together` keeps the cycles for `exchange_again`.)
         (self.exchange.together)
-            .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x)).clone());
+            .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x, group)).clone());
         let met = (self.exchange.met).get_or_insert_with(|| {
             kept.met
-                .get_or_init(|| lds_rounds::met_with(x, false))
+                .get_or_init(|| lds_rounds::met_with(x, false, group))
                 .clone()
         });
         met.as_ref().is_some_and(|m| m[b])
