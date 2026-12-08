@@ -3477,9 +3477,20 @@ static NTSTATUS submit(void *p)
                             // processor waits on the MTLFence before reading clamped args
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
                             // buffer reads, not indirect dispatch fetches).
-                            END_COMPUTE
-                            compute_cause = ENC_INDIRECT_SPLIT;
-                            COMPUTE
+                            // VICTORY_METAL_CLAMP_NO_SPLIT=1 keeps the encoder and puts a buffer
+                            // memory barrier there instead, a probe of whether the barrier orders
+                            // the fetch too (metal::tests' clamped_indirect_dispatches_read_this_
+                            // submits_records); the clamp's bindings are dropped from the cache.
+                            static int no_split = -1;
+                            if (no_split < 0) { const char *e = getenv("VICTORY_METAL_CLAMP_NO_SPLIT"); no_split = e && strcmp(e, "0") != 0; }
+                            if (no_split) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                RESET_COMPUTE_CACHE();
+                            } else {
+                                END_COMPUTE
+                                compute_cause = ENC_INDIRECT_SPLIT;
+                                COMPUTE
+                            }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }

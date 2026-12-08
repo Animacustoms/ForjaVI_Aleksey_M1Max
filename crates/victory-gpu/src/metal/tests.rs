@@ -706,6 +706,62 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     m.release(pipeline.handle);
 }
 
+/// Each indirect dispatch's records are clamped into the command buffer's
+/// scratch just before it runs; it must run what the clamp wrote, not what
+/// the scratch held. 64 indirect dispatches a submit, a barrier apart (one
+/// clamp each), of 1..=64 groups, then of twice that: the second submit
+/// reuses the first's scratch, so a dispatch that read its arguments ahead
+/// of its clamp runs the first submit's (or none) and the count is off. The
+/// bridge's split (or, with VICTORY_METAL_CLAMP_NO_SPLIT=1, its barrier)
+/// orders them; run the suite under both, and VICTORY_METAL_SERIAL_COMPUTE=0.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn clamped_indirect_dispatches_read_this_submits_records() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "clamped_indirect_dispatches_read_this_submits_records";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    const DISPATCHES: u32 = 64;
+    const RECORDS: usize = 0x1000;
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let counter = (w.gpu + 0x200).to_le_bytes();
+    for round in 0..8u32 {
+        let scale = 1 + round % 2;
+        let words = memory.words();
+        for i in 0..DISPATCHES as usize {
+            words[RECORDS / 4 + i * 4..RECORDS / 4 + i * 4 + 3].copy_from_slice(&[scale * (i as u32 + 1), 1, 1]);
+        }
+        words[0x200 / 4] = 0;
+        let mut s = Stream::default();
+        for i in 0..u64::from(DISPATCHES) {
+            let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter };
+            s.indirect(what, (w.handle, RECORDS as u64 + 16 * i), 16, 1, None, 1 << 20);
+            s.barrier();
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let want = scale * DISPATCHES * (DISPATCHES + 1) / 2;
+        assert_eq!(memory.words()[0x200 / 4], want, "round {round}: groups that ran");
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
 /// Indirect draws, clamped before their render pass: records of
 /// draw-test.hlsl's triangle blended additively, so the target shows how
 /// many ran: 2 of 4 by their count, then 3 indexed ones of 4.
