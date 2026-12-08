@@ -4,6 +4,11 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Native Metal: render targets that the GPU can compress, off by default (8 December 2026)
+
+- **New switch, off by default:** `VICTORY_METAL_RT_LAZY_USAGE=1` makes single-sample colour render targets without shader write and pixel format views, which Apple GPUs need to compress them losslessly. The first use that needs a flag promotes the texture: the texels are copied into one made with both flags, its views and handles are taken over, and its heap slots are rewritten (`docs/macos.md`, "Render targets made without shader write"). `VICTORY_METAL_GPU_TIMES=1` logs the promotions. Not yet measured at T0.
+- **Corrected:** the render target census (D10) counted RGBA8 viewed as BGRA8 as needing no pixel format views. Metal's validation refuses that view on an M1 Max; only the same format and its sRGB twin need none.
+
 ## Native Metal: the residency commit is the scene-change stall (2 December 2026)
 
 - **Measured (24 GB M5 Pro, `VICTORY_METAL_CPU_TIMES=1`, boat run, one run):** at the scene change about 160 to 190 s in, the game registers 1,000 to 2,500 memory regions per 5 s (`wrap`). Adding one to the residency set is free (0 ms in 2,516 adds); the cost is `[MTLResidencySet commit]` in `submit`: 3 to 5 ms per commit, about 0.35 ms per added allocation, up to 915 ms in 5 s, with the residency lock held, so the threads that wrap memory wait for it too (up to 770 ms in 5 s). The GPU idles 2 to 3 s of those 5 s.
