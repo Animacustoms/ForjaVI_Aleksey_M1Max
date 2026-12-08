@@ -11,7 +11,7 @@
 > The agents will turn everything into clean write-ups, and I'll also post what we've found to the original repository.
 > Thanks everyone!
 
-A performance-focused fork of [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI) tuned, patched, and benchmarked specifically for **MacBook Pro 16" (Apple M1 Max, 32-core GPU, 32 GB RAM, macOS Tahoe)**.
+A performance-focused fork of [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI) tuned, patched, and benchmarked specifically for **MacBook Pro 16" (Apple M1 Max, 32-core GPU, 32 GB RAM, macOS 27)**.
 
 *Source code only.* Like the upstream project, this repository contains no game files — you need your own copy of the Xbox Series build.
 
