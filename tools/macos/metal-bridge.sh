@@ -3038,7 +3038,23 @@ static id<MTLCounterSet> gt_set;
 // a render pass's attachments (colour, depth, stencil) with load action Load and store action Store.
 // `chain`, `how`, `ind`: a compute encoder's place in a VICTORY_METAL_SPLIT_FNV chain (1 on, 0 none), what it
 // runs there (0 a dispatch, 1 an indirect dispatch, 2 only the clamp of one), its indirect dispatch records.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind; u64 pipe; };
+// `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
+// expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
+// vertex one; `vtx`: whether it has a vertex one.
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe; };
+// Draw commands as the GPU timestamps see them: a render pass's vertex stage start is sampled at the boundary of
+// its vertex stage, and draws through the converter's mesh path (mesh pipelines, the geometry emulation,
+// merged runs) run object and mesh stages instead.
+enum { DK_NONE, DK_VERTEX, DK_VERTEX_INDIRECT, DK_MESH, DK_MESH_INDIRECT, DK_KINDS };
+static const char *const dk_name[DK_KINDS] = {"no draw", "vertex", "vertex indirect", "mesh", "mesh indirect"};
+// Mesh draw commands before the first vertex one: none (a vertex draw first), 1-3, 4-15, 16 or more, all of the
+// pass's (no vertex draw); passes with no draw go by DK_NONE.
+#define MF_CLASSES 5
+static int mf_class(const struct gt_rec *r)
+{
+    return !r->vtx ? 4 : r->mesh_first == 0 ? 0 : r->mesh_first < 4 ? 1 : r->mesh_first < 16 ? 2 : 3;
+}
+static const char *const mf_name[MF_CLASSES] = {"vertex first", "1-3", "4-15", "16+", "no vertex draw"};
 // Render pass gaps by attachments x pass area (pixels): none, under 0.5 M, 0.5-2 M, 2-8 M, 8 M or more.
 #define RG_CLASSES 5
 static int rg_class(u64 px) { return px == 0 ? 0 : px < 500000 ? 1 : px < 2000000 ? 2 : px < 8000000 ? 3 : 4; }
@@ -3077,6 +3093,11 @@ static struct {
     // after a render pass, by that pass's stored and this pass's loaded attachments x area.
     double rg_prev_ms[ENC_CAUSES + 3], rg_load_ms[RG_CLASSES], rg_rr_ms[RG_CLASSES][RG_CLASSES];
     u64 rg_prev_n[ENC_CAUSES + 3], rg_load_n[RG_CLASSES], rg_rr_n[RG_CLASSES][RG_CLASSES];
+    // And by the encoder before as render (0), compute (1), blit or without timestamps (2): crossed with whether
+    // the pass had jobs in the compute encoder before it; with its first draw command; with its mesh draw
+    // commands before its first vertex one (passes with draws).
+    double rg_prep_ms[2][3], rg_first_ms[DK_KINDS][3], rg_mf_ms[MF_CLASSES][3];
+    u64 rg_prep_n[2][3], rg_first_n[DK_KINDS][3], rg_mf_n[MF_CLASSES][3];
 } gt;
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
@@ -3170,6 +3191,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                                 int sc = rg_class((u64)pr->stores * pr->w * pr->h);
                                 gt.rg_rr_ms[sc][lc] += ms; gt.rg_rr_n[sc][lc]++;
                             }
+                            int pg = pk == ENC_CAUSES ? 0 : pk < ENC_CAUSES ? 1 : 2, pp = rec[i].prep != 0;
+                            int fk = rec[i].first < DK_KINDS ? (int)rec[i].first : DK_NONE;
+                            gt.rg_prep_ms[pp][pg] += ms; gt.rg_prep_n[pp][pg]++;
+                            gt.rg_first_ms[fk][pg] += ms; gt.rg_first_n[fk][pg]++;
+                            if (fk != DK_NONE) { int mc = mf_class(&rec[i]); gt.rg_mf_ms[mc][pg] += ms; gt.rg_mf_n[mc][pg]++; }
                         }
                     }
                 }
@@ -3229,6 +3255,29 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                             rn += snprintf(rl + rn, sizeof rl - rn, " stored %s loaded %s %.0f ms/%llu;", rg_class_name[sc],
                                            rg_class_name[lc], gt.rg_rr_ms[sc][lc], gt.rg_rr_n[sc][lc]);
                 fprintf(stderr, "%s\n", rl);
+            }
+            {
+                // By the encoder before (render, compute, other), nonzero cells only.
+                static const char *const pg_name[3] = {"after render", "after compute", "after other"};
+                char dl[2400]; int dn = snprintf(dl, sizeof dl, "victory_metal: gpu gaps before render passes (5 s), by jobs in the compute encoder before:");
+                for (int pp = 0; pp < 2; pp++)
+                    for (int pg = 0; pg < 3; pg++)
+                        if (gt.rg_prep_n[pp][pg] && dn < (int)sizeof dl - 80)
+                            dn += snprintf(dl + dn, sizeof dl - dn, " %s %s %.0f ms/%llu;", pp ? "jobs" : "no jobs", pg_name[pg],
+                                           gt.rg_prep_ms[pp][pg], gt.rg_prep_n[pp][pg]);
+                dn += snprintf(dl + dn, sizeof dl - dn, " by first draw:");
+                for (int fk = 0; fk < DK_KINDS; fk++)
+                    for (int pg = 0; pg < 3; pg++)
+                        if (gt.rg_first_n[fk][pg] && dn < (int)sizeof dl - 80)
+                            dn += snprintf(dl + dn, sizeof dl - dn, " %s %s %.0f ms/%llu;", dk_name[fk], pg_name[pg],
+                                           gt.rg_first_ms[fk][pg], gt.rg_first_n[fk][pg]);
+                dn += snprintf(dl + dn, sizeof dl - dn, " by mesh draws before the first vertex draw:");
+                for (int mc = 0; mc < MF_CLASSES; mc++)
+                    for (int pg = 0; pg < 3; pg++)
+                        if (gt.rg_mf_n[mc][pg] && dn < (int)sizeof dl - 80)
+                            dn += snprintf(dl + dn, sizeof dl - dn, " %s %s %.0f ms/%llu;", mf_name[mc], pg_name[pg],
+                                           gt.rg_mf_ms[mc][pg], gt.rg_mf_n[mc][pg]);
+                fprintf(stderr, "%s\n", dl);
             }
             if (merge_draws_on()) {
                 u64 mv[MERGE_COUNTERS];
@@ -3300,6 +3349,9 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.rg_prev_ms, 0, sizeof gt.rg_prev_ms); memset(gt.rg_prev_n, 0, sizeof gt.rg_prev_n);
         memset(gt.rg_load_ms, 0, sizeof gt.rg_load_ms); memset(gt.rg_load_n, 0, sizeof gt.rg_load_n);
         memset(gt.rg_rr_ms, 0, sizeof gt.rg_rr_ms); memset(gt.rg_rr_n, 0, sizeof gt.rg_rr_n);
+        memset(gt.rg_prep_ms, 0, sizeof gt.rg_prep_ms); memset(gt.rg_prep_n, 0, sizeof gt.rg_prep_n);
+        memset(gt.rg_first_ms, 0, sizeof gt.rg_first_ms); memset(gt.rg_first_n, 0, sizeof gt.rg_first_n);
+        memset(gt.rg_mf_ms, 0, sizeof gt.rg_mf_ms); memset(gt.rg_mf_n, 0, sizeof gt.rg_mf_n);
     }
     os_unfair_lock_unlock(&gt_lock);
 }
@@ -3507,6 +3559,22 @@ static NTSTATUS submit(void *p)
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
+            if (gt_cur && gt_cur->kind == 1 && render) {
+                // A draw command's kind, before it runs: indirect draws by kind (0 and 1 vertex, 3 mesh, 4 and 5
+                // the geometry emulation; a merged run's head draws mesh, the draws after it nothing).
+                int dk = DK_NONE;
+                if (kind == K_DRAW || kind == K_DRAW_INDEXED) dk = DK_VERTEX;
+                else if (kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY) dk = DK_MESH;
+                else if (kind == K_INDIRECT && len == 17 && o[0] != 2 && o[4]) {
+                    int32_t role = merge_role && indirect_seen < indirect ? merge_role[indirect_seen] : 0;
+                    dk = role < 0 ? DK_NONE : role > 0 || o[0] >= 3 ? DK_MESH_INDIRECT : DK_VERTEX_INDIRECT;
+                }
+                if (dk != DK_NONE) {
+                    if (gt_cur->first == DK_NONE) gt_cur->first = (uint32_t)dk;
+                    if (dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT) gt_cur->vtx = 1;
+                    else if (!gt_cur->vtx) gt_cur->mesh_first++;
+                }
+            }
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -3801,6 +3869,7 @@ static NTSTATUS submit(void *p)
                 END_RENDER
                 // VICTORY_MERGE_DRAWS: the pass's runs of indirect mesh draws to merge, their tables and jobs.
                 u64 merge_jobs_off = 0, merge_jobs = 0;
+                u64 prep_jobs = 0; // the pass's clamp, merge and rectangle jobs, for VICTORY_METAL_GPU_TIMES
                 if (merge_role && clamped_at && scratch && merge_runs_pipeline()) {
                     u64 run_k[MERGE_MAX_RUN];
                     const u64 *run_m[MERGE_MAX_RUN][4];
@@ -3967,8 +4036,10 @@ static NTSTATUS submit(void *p)
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         RESET_COMPUTE_CACHE();
+                        prep_jobs += ji;
                     }
                     if (merge_jobs) {
+                        prep_jobs += merge_jobs;
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
@@ -3992,6 +4063,7 @@ static NTSTATUS submit(void *p)
                             i += l;
                         }
                         if (n_rects_pass > 0) {
+                            prep_jobs += n_rects_pass;
                             id<MTLComputePipelineState> ep = expand_rects_pipeline(0);
                             id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
                             compute_cause = ENC_PASS_PREP;
@@ -4118,6 +4190,7 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
+                    gt_cur->prep = (uint32_t)(prep_jobs < 0xffffffffull ? prep_jobs : 0xffffffffull);
                     // Attachments loaded (load code 0, Load) and stored (store code 0, Store): 8 colours, depth, stencil.
                     for (int q = 0; q < 10; q++) {
                         const u64 *at = q < 8 ? o + 5 * q : q == 8 ? o + 40 : o + 44;
