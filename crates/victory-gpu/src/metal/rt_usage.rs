@@ -7,9 +7,14 @@
 //! colour render target made for a resource without unordered access; what
 //! would have needed either flag is counted per texture, once: a resource
 //! with unordered access over the same memory (aliasing), an unordered view
-//! or clear of it, a view in a format of another layout (the same format,
-//! its sRGB twin and the 8-bit RGBA/BGRA pairs need neither, Apple's
-//! `MTLTextureUsage.pixelFormatView`), or a remake for more usage. Log only.
+//! or clear of it, a view in another format than its own or its sRGB twin
+//! (Metal's validation refuses even RGBA8 as BGRA8 without pixel format
+//! views on an M1 Max; another type, levels, slices or swizzle need
+//! neither), or a remake for more usage.
+//!
+//! With `VICTORY_METAL_RT_LAZY_USAGE=1` (off until measured) candidates are
+//! made without both flags, and the first of those needs promotes one
+//! (`texture::promote`): [`lazy`], and the counts [`lazy_line`] gives.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -76,15 +81,14 @@ pub(crate) fn candidate(flags: u32, samples: u32, format: u64, more: u64) -> boo
         && !super::format::compressed(format)
 }
 
-/// Whether a view in `view` of a texture in `of` needs pixel format views.
+/// Whether a view in `view` of a texture in `of` needs pixel format views:
+/// any format but its own and its sRGB twin (RGBA8 as BGRA8 too).
 pub(crate) fn layout_view(of: u64, view: u64) -> bool {
-    const RGBA8: [u64; 4] = [
-        mtl::RGBA8_UNORM,
-        mtl::RGBA8_UNORM_SRGB,
-        mtl::BGRA8_UNORM,
-        mtl::BGRA8_UNORM_SRGB,
+    const TWINS: [(u64, u64); 2] = [
+        (mtl::RGBA8_UNORM, mtl::RGBA8_UNORM_SRGB),
+        (mtl::BGRA8_UNORM, mtl::BGRA8_UNORM_SRGB),
     ];
-    if of == view || (RGBA8.contains(&of) && RGBA8.contains(&view)) {
+    if of == view || TWINS.iter().any(|&(a, b)| (of, view) == (a, b) || (of, view) == (b, a)) {
         return false;
     }
     !(super::format::compressed(of)
@@ -105,10 +109,83 @@ fn pixel_bytes(format: u64) -> u64 {
     }
 }
 
+/// Whether candidates are made without shader write and pixel format views
+/// and promoted at their first need (`VICTORY_METAL_RT_LAZY_USAGE=1`).
+#[cfg(windows)]
+pub(crate) fn lazy() -> bool {
+    super::on() && crate::mac_switches::rt_lazy_usage()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn lazy() -> bool {
+    false
+}
+
+/// Since the start: candidates made lazily (count, bytes), promoted
+/// (count, bytes, and count by need), promotions refused, and the slots
+/// rewritten after promotions with the time spent waiting for their copies.
+static LAZY_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PROMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PROMOTED_BY: [AtomicU64; NEEDS] = [const { AtomicU64::new(0) }; NEEDS];
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+static REPOINTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The memory of `width` x `height` x `layers` texels of `format`.
+pub(crate) fn bytes_of(width: u32, height: u32, layers: u32, format: u64) -> u64 {
+    u64::from(width) * u64::from(height) * u64::from(layers.max(1)) * pixel_bytes(format)
+}
+
+/// Counts a candidate of `bytes` made without both flags.
+pub(crate) fn note_lazy(bytes: u64) {
+    LAZY_MADE[0].fetch_add(1, Ordering::Relaxed);
+    LAZY_MADE[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Counts a promotion of a texture of `bytes` for `need`.
+pub(crate) fn note_promoted(need: Need, bytes: u64) {
+    PROMOTED[0].fetch_add(1, Ordering::Relaxed);
+    PROMOTED[1].fetch_add(bytes, Ordering::Relaxed);
+    PROMOTED_BY[need as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts a promotion that could not be made.
+pub(crate) fn note_refused() {
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts `slots` rewritten after promotions, `wait_ns` spent waiting for
+/// their copies first.
+pub(crate) fn note_repointed(slots: u64, wait_ns: u64) {
+    REPOINTED[0].fetch_add(slots, Ordering::Relaxed);
+    REPOINTED[1].fetch_add(wait_ns, Ordering::Relaxed);
+}
+
+/// The lazy candidates as a line, since the start.
+pub(crate) fn lazy_line() -> String {
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let mut out = format!(
+        "made without both {} ({:.0} MB), promoted {} ({:.0} MB:",
+        LAZY_MADE[0].load(Ordering::Relaxed),
+        mb(LAZY_MADE[1].load(Ordering::Relaxed)),
+        PROMOTED[0].load(Ordering::Relaxed),
+        mb(PROMOTED[1].load(Ordering::Relaxed)),
+    );
+    for (n, by) in PROMOTED_BY.iter().enumerate() {
+        out.push_str(&format!(" {} {},", NAMES[n], by.load(Ordering::Relaxed)));
+    }
+    out.pop();
+    out.push_str(&format!(
+        "), refused {}; slots rewritten {} after {:.1} ms waiting for the copies",
+        REFUSED.load(Ordering::Relaxed),
+        REPOINTED[0].load(Ordering::Relaxed),
+        REPOINTED[1].load(Ordering::Relaxed) as f64 / 1e6,
+    ));
+    out
+}
+
 /// Lists candidate `handle`, `width` x `height` x `layers` in `format`.
 pub(crate) fn note_made(handle: u64, width: u32, height: u32, layers: u32, format: u64) {
-    let bytes =
-        u64::from(width) * u64::from(height) * u64::from(layers.max(1)) * pixel_bytes(format);
+    let bytes = bytes_of(width, height, layers, format);
     let mut rts = RTS.lock().unwrap_or_else(|e| e.into_inner());
     rts.get_or_insert_with(HashMap::new).insert(
         handle,
@@ -227,11 +304,24 @@ mod tests {
     fn views_of_another_layout_need_the_flag() {
         assert!(!layout_view(mtl::RGBA16_FLOAT, mtl::RGBA16_FLOAT));
         assert!(!layout_view(mtl::RGBA8_UNORM, mtl::RGBA8_UNORM_SRGB));
-        assert!(!layout_view(mtl::RGBA8_UNORM, mtl::BGRA8_UNORM_SRGB));
+        assert!(!layout_view(mtl::BGRA8_UNORM_SRGB, mtl::BGRA8_UNORM));
+        // Metal's validation: "texture usage (0x05) doesn't specify
+        // MTLTextureUsagePixelFormatView" for RGBA8 viewed as BGRA8.
+        assert!(layout_view(mtl::RGBA8_UNORM, mtl::BGRA8_UNORM));
+        assert!(layout_view(mtl::RGBA8_UNORM, mtl::BGRA8_UNORM_SRGB));
         assert!(!layout_view(mtl::BC1_RGBA, mtl::BC1_RGBA_SRGB));
         assert!(layout_view(mtl::RGBA16_FLOAT, mtl::RG32_UINT));
         assert!(layout_view(mtl::R32_FLOAT, mtl::R32_UINT));
         assert!(layout_view(mtl::RGBA8_UNORM, mtl::R32_UINT));
+    }
+
+    #[test]
+    fn the_lazy_line_counts_promotions_by_need() {
+        note_lazy(4 << 20);
+        note_promoted(Need::Uav, 1 << 20);
+        let text = lazy_line();
+        assert!(text.contains("promoted 1 (1 MB: aliased UAV 0, UAV view or clear 1, a view of another layout 0, remade 0)"), "{text}");
+        assert!(text.contains("refused 0"), "{text}");
     }
 
     #[test]

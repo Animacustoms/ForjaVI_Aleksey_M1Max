@@ -210,6 +210,25 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// mac (`VICTORY_GPU=metal`, `crate::metal::rt_usage`): single-sample
+/// colour render targets of resources without unordered access are made
+/// without `MTLTextureUsageShaderWrite` and `MTLTextureUsagePixelFormatView`,
+/// so Apple GPUs compress them losslessly, and promoted (copied into one
+/// made with both) at the first use that needs either. Only with
+/// `VICTORY_METAL_RT_LAZY_USAGE=1`, until measured.
+pub(crate) fn rt_lazy_usage() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_RT_LAZY_USAGE").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_RT_LAZY_USAGE=1: single-sample colour render targets are made without shader write and pixel format views (lossless compression on Apple GPUs) and promoted to a copy with both at the first use that needs either"
+            );
+        }
+        on
+    })
+}
+
 /// `VICTORY_LEGACY_MUL=plain` (a measurement, off by default): legacy
 /// multiplies are translated as plain products, without the zero tests
 /// (`victory_shader::emit::Options::plain_legacy_mul`). Not exact: zero

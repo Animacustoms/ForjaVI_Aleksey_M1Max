@@ -43,7 +43,6 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
-    #[cfg_attr(not(test), allow(dead_code))]
     Promote = 17,
 }
 
@@ -51,7 +50,6 @@ pub(crate) enum Call {
 /// (`promote_texture`): `pairs` points at `count` pairs of handles (old,
 /// new), the texture's own and each of its views'.
 #[repr(C)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct PromoteArgs {
     pub(crate) old: u64,
     pub(crate) neu: u64,

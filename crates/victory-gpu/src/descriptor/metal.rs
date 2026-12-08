@@ -797,6 +797,41 @@ pub(crate) fn own() -> Option<&'static MetalHeap> {
 /// Live heap twins by pinned `Arc::as_ptr` address (`Weak` so upgrading is
 /// memory-safe and a moved stack value can never be registered).
 static LIVE: Mutex<Option<HashMap<usize, Weak<MetalHeap>>>> = Mutex::new(None);
+
+/// mac (`VICTORY_METAL_RT_LAZY_USAGE`, `crate::metal::texture::repoint_promoted`):
+/// every title slot of every live view heap that names one of `ids`' old
+/// texture ids (a promoted texture's own and its views') names the new one
+/// instead; the slots rewritten. Each slot is looked at under its stripe
+/// lock, which a slot's writer holds from looking its texture up until its
+/// entry is written: a writer that found the old texture before the
+/// promotion has written it by then, and one after it finds the new one.
+/// Only the view word changes (one atomic store): a shader reading the
+/// entry meanwhile reads the old id or the new one, never a torn entry.
+pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flat_map(|m| m.values()).filter_map(Weak::upgrade).collect()
+    };
+    let mut rewritten = 0;
+    for heap in heaps.iter().filter(|h| !h.sampler) {
+        let count = heap.count as usize;
+        let mut first = 0;
+        while first < count {
+            let end = (first + 256).min(count);
+            let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            for idx in first..end {
+                // SAFETY: inside the entries; `Entry` is three `u64`s, 8-byte aligned.
+                let words = unsafe { &*(heap.entries.add(idx).cast::<[AtomicU64; 3]>()) };
+                if let Some(&new) = ids.get(&words[1].load(Ordering::Acquire)) {
+                    words[1].store(new, Ordering::Release);
+                    rewritten += 1;
+                }
+            }
+            first = end;
+        }
+    }
+    rewritten
+}
 /// Sharded by wrap instance id: the `(twin, chunk)` 1,024-slot chunks that
 /// contain slots made from that wrap (`forget_uses` scans each chunk's
 /// `slot_wraps` under `BUILDING.write()`).
@@ -1203,10 +1238,19 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
     // memory's texture in that format.
-    let t = match desc.map(|d| d[0]) {
+    let mut t = match desc.map(|d| d[0]) {
         Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi)?,
         _ => crate::metal::texture::texture(resource)?,
     };
+    // mac: an unordered view of a render target made without shader write
+    // promotes it first (`VICTORY_METAL_RT_LAZY_USAGE`); the entry names the
+    // promoted texture.
+    if unordered {
+        crate::metal::texture::note_unordered(&t);
+        if let Some(n) = t.promoted() {
+            t = n;
+        }
+    }
     if !t.target {
         meta.texture = Some(t.clone());
     }
@@ -1215,7 +1259,6 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     }
     let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
     if unordered {
-        crate::metal::texture::note_unordered(&t);
         if crate::texback::wanted(resource) {
             meta.texback = Some(resource as usize);
         }

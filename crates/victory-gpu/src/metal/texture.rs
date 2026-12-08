@@ -141,6 +141,34 @@ pub(crate) struct MetalTexture {
     /// mac: its bits in the census of render targets that could go without
     /// shader write and pixel format views (`super::rt_usage`).
     pub(crate) census: AtomicU8,
+    /// mac (`VICTORY_METAL_RT_LAZY_USAGE`): made without shader write and
+    /// pixel format views, to be promoted at the first use that needs
+    /// either ([`promote`]).
+    lazy: Option<Lazy>,
+    /// The texture it was promoted to: its views are that one's from then on.
+    successor: OnceLock<Arc<MetalTexture>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests make lazy render targets on their own thread without the switch.
+    static TEST_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether candidates are made lazily (`super::rt_usage::lazy`).
+fn lazy_on() -> bool {
+    #[cfg(test)]
+    if TEST_LAZY.with(|c| c.get()) {
+        return true;
+    }
+    super::rt_usage::lazy()
+}
+
+/// Where a lazily made texture is in `TEXTURES`, and the description its
+/// promoted texture is made from.
+struct Lazy {
+    key: (MemoryKey, u64),
+    desc: ResourceDesc,
 }
 
 #[derive(Default)]
@@ -650,11 +678,14 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     };
     let key = (crate::resource::memory_key(memory as u64, desc)?, class);
     let needed = usage_for(desc);
+    // What `t` lacks of it: a lazily made texture gets pixel format views
+    // only when a view needs them (`MetalTexture::view`).
+    let missing = |t: &MetalTexture| needed & !t.usage & if t.lazy.is_some() { !0x10 } else { !0 };
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
     {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = map.as_ref().and_then(|m| m.get(&key))
-            && needed & !t.usage == 0
+            && missing(t) == 0
         {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
@@ -672,6 +703,15 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     let mut more = 0;
+    // mac: a lazily made texture a resource needs more of is promoted, its
+    // texels kept (it would have had that usage from the start).
+    if let Some(t) = map.get(&key).filter(|t| t.lazy.is_some() && missing(t) != 0).cloned() {
+        let need = if desc.flags & UNORDERED != 0 { super::rt_usage::Need::AliasedUav } else { super::rt_usage::Need::Remade };
+        if super::rt_usage::on() {
+            super::rt_usage::note_need(t.handle, &t.census, need);
+        }
+        promote_in(map, &t, need);
+    }
     if let Some(t) = map.get(&key) {
         // Resources at the same memory share its texture, but Metal fixes
         // a texture's usage when it is made: a resource rendering into it
@@ -679,7 +719,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         // made with that usage too (rendering into one without faulted the
         // GPU). Its contents are the title's to set first, as for any
         // resource placed over others' memory.
-        if needed & !t.usage == 0 {
+        if missing(t) == 0 {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
@@ -697,7 +737,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::Remade);
         }
     }
-    let t = Arc::new(make(memory, desc, more)?);
+    let t = Arc::new(make(memory, desc, more, Some(key))?);
     let inserted_new = map.insert(key, t.clone());
     if let Some(old) = inserted_new {
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
@@ -740,8 +780,11 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
 }
 
-/// A texture for `desc` at `memory`, with `more` usage than it needs.
-fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
+/// A texture for `desc` at `memory`, with `more` usage than it needs; made
+/// without shader write and pixel format views where it is a candidate of
+/// `super::rt_usage` and `VICTORY_METAL_RT_LAZY_USAGE` is on, when its place
+/// in `TEXTURES` (`key`) is given.
+fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u64)>) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
@@ -787,6 +830,11 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     if !format::shader_writable(format) {
         usage &= !2;
     }
+    let candidate = super::rt_usage::candidate(desc.flags, samples, raw_format, more);
+    let lazy = key.filter(|_| candidate && lazy_on()).map(|key| Lazy { key, desc: *desc });
+    if lazy.is_some() {
+        usage &= !(2 | 0x10);
+    }
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
@@ -821,7 +869,10 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         storage: 2,
         ..Default::default()
     })?;
-    let candidate = super::rt_usage::candidate(desc.flags, samples, raw_format, more);
+    if lazy.is_some() {
+        let width = (desc.width >> drop).max(1) as u32;
+        super::rt_usage::note_lazy(super::rt_usage::bytes_of(width, desc.height.max(1), layers, format));
+    }
     let census = if candidate && super::rt_usage::on() {
         let width = (desc.width >> drop).max(1) as u32;
         super::rt_usage::note_made(made.handle, width, desc.height.max(1), layers, format);
@@ -865,6 +916,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
         census: AtomicU8::new(census),
+        lazy,
+        successor: OnceLock::new(),
     })
 }
 
@@ -902,11 +955,29 @@ pub(crate) fn keep_all_mips(t: &MetalTexture) {
     }
 }
 
-/// Marks `t` as GPU-written when an unordered-access view is created for it.
+/// `t` for a write of ours through shaders (a render target cleared in
+/// rectangles, by compute): its promoted texture if it was made without
+/// shader write (`VICTORY_METAL_RT_LAZY_USAGE`), else itself.
+pub(crate) fn with_shader_write(t: Arc<MetalTexture>) -> Arc<MetalTexture> {
+    if t.lazy.is_none() {
+        return t;
+    }
+    if super::rt_usage::on() {
+        super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::Uav);
+    }
+    promote(&t, super::rt_usage::Need::Uav).unwrap_or(t)
+}
+
+/// Marks `t` as GPU-written when an unordered-access view is created for
+/// it (or it is cleared as one); promotes it if it was made without shader
+/// write (its views and handles are the promoted texture's then).
 pub(crate) fn note_unordered(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
     if super::rt_usage::on() {
         super::rt_usage::note_need(t.handle, &t.census, super::rt_usage::Need::Uav);
+    }
+    if t.lazy.is_some() {
+        promote(t, super::rt_usage::Need::Uav);
     }
 }
 
@@ -1177,16 +1248,178 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
     })
 }
 
+/// The arguments of `texture`'s view at `key` (levels and slices as ours).
+fn view_args(texture: Handle, key: ViewKey) -> ViewArgs {
+    let (format, kind, level, levels, slice, slices, swizzle) = key;
+    ViewArgs {
+        texture,
+        format,
+        kind,
+        level: u64::from(level),
+        levels: u64::from(levels),
+        slice: u64::from(slice),
+        slices: u64::from(slices),
+        swizzle,
+        ..Default::default()
+    }
+}
+
+/// mac (`VICTORY_METAL_RT_LAZY_USAGE`): held for writing while a texture
+/// is promoted, for reading by every submission (`super::Metal::submit`),
+/// so that a submission either comes before a promotion, or after it with
+/// its slots rewritten ([`repoint_promoted`]).
+pub(crate) static PROMOTING: RwLock<()> = RwLock::new(());
+
+/// Promotions whose slots are still to be rewritten: the serial of each
+/// one's copy and its texture ids, old and new (its own and its views').
+static REPOINTS: Mutex<Vec<(u64, Vec<[u64; 2]>)>> = Mutex::new(Vec::new());
+static REPOINTS_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether promotions wait for their slots to be rewritten.
+pub(crate) fn repoints_waiting() -> bool {
+    REPOINTS_WAITING.load(Ordering::Acquire) != 0
+}
+
+/// Promotes lazily made texture `t` for `need` ([`promote_in`]): its
+/// successor, the texture already made for it, or `None` if it cannot be.
+fn promote(t: &MetalTexture, need: super::rt_usage::Need) -> Option<Arc<MetalTexture>> {
+    if let Some(n) = t.successor.get() {
+        return Some(n.clone());
+    }
+    let lazy = t.lazy.as_ref()?;
+    let mut guard = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    match map.get(&lazy.key).filter(|c| std::ptr::eq(Arc::as_ptr(c), t)).cloned() {
+        Some(own) => promote_in(map, &own, need),
+        None => t.successor.get().cloned(),
+    }
+}
+
+/// Promotes lazily made texture `old`, `TEXTURES` (`map`) locked: a
+/// texture of its shape with shader write and pixel format views takes its
+/// place there, with a view for each of its views; the bridge copies its
+/// texels into that one after everything submitted so far and has every
+/// stream submitted after it name that one where it names `old` or one of
+/// its views (`Metal::promote`). From then on `old`'s views are the new
+/// one's, and the next submission first rewrites the heap slots that name
+/// `old`'s texture ids ([`repoint_promoted`]). The new texture is made
+/// with more usage than it needs, so it is no candidate and is never
+/// promoted again. `None` if a texture or view cannot be made or the copy
+/// is refused (the caller then makes one as before, without the texels).
+fn promote_in(
+    map: &mut HashMap<(MemoryKey, u64), Arc<MetalTexture>>,
+    old: &Arc<MetalTexture>,
+    need: super::rt_usage::Need,
+) -> Option<Arc<MetalTexture>> {
+    if let Some(n) = old.successor.get() {
+        return Some(n.clone());
+    }
+    let lazy = old.lazy.as_ref()?;
+    let m = super::metal()?;
+    let refuse = |why: &str| {
+        super::rt_usage::note_refused();
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+            tracing::warn!(memory = format_args!("{:#x}", old.memory), w = old.width, h = old.height, format = old.format, ?need, why, "metal: a render target made without shader write and pixel format views was not promoted");
+        }
+        None
+    };
+    let full = old.usage | 0x10 | if format::shader_writable(old.format) { 2 } else { 0 };
+    let Some(new) = make(old.memory, &lazy.desc, full, None) else {
+        return refuse("no texture");
+    };
+    let shape = |t: &MetalTexture| (t.format, t.kind, t.width, t.height, t.depth_or_layers, t.mips, t.samples, t.drop);
+    if shape(&new) != shape(old) || new.usage & (2 | 0x10) == 0 {
+        return refuse("another shape");
+    }
+    new.gpu_written.store(old.gpu_written.load(Ordering::Relaxed), Ordering::Relaxed);
+    new.written.store(old.written.load(Ordering::Relaxed), Ordering::Relaxed);
+    new.min_viewed_mip.store(old.min_viewed_mip.load(Ordering::Relaxed), Ordering::Relaxed);
+    let new = Arc::new(new);
+    let _promoting = PROMOTING.write().unwrap_or_else(|e| e.into_inner());
+    // No view of `old` is made from here on (`MetalTexture::view` checks
+    // its successor under this lock).
+    let views = old.views.write().unwrap_or_else(|e| e.into_inner());
+    let mut handles = vec![[old.handle, new.handle]];
+    let mut ids = vec![[old.resource_id, new.resource_id]];
+    {
+        let mut new_views = new.views.write().unwrap_or_else(|e| e.into_inner());
+        for (&key, v) in views.iter() {
+            let Some(nv) = m.texture_view(view_args(new.handle, key)) else {
+                return refuse("no view");
+            };
+            handles.push([v.handle, nv.handle]);
+            ids.push([v.resource_id, nv.resource_id]);
+            new_views.insert(key, nv);
+        }
+    }
+    let serial = match m.promote(old.handle, new.handle, &handles) {
+        Ok(serial) => serial,
+        Err(e) => return refuse(&e),
+    };
+    let _ = old.successor.set(new.clone());
+    drop(views);
+    map.insert(lazy.key, new.clone());
+    {
+        let mut repoints = REPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        repoints.push((serial, ids));
+        REPOINTS_WAITING.store(repoints.len(), Ordering::Release);
+    }
+    let width = (old.width >> old.drop).max(1);
+    let layers = if old.kind == kind::THREE { 1 } else { old.depth_or_layers };
+    super::rt_usage::note_promoted(need, super::rt_usage::bytes_of(width, old.height, layers, old.format));
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+        tracing::info!(memory = format_args!("{:#x}", old.memory), w = old.width, h = old.height, format = old.format, views = handles.len() - 1, ?need, serial, "metal: render target promoted to shader write and pixel format views");
+    }
+    Some(new)
+}
+
+/// Before a submission (`super::Metal::submit`): waits until the GPU has
+/// copied each promoted texture, then rewrites the heap slots naming its old
+/// texture ids. Earlier submissions read those slots until then, so they
+/// must be done first; the copy comes after all of them on the one queue.
+/// Called with no slot lock held.
+pub(crate) fn repoint_promoted(m: &super::Metal) {
+    let taken = {
+        let mut repoints = REPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        REPOINTS_WAITING.store(0, Ordering::Release);
+        std::mem::take(&mut *repoints)
+    };
+    let Some(serial) = taken.iter().map(|(s, _)| *s).max() else { return };
+    let start = std::time::Instant::now();
+    if m.wait(serial, std::time::Duration::from_secs(10)) < serial {
+        tracing::warn!(serial, "metal: a promoted render target's copy did not finish in 10 s; its slots are rewritten anyway");
+    }
+    let wait_ns = start.elapsed().as_nanos() as u64;
+    let ids: HashMap<u64, u64> = taken.iter().flat_map(|(_, ids)| ids.iter().map(|&[a, b]| (a, b))).collect();
+    let slots = crate::descriptor::metal::repoint(&ids);
+    super::rt_usage::note_repointed(slots, wait_ns);
+}
+
 impl MetalTexture {
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
     /// levels `[level, level + levels)` and slices `[slice, slice + slices)`,
     /// with optional channel `swizzle` (0: identity); the texture itself when
     /// that is all of it in its own format with identity swizzle.
     pub(crate) fn view(&self, key: ViewKey) -> Option<Object> {
+        let title_key = key;
+        // mac: a promoted texture's views are its successor's.
+        if let Some(n) = self.successor.get() {
+            return n.view(title_key);
+        }
         let (format, kind, level, levels, slice, slices, swizzle) = key;
         // Metal stops the process on a view it does not make.
         if !format::view_compatible(self.format, format) {
             return None;
+        }
+        // mac: a view in another layout of a texture made without pixel
+        // format views promotes it first (`VICTORY_METAL_RT_LAZY_USAGE`).
+        if self.lazy.is_some() && super::rt_usage::layout_view(self.format, format) {
+            if super::rt_usage::on() {
+                super::rt_usage::note_need(self.handle, &self.census, super::rt_usage::Need::View);
+            }
+            return promote(self, super::rt_usage::Need::View).and_then(|n| n.view(title_key));
         }
         let full_slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };
         // The title's levels `[level, level + levels)` as ours, never empty.
@@ -1214,22 +1447,23 @@ impl MetalTexture {
         if let Some(v) = views.get(&key) {
             return Some(*v);
         }
+        // Promoted meanwhile: no view of it is made after its views were
+        // copied to its successor's (`promote_in` holds this lock then).
+        if let Some(n) = self.successor.get() {
+            drop(views);
+            return n.view(title_key);
+        }
         if super::rt_usage::on() && super::rt_usage::layout_view(self.format, format) {
             super::rt_usage::note_need(self.handle, &self.census, super::rt_usage::Need::View);
         }
-        let v = super::metal()?.texture_view(ViewArgs {
-            texture: self.handle,
-            format,
-            kind,
-            level: u64::from(level),
-            levels: u64::from(levels),
-            slice: u64::from(slice),
-            slices: u64::from(slices),
-            swizzle,
-            ..Default::default()
-        })?;
+        let v = super::metal()?.texture_view(view_args(self.handle, key))?;
         views.insert(key, v);
         Some(v)
+    }
+
+    /// The texture it was promoted to, if it was (`VICTORY_METAL_RT_LAZY_USAGE`).
+    pub(crate) fn promoted(&self) -> Option<Arc<MetalTexture>> {
+        self.successor.get().cloned()
     }
 
     /// Lazily creates a compute-writable twin (colour textures for the depth
@@ -1303,6 +1537,8 @@ impl MetalTexture {
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
                         census: AtomicU8::new(0),
+                        lazy: None,
+                        successor: OnceLock::new(),
                     }));
                 }
                 tracing::info!(
@@ -1956,7 +2192,7 @@ mod tests {
                     *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
                 }
             }
-            let tex = make(mem as usize, &desc, 0).expect("Metal BC texture");
+            let tex = make(mem as usize, &desc, 0, None).expect("Metal BC texture");
             let mut stream = Stream::default();
             let before_fail = TEST_DETILE_FAILS.load(Ordering::Relaxed);
             let before_ok = TEST_UPLOADS.load(Ordering::Relaxed);
@@ -1973,5 +2209,73 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
         }
+    }
+
+    /// `VICTORY_METAL_RT_LAZY_USAGE`: a colour render target is made without
+    /// shader write and pixel format views; a view in its own format does
+    /// not promote it, an unordered use does, once, keeping its texels and
+    /// handing its views and its place in `TEXTURES` to the promoted
+    /// texture; a view in another layout promotes another; the next
+    /// submission rewrites the slots first.
+    #[test]
+    fn a_lazy_render_target_is_promoted_once_with_its_texels_and_views() {
+        let name = "a_lazy_render_target_is_promoted_once_with_its_texels_and_views";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let alloc = || {
+            // SAFETY: a fresh allocation of ours (left to the process: the textures keep its address).
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            at as usize
+        };
+        // R8G8B8A8_UNORM, 64x64, a render target.
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, 28, 0)).expect("desc");
+        desc.flags = RENDER_TARGET;
+        let (mem, mem2) = (alloc(), alloc());
+        TEST_LAZY.with(|c| c.set(true));
+        let t = texture_of(mem, &desc).expect("target");
+        let t2 = texture_of(mem2, &desc).expect("target");
+        TEST_LAZY.with(|c| c.set(false));
+        assert!(t.lazy.is_some(), "not made lazily");
+        assert_eq!(t.usage & (2 | 0x10), 0, "made with shader write or pixel format views");
+        let same: ViewKey = (t.format, kind::TWO_ARRAY, 0, 1, 0, 1, 0);
+        let old_view = t.view(same).expect("a view in its own format");
+        assert!(t.promoted().is_none(), "a view in its own format promoted it");
+        let mut s = Stream::default();
+        let clear = super::super::stream::Attachment { texture: t.handle, load: 1, ..Default::default() };
+        s.pass(&[(clear, [0.25, 0.5, 0.75, 1.0])], None, None, (64, 64), 1, 1);
+        s.end_pass();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the clear timed out");
+        note_unordered(&t);
+        let n = t.promoted().expect("an unordered use did not promote it");
+        assert_eq!(n.usage & (2 | 0x10), 2 | 0x10, "promoted without both flags");
+        assert!(n.lazy.is_none());
+        assert!(Arc::ptr_eq(&texture_of(mem, &desc).expect("target"), &n), "TEXTURES still has the old texture");
+        note_unordered(&n);
+        assert!(n.promoted().is_none(), "promoted twice");
+        let new_view = t.view(same).expect("view");
+        assert_ne!(new_view.handle, old_view.handle, "the old texture's view");
+        assert_eq!(new_view.handle, n.view(same).expect("view").handle, "not the promoted texture's view");
+        assert!(repoints_waiting());
+        let out = alloc();
+        let w = m.wrap(out as *const u8, 1 << 16).expect("wrap");
+        let mut s = Stream::default();
+        s.download(n.handle, 0, 0, [0; 3], [64, 64, 1], w.handle, 0, 256, 256 * 64);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(!repoints_waiting(), "the submission did not rewrite the slots first");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the download timed out");
+        // SAFETY: the GPU is done with it.
+        let texels = unsafe { std::slice::from_raw_parts(out as *const u8, 64 * 64 * 4) };
+        for px in texels.chunks(4) {
+            assert!(px[0].abs_diff(64) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(191) <= 1 && px[3] == 255, "texels lost: {px:?}");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // A view in another layout promotes the other one.
+        assert!(t2.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)).is_some());
+        assert!(t2.promoted().is_some(), "a view in another layout did not promote it");
+        m.release(w.handle);
     }
 }

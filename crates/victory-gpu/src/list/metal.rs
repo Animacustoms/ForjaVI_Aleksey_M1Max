@@ -2108,6 +2108,13 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
+            // mac: a target made without shader write is promoted for it
+            // (`VICTORY_METAL_RT_LAZY_USAGE`).
+            let t = if !full_clear && format::shader_writable(view_format) {
+                crate::metal::texture::with_shader_write(t)
+            } else {
+                t
+            };
             if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
                 r.flush_clears_for(record.resource);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {

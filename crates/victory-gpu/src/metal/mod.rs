@@ -40,6 +40,7 @@ pub(crate) fn on() -> bool {
         let on = std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
         if on {
             tracing::info!("VICTORY_GPU=metal: native Metal backend enabled (D3D12 host disabled)");
+            let _ = crate::mac_switches::rt_lazy_usage();
         }
         on
     })
@@ -301,16 +302,26 @@ impl Metal {
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
-        // SAFETY: the entry's struct; the stream and its argument bytes
-        // outlive the call (the library copies arguments as it encodes).
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        self.submit_words(words)
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    ///
+    /// mac (`VICTORY_METAL_RT_LAZY_USAGE`): heap slots naming textures
+    /// promoted since the last submission are rewritten first
+    /// (`texture::repoint_promoted`), and no promotion runs between that and
+    /// the submission (`texture::PROMOTING`).
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        let _promoting = loop {
+            if texture::repoints_waiting() {
+                texture::repoint_promoted(self);
+            }
+            let guard = texture::PROMOTING.read().unwrap_or_else(|e| e.into_inner());
+            if !texture::repoints_waiting() {
+                break guard;
+            }
+        };
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
@@ -368,8 +379,6 @@ impl Metal {
     /// one of `pairs` (`[old, new]` handles: the texture's own and each of
     /// its views'), until that handle is released. The serial the GPU
     /// reaches when the copy is done, or why it was not made.
-    // Used by the lazy render target usage (`texture`) in the next change.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn promote(&self, old: Handle, new: Handle, pairs: &[[Handle; 2]]) -> Result<u64, String> {
         let mut a = bridge::PromoteArgs {
             old,
@@ -497,6 +506,9 @@ impl Metal {
                     "metal render target usage census (shader write, pixel format views): {}",
                     rt_usage::line()
                 );
+                if rt_usage::lazy() {
+                    tracing::info!("metal lazy render target usage (VICTORY_METAL_RT_LAZY_USAGE): {}", rt_usage::lazy_line());
+                }
             }
             tracing::info!(
                 frame,
