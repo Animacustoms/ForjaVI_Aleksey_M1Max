@@ -1,5 +1,17 @@
 # ForjaVI — Apple M1 Max Fork (32 GB)
 
+So, folks, a quick late-night update for December 8.
+Compared to the original ForjaVI, we've managed to gain practically 100%+ FPS on the M1 Max. The rough average FPS is now around 16, with frame times around 60 ms in the open world, and roughly 14 (give or take) during chases, shootouts, and so on.
+
+All in all, the game has become playable for undemanding gamers.
+
+I burn through AI agent quotas pretty fast, so I simply don't have enough tokens to format everything into a release here and write detailed descriptions of what was done and achieved using agents.
+
+The quotas will reset overnight—I'll run a couple more tests and post the next update.
+The agents will turn everything into clean write-ups, and I'll also post what we've found to the original repository.
+
+Thanks everyone!
+
 A performance-focused fork of [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI) tuned, patched, and benchmarked specifically for **MacBook Pro 16" (Apple M1 Max, 32-core GPU, 32 GB RAM)**.
 
 **Source code only.** Like the upstream project, this repository contains no game files — you need your own copy of the Xbox Series build.
