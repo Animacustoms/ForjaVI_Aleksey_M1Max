@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 14
+#define ABI 15
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -424,6 +424,42 @@ static u64 now_ns(void)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+
+// Textures promoted to one with more usage (`promote_texture`): the old texture's handle and each of its
+// views' handles name the new texture or its view of the same place wherever a stream or a present names
+// them, so that commands recorded before the promotion and submitted after it use the new one. Each entry
+// holds its new object and goes when release_handle lets go of its old handle (VIctory releases a handle
+// only once no recorded or in-flight stream names it), never earlier, and never later: a released handle's
+// address may come back as another object's.
+static os_unfair_lock remap_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSNumber *, id> *remap_map;
+static _Atomic u64 remap_n;
+static u64 remap_slow(u64 handle)
+{
+    os_unfair_lock_lock(&remap_lock);
+    id to = remap_map[@(handle)];
+    os_unfair_lock_unlock(&remap_lock);
+    return to ? (u64)(uintptr_t)(__bridge void *)to : handle;
+}
+static inline u64 remap(u64 handle)
+{
+    return handle && atomic_load_explicit(&remap_n, memory_order_acquire) ? remap_slow(handle) : handle;
+}
+// A texture a stream or a present names: its promoted twin, if it has one.
+#define TOBJ(handle) OBJ(remap(handle))
+static void remap_drop(u64 handle)
+{
+    if (!atomic_load_explicit(&remap_n, memory_order_acquire)) return;
+    @autoreleasepool {
+        id gone = nil;
+        os_unfair_lock_lock(&remap_lock);
+        NSNumber *k = @(handle);
+        gone = remap_map[k];
+        if (gone) { [remap_map removeObjectForKey:k]; atomic_fetch_sub(&remap_n, 1); }
+        os_unfair_lock_unlock(&remap_lock);
+        gone = nil;
+    }
+}
 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
@@ -1139,7 +1175,7 @@ static void fg_submit(struct present_args *a)
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, fg_start);
     fg_tick();
-    id<MTLTexture> cur = OBJ(a->texture), ov = a->overlay ? OBJ(a->overlay) : nil;
+    id<MTLTexture> cur = TOBJ(a->texture), ov = a->overlay ? TOBJ(a->overlay) : nil;
     pthread_mutex_lock(&fg_mu);
     int l = fg_latest, p = fg_prevslot;
     pthread_mutex_unlock(&fg_mu);
@@ -1223,10 +1259,10 @@ static NTSTATUS present(void *p)
                 [blit waitForFence:fence];
                 os_unfair_lock_lock(&shot_lock); NSArray<id<MTLTexture>> *rts = [shot_rts copy]; atomic_store(&shot_state, 2); os_unfair_lock_unlock(&shot_lock);
                 for (NSUInteger i = 0; i < rts.count && nshots < 36; i++) { snprintf(shots[nshots].name, 64, "rt%02lu", (unsigned long)i); if (shot_copy(blit, rts[i], &shots[nshots])) nshots++; }
-                if (a->texture) { snprintf(shots[nshots].name, 64, "plane"); if (shot_copy(blit, OBJ(a->texture), &shots[nshots])) nshots++; }
+                if (a->texture) { snprintf(shots[nshots].name, 64, "plane"); if (shot_copy(blit, TOBJ(a->texture), &shots[nshots])) nshots++; }
                 else fprintf(stderr, "victory_metal: shot frame %llu: no plane texture (the window shows the clear colour)\n", a->frame);
-                if (a->overlay) { snprintf(shots[nshots].name, 64, "overlay"); if (shot_copy(blit, OBJ(a->overlay), &shots[nshots])) nshots++; }
-                id<MTLTexture> pt = a->texture ? OBJ(a->texture) : nil, base = pt.parentTexture ?: pt;
+                if (a->overlay) { snprintf(shots[nshots].name, 64, "overlay"); if (shot_copy(blit, TOBJ(a->overlay), &shots[nshots])) nshots++; }
+                id<MTLTexture> pt = a->texture ? TOBJ(a->texture) : nil, base = pt.parentTexture ?: pt;
                 BOOL was_rt = NO; for (id<MTLTexture> r in rts) if (r == pt || (r.parentTexture ?: r) == base) was_rt = YES;
                 fprintf(stderr, "victory_metal: shot frame %llu: %lu render targets >= 640 wide this frame; the plane (%p, base %p, %lux%lu, usage %lu) %s one of them\n",
                         a->frame, (unsigned long)rts.count, (__bridge void *)pt, (__bridge void *)base, (unsigned long)pt.width, (unsigned long)pt.height,
@@ -1234,7 +1270,7 @@ static NTSTATUS present(void *p)
                 [blit endEncoding];
             }
         }
-        id<MTLTexture> shown = a->texture ? OBJ(a->texture) : nil;
+        id<MTLTexture> shown = a->texture ? TOBJ(a->texture) : nil;
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
@@ -1245,7 +1281,7 @@ static NTSTATUS present(void *p)
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
-                [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                [encoder setFragmentTexture:TOBJ(a->overlay) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }
@@ -1498,6 +1534,7 @@ static void release_held_in_pool(void)
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
+    remap_drop(a->handle);
     conc_drop(a->handle);
     if (hold_release()) {
         @autoreleasepool {
@@ -4194,7 +4231,7 @@ static NTSTATUS submit(void *p)
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
                     __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = pass.colorAttachments[i];
-                    __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
+                    __unsafe_unretained id<MTLTexture> ct = TOBJ(c[0]);
                     d.texture = ct;
                     d.level = c[1] & 0xffff;
                     // A 3D texture's slices are its depth planes.
@@ -4207,7 +4244,7 @@ static NTSTATUS submit(void *p)
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
                     __unsafe_unretained MTLRenderPassDepthAttachmentDescriptor *da = pass.depthAttachment;
-                    da.texture = OBJ(dp[0]);
+                    da.texture = TOBJ(dp[0]);
                     da.level = dp[1] & 0xffff;
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
@@ -4216,7 +4253,7 @@ static NTSTATUS submit(void *p)
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
-                    sa.texture = OBJ(st[0]);
+                    sa.texture = TOBJ(st[0]);
                     sa.level = st[1] & 0xffff;
                     sa.slice = st[1] >> 16 & 0xffff;
                     sa.loadAction = loads[(st[2] & 0xff) % 3];
@@ -4388,22 +4425,22 @@ static NTSTATUS submit(void *p)
                 if (len != 14) { ok = 0; break; }
                 BLIT
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
-                          sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
+                          sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:TOBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
                 break;
             case K_COPY_TEXTURE:
                 atomic_fetch_add(&cmd_copytex, 1);
                 if (len != 16) { ok = 0; break; }
                 BLIT
-                [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
-                           sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
+                [blit copyFromTexture:TOBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
+                           sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:TOBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
             case K_DOWNLOAD:
                 atomic_fetch_add(&cmd_download, 1);
                 if (len != 14) { ok = 0; break; }
                 BLIT
-                [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
+                [blit copyFromTexture:TOBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
                destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]];
                 break;
@@ -4463,16 +4500,16 @@ static NTSTATUS submit(void *p)
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
-                    [compute setTexture:OBJ(o[1]) atIndex:0];
-                    [compute setTexture:OBJ(o[2]) atIndex:1];
+                    [compute setTexture:TOBJ(o[1]) atIndex:0];
+                    [compute setTexture:TOBJ(o[2]) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 } else if (mode == 0 || mode == 2 || mode == 4) {
                     // Color uint twin -> depth/stencil: use blit via scratch buffer (Apple Silicon forbids
                     // compute shader writes directly to depth/stencil pixel formats).
-                    __unsafe_unretained id<MTLTexture> sv = OBJ(o[1]);
-                    __unsafe_unretained id<MTLTexture> dv = OBJ(o[2]);
+                    __unsafe_unretained id<MTLTexture> sv = TOBJ(o[1]);
+                    __unsafe_unretained id<MTLTexture> dv = TOBJ(o[2]);
                     __unsafe_unretained id<MTLTexture> st = sv.parentTexture ?: sv;
                     NSUInteger sl = sv.parentTexture ? sv.parentRelativeLevel : 0;
                     NSUInteger ss = sv.parentTexture ? sv.parentRelativeSlice : 0;
@@ -4541,9 +4578,9 @@ static NTSTATUS submit(void *p)
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
                 [compute setBuffer:ambient_points offset:0 atIndex:1];
                 [compute setBytes:(const void *)(uintptr_t)o[7] length:o[8] atIndex:2];
-                if (o[1]) [compute setTexture:OBJ(o[1]) atIndex:0];
-                if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
-                if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
+                if (o[1]) [compute setTexture:TOBJ(o[1]) atIndex:0];
+                if (o[2]) [compute setTexture:TOBJ(o[2]) atIndex:1];
+                if (o[3]) [compute setTexture:TOBJ(o[3]) atIndex:2];
                 [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
                         threadsPerThreadgroup:tgs[o[0]]];
                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -4585,7 +4622,7 @@ static NTSTATUS submit(void *p)
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
-                    [compute setTexture:OBJ(o[1]) atIndex:0];
+                    [compute setTexture:TOBJ(o[1]) atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:0];
                     if (mode <= 3) {
                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, 1)
@@ -4991,6 +5028,79 @@ static NTSTATUS make_view(void *p)
     return 0;
 }
 
+// 17: promotes texture `old` to `neu`, a texture of the same shape made with more usage (mac,
+// VICTORY_METAL_RT_LAZY_USAGE): one command buffer, committed as serial `serial` after everything
+// committed before it and ordered after it by the fence, copies every level and slice of `old` into
+// `neu` (a cube's six faces per element, a 3D level's depth); then the `count` pairs of handles at
+// `pairs` (old, new: the texture's own and each of its views') take effect (`remap`), still under the
+// submit lock, so every stream submitted after this call uses `neu` where it names `old`. Both stay
+// alive while the command buffer runs: it retains them. `neu` is a texture of its own, never
+// aliasable: Metal never places it over `old`, which is alive until its handle is released.
+struct promote_args { u64 old, neu, pairs, count, ok, serial; char err[128]; };
+static NTSTATUS promote_texture(void *p)
+{
+    struct promote_args *a = p;
+    @autoreleasepool {
+        id<MTLTexture> from = OBJ(a->old), to = OBJ(a->neu);
+        if (from.textureType != to.textureType || from.pixelFormat != to.pixelFormat || from.width != to.width
+            || from.height != to.height || from.depth != to.depth || from.arrayLength != to.arrayLength
+            || from.mipmapLevelCount != to.mipmapLevelCount || from.sampleCount != to.sampleCount) {
+            SAY(a->err, "the textures differ in shape");
+            return 0;
+        }
+        if (from.sampleCount > 1 || from.parentTexture || to.parentTexture) {
+            SAY(a->err, "a multisample texture or a view");
+            return 0;
+        }
+        if (from.isAliasable || to.isAliasable || (from.heap && from.heap == to.heap && from.heap.type == MTLHeapTypePlacement)) {
+            SAY(a->err, "the textures may share memory");
+            return 0;
+        }
+        MTLTextureType type = from.textureType;
+        NSUInteger faces = (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) ? 6 : 1;
+        NSUInteger slices = from.arrayLength * faces;
+        const u64 *pairs = (const u64 *)(uintptr_t)a->pairs;
+        pthread_mutex_lock(&submit_lock);
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        [blit waitForFence:fence];
+        for (NSUInteger level = 0; level < from.mipmapLevelCount; level++) {
+            NSUInteger w = from.width >> level, h = from.height >> level, d = from.depth >> level;
+            MTLSize size = MTLSizeMake(w ? w : 1, h ? h : 1, type == MTLTextureType3D ? (d ? d : 1) : 1);
+            for (NSUInteger slice = 0; slice < slices; slice++)
+                [blit copyFromTexture:from sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:size toTexture:to destinationSlice:slice destinationLevel:level
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [blit updateFence:fence];
+        [blit endEncoding];
+        os_unfair_lock_lock(&remap_lock);
+        if (!remap_map) remap_map = [NSMutableDictionary new];
+        for (u64 i = 0; i < a->count; i++) {
+            NSNumber *k = @(pairs[2 * i]);
+            if (!remap_map[k]) atomic_fetch_add(&remap_n, 1);
+            remap_map[k] = OBJ(pairs[2 * i + 1]);
+        }
+        os_unfair_lock_unlock(&remap_lock);
+        u64 serial = ++last_serial;
+        [commands encodeSignalEvent:event value:serial];
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError && error_word) {
+                atomic_fetch_add(error_word, 1);
+                report_error(done, serial);
+            }
+            if (!completion_word) return;
+            u64 seen = atomic_load(completion_word);
+            while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+        }];
+        [commands commit];
+        pthread_mutex_unlock(&submit_lock);
+        a->serial = serial;
+        a->ok = 1;
+    }
+    return 0;
+}
+
 // 15: a typed buffer view: a texture buffer of `width` texels of `format`
 // over `buffer` from byte `offset` (16-byte aligned), read and written by
 // shaders. The converter takes a typed view's heap entry as {address,
@@ -5093,9 +5203,9 @@ static NTSTATUS make_buffer(void *p)
 // VICTORY_METAL_CPU_TIMES=1: the time every call into this library takes on the calling thread, summed per
 // entry and printed every 5 s with the call counts (threads overlap, so the sums can pass the wall time).
 // For finding where a frame's CPU time goes when the GPU time does not explain it; off by default.
-#define CT_N 17
+#define CT_N 18
 static const char *const ct_names[CT_N] = { "init", "nop", "layer", "present", "wrap", "release", "pipeline", "submit", "wait", "texture", "sampler",
-    "tex_region", "graphics", "depth", "view", "buffer_view", "buffer" };
+    "tex_region", "graphics", "depth", "view", "buffer_view", "buffer", "promote" };
 static _Atomic u64 ct_ns[CT_N], ct_calls[CT_N], ct_last;
 static int ct_on(void)
 {
@@ -5158,7 +5268,7 @@ static void ct_note(int i, u64 ns)
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { if (!ct_on()) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); ct_note(i, now_ns() - t); return r; }
 CT(0, init) CT(1, nop) CT(2, make_layer) CT(3, present) CT(4, wrap) CT(5, release_handle) CT(6, make_pipeline) CT(7, submit) CT(8, wait_serial)
 CT(9, make_texture) CT(10, make_sampler) CT(11, texture_region) CT(12, make_graphics) CT(13, make_depth) CT(14, make_view) CT(15, make_buffer_view)
-CT(16, make_buffer)
+CT(16, make_buffer) CT(17, promote_texture)
 
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
@@ -5178,6 +5288,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_view_ct,
     make_buffer_view_ct,
     make_buffer_ct,
+    promote_texture_ct,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null

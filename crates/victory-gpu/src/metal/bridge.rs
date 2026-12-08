@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 14;
+pub(crate) const ABI: u64 = 15;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +43,23 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Promote = 17,
+}
+
+/// A texture promoted to one of the same shape with more usage
+/// (`promote_texture`): `pairs` points at `count` pairs of handles (old,
+/// new), the texture's own and each of its views'.
+#[repr(C)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PromoteArgs {
+    pub(crate) old: u64,
+    pub(crate) neu: u64,
+    pub(crate) pairs: u64,
+    pub(crate) count: u64,
+    pub(crate) ok: u64,
+    pub(crate) serial: u64,
+    pub(crate) err: [u8; 128],
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

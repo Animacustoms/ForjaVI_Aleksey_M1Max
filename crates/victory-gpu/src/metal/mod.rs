@@ -362,6 +362,30 @@ impl Metal {
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
     }
 
+    /// Copies texture `old` into `new`, of the same shape with more usage,
+    /// after everything submitted so far, and has every stream submitted
+    /// after this call name `new` (or its view) where it names the first of
+    /// one of `pairs` (`[old, new]` handles: the texture's own and each of
+    /// its views'), until that handle is released. The serial the GPU
+    /// reaches when the copy is done, or why it was not made.
+    // Used by the lazy render target usage (`texture`) in the next change.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn promote(&self, old: Handle, new: Handle, pairs: &[[Handle; 2]]) -> Result<u64, String> {
+        let mut a = bridge::PromoteArgs {
+            old,
+            neu: new,
+            pairs: pairs.as_ptr() as u64,
+            count: pairs.len() as u64,
+            ok: 0,
+            serial: 0,
+            err: [0; 128],
+        };
+        // SAFETY: the entry's struct; `pairs` is two words a pair and
+        // outlives the call.
+        unsafe { self.bridge.call(Call::Promote, &mut a) };
+        if a.ok == 0 { Err(bridge::text(&a.err)) } else { Ok(a.serial) }
+    }
+
     /// A sampler that heaps can hold.
     pub(crate) fn sampler(&self, mut desc: SamplerArgs) -> Option<Object> {
         // SAFETY: the entry's struct.
