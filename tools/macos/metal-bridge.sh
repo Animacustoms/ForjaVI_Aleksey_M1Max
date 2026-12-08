@@ -114,6 +114,43 @@ static int apple10_flags(void) { static int on = -1; if (on < 0) { const char *v
 // hand data to each other through device memory may read stale values. Its own cache folder (`-c0`) and its own
 // IR cache keys, so programs converted either way never mix; the default keeps today's folder.
 static int msc_coherent(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_COHERENT"); on = !(v && strcmp(v, "0") == 0); } return on; }
+// VICTORY_METAL_FAST_IR=1 (a probe, default 0): the converter's bounds checks (1) and sample NaN to zero (32)
+// are left out, as macbox's MACBOX_METAL_FAST_IR=1 does. VICTORY_METAL_MSC_FLAGS=<value> (a probe, strtoull
+// base 0) sets the whole mask instead, over VICTORY_METAL_MSC_APPLE10_FLAGS and VICTORY_METAL_FAST_IR. Either
+// one gives its own cache folder (`-m<mask>`) and IR cache keys; with neither, the mask and keys are today's.
+static int fast_ir(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_FAST_IR"); on = v && strcmp(v, "1") == 0; } return on; }
+static int msc_flags_set(uint64_t *mask)
+{
+    static int set = -1;
+    static uint64_t value;
+    if (set < 0) {
+        const char *v = getenv("VICTORY_METAL_MSC_FLAGS");
+        char *end = NULL;
+        set = 0;
+        if (v && v[0]) {
+            value = strtoull(v, &end, 0);
+            set = end && *end == 0;
+        }
+    }
+    if (set && mask) *mask = value;
+    return set;
+}
+static int msc_flags_custom(void) { return fast_ir() || msc_flags_set(NULL); }
+// The converter's compatibility flags (needs gpu_family): bounds check 1, positions inf to NaN 2, minimum LOD
+// clamp 4, LOD bias 8 (below Apple 10), position invariance 16, sample NaN to zero 32 (below Apple 10),
+// D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600. Logged once.
+static uint64_t msc_compat_flags(void)
+{
+    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
+    if (gpu_family < 1010 && !apple10_flags()) flags |= 8 | 32 | 0x100;
+    if (fast_ir()) flags &= ~0x21ULL;
+    msc_flags_set(&flags);
+    static _Atomic int told;
+    if (!atomic_exchange(&told, 1))
+        fprintf(stderr, "victory_metal: msc_flags=0x%llx (family %d, VICTORY_METAL_FAST_IR %d, VICTORY_METAL_MSC_FLAGS %s)\n",
+                (unsigned long long)flags, gpu_family, fast_ir(), msc_flags_set(NULL) ? "set" : "unset");
+    return flags;
+}
 
 static void init_cache(void)
 {
@@ -133,6 +170,7 @@ static void init_cache(void)
     NSString *base = [NSString stringWithUTF8String:buf];
     NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s", gpu_family, apple10_flags() ? "-a10" : "",
                      msc_coherent() ? "" : "-c0"];
+    if (msc_flags_custom()) tag = [tag stringByAppendingFormat:@"-m%llx", (unsigned long long)msc_compat_flags()];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
@@ -1698,8 +1736,7 @@ static void configure(IRCompiler *compiler)
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
-    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010 && !apple10_flags()) flags |= 8 | 32 | 0x100;
+    uint64_t flags = msc_compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -1755,6 +1792,13 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     if (!msc_coherent()) {
         static const char probe[] = "msc coherent 0";
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+    }
+    // VICTORY_METAL_FAST_IR / VICTORY_METAL_MSC_FLAGS: the mask in the key too; without them, nothing is added.
+    if (msc_flags_custom()) {
+        static const char probe[] = "msc flags ";
+        uint64_t mask = msc_compat_flags();
+        CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+        CC_SHA256_Update(&ctx, &mask, (CC_LONG)sizeof mask);
     }
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
