@@ -1100,7 +1100,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
 fn wait_for_gpu() {
+    let started = std::time::Instant::now();
     wait_for_serial(super::queue::pending_token());
+    super::waits::add(super::waits::Wait::Drain, started.elapsed());
 }
 
 /// Waits until the GPU has finished submission token `token` (with the same

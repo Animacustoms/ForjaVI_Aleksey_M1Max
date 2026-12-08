@@ -69,3 +69,24 @@ V vs_input(float2 position : POSITION)
     v.position = float4(position, 0, 1);
     return v;
 }
+
+// Four targets, for the render target usage probe (render_target_usage_costs):
+// the user data colour where its w is under a half, else per-pixel noise
+// seeded by its x; each target gets the four channels in another order.
+struct Four { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; float4 d : SV_Target3; };
+
+Four ps_four(V v)
+{
+    uint2 p = uint2(v.position.xy);
+    uint h = p.x * 1973u + p.y * 9277u + asuint(colour.x) * 26699u;
+    h = (h ^ (h >> 13)) * 0x5bd1e995u;
+    h ^= h >> 15;
+    float4 n = float4(h & 255, (h >> 8) & 255, (h >> 16) & 255, h >> 24) / 255.0;
+    float4 c = colour.w < 0.5 ? colour : n;
+    Four f;
+    f.a = c;
+    f.b = c.yzwx;
+    f.c = c.zwxy;
+    f.d = c.wxyz;
+    return f;
+}

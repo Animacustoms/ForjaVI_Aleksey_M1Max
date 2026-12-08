@@ -355,6 +355,9 @@ fn wait(p: &Pending, frame: u64) {
             .0;
     }
     WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if crate::metal::on() {
+        crate::metal::waits::add(crate::metal::waits::Wait::Pipeline, started.elapsed());
+    }
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the

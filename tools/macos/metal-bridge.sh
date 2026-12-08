@@ -109,6 +109,11 @@ static id<MTLBuffer> ambient_cells, ambient_points;
 // flags below Apple 10 (LOD bias 8, sample NaN to zero 32, 0x100) are left out, as on an
 // M5, whose picture is right where an M2 Pro's world arrives black. Its own cache folder.
 static int apple10_flags(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_APPLE10_FLAGS"); on = v && strcmp(v, "1") == 0; } return on; }
+// VICTORY_METAL_MSC_COHERENT=0 (a probe, default 1): the converter leaves `globallycoherent` UAVs as ordinary
+// ones (IRCompilerSupportGloballyCoherent false), to measure what device coherence costs. Not exact: groups that
+// hand data to each other through device memory may read stale values. Its own cache folder (`-c0`) and its own
+// IR cache keys, so programs converted either way never mix; the default keeps today's folder.
+static int msc_coherent(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_COHERENT"); on = !(v && strcmp(v, "0") == 0); } return on; }
 
 static void init_cache(void)
 {
@@ -126,7 +131,8 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s", gpu_family, apple10_flags() ? "-a10" : ""];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s", gpu_family, apple10_flags() ? "-a10" : "",
+                     msc_coherent() ? "" : "-c0"];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
@@ -197,6 +203,23 @@ static _Atomic u64 *completion_word;
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
+// The present command buffers' GPU time (not in the PE side's gpu_ns, which sums the title's command buffers).
+static _Atomic u64 present_gpu_ns;
+// Notes command buffer `done` in the busy and idle sums above (VICTORY_METAL_CPU_TIMES=1).
+static void gap_note(id<MTLCommandBuffer> done)
+{
+    if (done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= done.GPUStartTime) return;
+    os_unfair_lock_lock(&gap_lock);
+    double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
+    if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
+    os_unfair_lock_unlock(&gap_lock);
+    atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+    atomic_fetch_add(&gap_cbs, 1);
+    if (gap > 0 && gap < 1.0) {
+        atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
+        if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
+    }
+}
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
@@ -220,6 +243,14 @@ static int merge_draws_on(void)
 enum { MERGE_IN, MERGE_OUT, MERGE_RUNS, MERGE_MERGED, MERGE_NOT_ARGS_ONLY, MERGE_OUTSIDE, MERGE_COUNTED,
        MERGE_NO_VARIANT, MERGE_SPLIT, MERGE_NO_SPACE, MERGE_COUNTERS };
 static _Atomic u64 merge_n[MERGE_COUNTERS];
+// MERGE_NOT_ARGS_ONLY by the kind (K_*, 31 for any above) of the first command other than arguments after
+// the run's last draw: what breaks runs (VICTORY_METAL_GPU_TIMES prints it with the merge line).
+static _Atomic u64 merge_break[32];
+static const char *const k_name[32] = {
+    "?", "dispatch", "barrier", "copy", "fill", "pass", "end pass", "render pipeline", "raster", "viewports",
+    "scissors", "blend color", "stencil ref", "args", "draw", "draw indexed", "draw mesh", "upload", "download",
+    "draw geometry", "copy texture", "indirect", "vertex buffers", "sync depth", "ambient", "clear uav",
+    "expand rects indirect", "margs", "?", "?", "?", "other"};
 // At most 128 draws a run (the merged program's search takes seven steps), 512 runs a pass.
 #define MERGE_MAX_RUN 128
 struct merge_run {
@@ -336,6 +367,10 @@ static void merge_bind(id<MTLRenderCommandEncoder> render, int stage, id<MTLBuff
 }
 // Encoders made, and the blit-type commands behind the blit ones.
 static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_copytex, cmd_download, cmd_clearuav;
+// VICTORY_METAL_CPU_TIMES=1: compute encoders by why they were opened (ENC_*), and depth twin syncs by mode
+// (K_SYNC_DEPTH: 0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8) with the texels' bytes they move.
+enum { ENC_TITLE, ENC_PASS_PREP, ENC_INDIRECT_SPLIT, ENC_DEPTH_SYNC, ENC_CLEAR_UAV, ENC_CAUSES };
+static _Atomic u64 enc_cause[ENC_CAUSES], sync_depth_n[6], sync_depth_bytes;
 // VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
 struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
@@ -1225,6 +1260,10 @@ static NTSTATUS present(void *p)
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
+            if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
+                atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -1627,7 +1666,7 @@ static void configure(IRCompiler *compiler)
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, msc_coherent());
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
@@ -1674,6 +1713,12 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+    // VICTORY_METAL_MSC_COHERENT=0 converts differently: its keys differ too. The default adds nothing, so
+    // the keys (and files) made before the switch stay the ones read.
+    if (!msc_coherent()) {
+        static const char probe[] = "msc coherent 0";
+        CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+    }
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
@@ -1921,12 +1966,51 @@ static int conc_pipe(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
     return found;
 }
+// VICTORY_METAL_SPLIT_FNV=<fnv,fnv,...> with VICTORY_METAL_GPU_TIMES=1: a compute encoder whose first dispatch
+// runs one of these pipelines is ended after it, and so is every compute encoder after it up to the next render
+// pass or blit encoder (a chain, at most SW_MAX encoders): each dispatch gets timestamps of its own, where the
+// timing sums an encoder by its first pipeline, and the chain's encoders are summed by place every 5 s. Each
+// extra encoder waits on the fence, so the chain runs a little slower; a probe, off by default. Under conc_lock.
+#define SW_MAX 128
+static u64 split_handles[64];
+static int split_n;
+static int split_pipe(u64 handle)
+{
+    int found = 0;
+    os_unfair_lock_lock(&conc_lock);
+    for (int i = 0; i < split_n; i++) if (split_handles[i] == handle) found = 1;
+    os_unfair_lock_unlock(&conc_lock);
+    return found;
+}
 static void conc_drop(u64 handle)
 {
-    if (!conc_n) return;
+    if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
+    for (int i = 0; i < split_n; i++) if (split_handles[i] == handle) { split_handles[i] = split_handles[--split_n]; break; }
     os_unfair_lock_unlock(&conc_lock);
+}
+// VICTORY_METAL_GPU_TIMES=1: each compute pipeline's FNV by handle, for the chain's lines (a handle made again
+// takes its new hash).
+#define PF_MAX 16384
+static u64 pf_h[PF_MAX], pf_fnv[PF_MAX];
+static int pf_n;
+static os_unfair_lock pf_lock = OS_UNFAIR_LOCK_INIT;
+static void pf_note(u64 handle, u64 fnv)
+{
+    os_unfair_lock_lock(&pf_lock);
+    int i = 0;
+    while (i < pf_n && pf_h[i] != handle) i++;
+    if (i < PF_MAX) { pf_h[i] = handle; pf_fnv[i] = fnv; if (i == pf_n) pf_n++; }
+    os_unfair_lock_unlock(&pf_lock);
+}
+static u64 pf_find(u64 handle)
+{
+    u64 fnv = 0;
+    os_unfair_lock_lock(&pf_lock);
+    for (int i = 0; i < pf_n; i++) if (pf_h[i] == handle) { fnv = pf_fnv[i]; break; }
+    os_unfair_lock_unlock(&pf_lock);
+    return fnv;
 }
 
 static NTSTATUS make_pipeline(void *p)
@@ -1976,10 +2060,23 @@ static NTSTATUS make_pipeline(void *p)
         if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
             if (getenv("VICTORY_METAL_GPU_TIMES"))
-                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu width %lu group memory %lu\n",
+                        a->handle, a->len, h, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
+            const char *split_list = getenv("VICTORY_METAL_SPLIT_FNV");
+            if (getenv("VICTORY_METAL_GPU_TIMES")) {
+                pf_note(a->handle, h);
+                if (split_list && strcasestr(split_list, hex) && split_n < 64) {
+                    os_unfair_lock_lock(&conc_lock);
+                    split_handles[split_n++] = a->handle;
+                    os_unfair_lock_unlock(&conc_lock);
+                    fprintf(stderr, "victory_metal: pipeline %#llx (fnv %s) starts a chain of one-dispatch encoders (VICTORY_METAL_SPLIT_FNV)\n", a->handle, hex);
+                }
+            }
             if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
                 os_unfair_lock_lock(&conc_lock);
                 conc_handles[conc_n++] = a->handle;
@@ -2932,12 +3029,41 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 struct submit_args { u64 stream, words, ok, serial, bad; };
 static id<MTLCounterSet> gt_set;
 // VICTORY_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
-// compute and render encoder, summed per kind and printed every 5 s with the
+// compute, render and blit encoder, summed per kind and printed every 5 s with the
 // five longest encoders (their dispatch or draw count, the first dispatch's
 // groups and threads, a pass's size). For finding what the GPU time is spent
 // on; off by default (a counter sample buffer is made for every submission).
 #define GT_MAX 1024
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; };
+// `cause`: a compute encoder's ENC_* (why it was opened); render and blit go by `kind`. `loads`, `stores`:
+// a render pass's attachments (colour, depth, stencil) with load action Load and store action Store.
+// `chain`, `how`, `ind`, `ipipe`: a compute encoder's place in a VICTORY_METAL_SPLIT_FNV chain (1 on, 0 none),
+// what it runs there (0 a dispatch, 1 an indirect dispatch, 2 only the clamp of one, 3 the work its encoder held
+// before the chain's first dispatch), its indirect dispatch records and their first pipeline.
+// `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
+// expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
+// vertex one; `vtx`: whether it has a vertex one.
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe, ipipe, groups; };
+// `groups`: a compute encoder's thread groups, its dispatches' by their sizes and, with VICTORY_METAL_SPLIT_FNV,
+// its indirect dispatches' by their clamped arguments, read back after the command buffer: a `gq_job` each,
+// its records copied from the scratch at the command buffer's end (the scratch is not reused before then).
+struct gq_job { int rec; uint32_t records; u64 off; };
+// Draw commands as the GPU timestamps see them: a render pass's vertex stage start is sampled at the boundary of
+// its vertex stage, and draws through the converter's mesh path (mesh pipelines, the geometry emulation,
+// merged runs) run object and mesh stages instead.
+enum { DK_NONE, DK_VERTEX, DK_VERTEX_INDIRECT, DK_MESH, DK_MESH_INDIRECT, DK_KINDS };
+static const char *const dk_name[DK_KINDS] = {"no draw", "vertex", "vertex indirect", "mesh", "mesh indirect"};
+// Mesh draw commands before the first vertex one: none (a vertex draw first), 1-3, 4-15, 16 or more, all of the
+// pass's (no vertex draw); passes with no draw go by DK_NONE.
+#define MF_CLASSES 5
+static int mf_class(const struct gt_rec *r)
+{
+    return !r->vtx ? 4 : r->mesh_first == 0 ? 0 : r->mesh_first < 4 ? 1 : r->mesh_first < 16 ? 2 : 3;
+}
+static const char *const mf_name[MF_CLASSES] = {"vertex first", "1-3", "4-15", "16+", "no vertex draw"};
+// Render pass gaps by attachments x pass area (pixels): none, under 0.5 M, 0.5-2 M, 2-8 M, 8 M or more.
+#define RG_CLASSES 5
+static int rg_class(u64 px) { return px == 0 ? 0 : px < 500000 ? 1 : px < 2000000 ? 2 : px < 8000000 ? 3 : 4; }
+static const char *const rg_class_name[RG_CLASSES] = {"0", "<0.5M", "0.5-2M", "2-8M", ">=8M"};
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -2954,10 +3080,29 @@ static int gt_enabled(void)
 static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
     int clock_set; u64 cpu0, gpu0; double ns_per_tick;
-    double ms[2]; u64 enc[2], calls[2], submits, last_ns;
+    // By encoder kind: 0 compute, 1 render, 2 blit.
+    double ms[3]; u64 enc[3], calls[3], submits, last_ns;
     double top_ms[5]; struct gt_rec top[5];
     // Render passes summed per size (the top five hide how many small ones add up).
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
+    // GPU time between one encoder's end and the next one's start in the same command buffer, by the
+    // next encoder: compute by cause (ENC_*), then render, then blit, then (ENC_CAUSES + 2) any encoder
+    // after one or more without timestamps, from the last that had them. `gap_none`: the next started
+    // at or before the last one ended; `gap_unsampled`: encoders without timestamps; `gap_wild`: gaps
+    // over a second, left out. Command buffers' fill of GT_MAX: the most encoders timed in one, those
+    // that reached GT_MAX, encoders left untimed.
+    double gap_ms[ENC_CAUSES + 3];
+    u64 gap_n[ENC_CAUSES + 3], gap_none, gap_unsampled, gap_wild, max_n, full_cbs, untimed;
+    // The gaps before render passes again: by the encoder before (compute by cause, ENC_CAUSES render,
+    // + 1 blit, + 2 after encoders without timestamps); by the pass's loaded attachments x area; and,
+    // after a render pass, by that pass's stored and this pass's loaded attachments x area.
+    double rg_prev_ms[ENC_CAUSES + 3], rg_load_ms[RG_CLASSES], rg_rr_ms[RG_CLASSES][RG_CLASSES];
+    u64 rg_prev_n[ENC_CAUSES + 3], rg_load_n[RG_CLASSES], rg_rr_n[RG_CLASSES][RG_CLASSES];
+    // And by the encoder before as render (0), compute (1), blit or without timestamps (2): crossed with whether
+    // the pass had jobs in the compute encoder before it; with its first draw command; with its mesh draw
+    // commands before its first vertex one (passes with draws).
+    double rg_prep_ms[2][3], rg_first_ms[DK_KINDS][3], rg_mf_ms[MF_CLASSES][3];
+    u64 rg_prep_n[2][3], rg_first_n[DK_KINDS][3], rg_mf_n[MF_CLASSES][3];
 } gt;
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
@@ -2965,7 +3110,13 @@ static struct {
 static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
 static double gp_ms[GP_MAX];
 static int gp_n;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+// VICTORY_METAL_SPLIT_FNV's chains (under gt_lock): encoders by place, pipeline and what they run, and the
+// chains begun (their first encoders timed).
+#define SWT_MAX 256
+static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind, groups; double ms; } swt[SWT_MAX];
+static int swt_n;
+static u64 swt_chains;
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
     if (!data || data.length < 16 * (NSUInteger)n) return;
@@ -2978,7 +3129,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     if (gt.ns_per_tick > 0) {
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
-            if (a == ~0ull || b == ~0ull || b < a) continue;
+            if (a == ~0ull || b == ~0ull || b < a || (a == 0 && b != 0)) continue;
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
@@ -2987,6 +3138,20 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
                 if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; }
                 if (g >= 0) { gp_ms[g] += ms; gp_enc[g]++; gp_calls[g] += rec[i].calls; }
+            }
+            if (k == 0 && rec[i].chain) {
+                const struct gt_rec *r = &rec[i];
+                int s = -1;
+                for (int j = 0; j < swt_n; j++)
+                    if (swt[j].place == r->chain && swt[j].pipe == r->pipe && swt[j].ipipe == r->ipipe && swt[j].how == r->how) { s = j; break; }
+                if (s < 0 && swt_n < SWT_MAX) {
+                    s = swt_n++;
+                    memset(&swt[s], 0, sizeof swt[s]);
+                    swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe; swt[s].ipipe = r->ipipe;
+                    swt[s].gx = r->gx; swt[s].gy = r->gy; swt[s].gz = r->gz; swt[s].tx = r->tx; swt[s].ty = r->ty; swt[s].tz = r->tz;
+                }
+                if (s >= 0) { swt[s].ms += ms; swt[s].enc++; swt[s].calls += r->calls; swt[s].ind += r->ind; swt[s].groups += r->groups; }
+                if (r->chain == 1) swt_chains++;
             }
             if (k == 1) {
                 int b = -1;
@@ -2998,18 +3163,126 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             for (int j = 1; j < 5; j++) if (gt.top_ms[j] < gt.top_ms[worst]) worst = j;
             if (ms > gt.top_ms[worst]) { gt.top_ms[worst] = ms; gt.top[worst] = rec[i]; }
         }
+        // The records are the command buffer's first `n` encoders in the order they were encoded (timing
+        // stops only at GT_MAX). A render pass is sampled at stage boundaries, and a stage that did not
+        // run leaves its sample 0 (not ~0): taken from 0, a gap was the GPU clock itself (thousands of
+        // seconds). So 0 is no timestamp too, and the gap is from the last encoder that had both.
+        uint64_t last_end = 0;
+        int across = 0, last_i = -1;
+        for (int i = 0; i < n; i++) {
+            uint64_t start_cur = t[2 * i], end_cur = t[2 * i + 1];
+            if (!start_cur || !end_cur || start_cur == ~0ull || end_cur == ~0ull || end_cur < start_cur) {
+                gt.gap_unsampled++;
+                if (last_end) across = 1;
+                continue;
+            }
+            if (last_end) {
+                if (start_cur <= last_end) gt.gap_none++;
+                else {
+                    double ms = (double)(start_cur - last_end) * gt.ns_per_tick / 1e6;
+                    int g = across ? ENC_CAUSES + 2 : rec[i].kind == 1 ? ENC_CAUSES : rec[i].kind == 2 ? ENC_CAUSES + 1
+                          : rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
+                    if (ms > 1000.0) gt.gap_wild++;
+                    else {
+                        gt.gap_ms[g] += ms; gt.gap_n[g]++;
+                        if (rec[i].kind == 1 && last_i >= 0) {
+                            const struct gt_rec *pr = &rec[last_i];
+                            int pk = across ? ENC_CAUSES + 2 : pr->kind == 1 ? ENC_CAUSES : pr->kind == 2 ? ENC_CAUSES + 1
+                                   : pr->cause < ENC_CAUSES ? (int)pr->cause : ENC_TITLE;
+                            int lc = rg_class((u64)rec[i].loads * rec[i].w * rec[i].h);
+                            gt.rg_prev_ms[pk] += ms; gt.rg_prev_n[pk]++;
+                            gt.rg_load_ms[lc] += ms; gt.rg_load_n[lc]++;
+                            if (pk == ENC_CAUSES) {
+                                int sc = rg_class((u64)pr->stores * pr->w * pr->h);
+                                gt.rg_rr_ms[sc][lc] += ms; gt.rg_rr_n[sc][lc]++;
+                            }
+                            int pg = pk == ENC_CAUSES ? 0 : pk < ENC_CAUSES ? 1 : 2, pp = rec[i].prep != 0;
+                            int fk = rec[i].first < DK_KINDS ? (int)rec[i].first : DK_NONE;
+                            gt.rg_prep_ms[pp][pg] += ms; gt.rg_prep_n[pp][pg]++;
+                            gt.rg_first_ms[fk][pg] += ms; gt.rg_first_n[fk][pg]++;
+                            if (fk != DK_NONE) { int mc = mf_class(&rec[i]); gt.rg_mf_ms[mc][pg] += ms; gt.rg_mf_n[mc][pg]++; }
+                        }
+                    }
+                }
+            }
+            last_end = end_cur;
+            last_i = i;
+            across = 0;
+        }
     }
+    if ((u64)n > gt.max_n) gt.max_n = (u64)n;
+    if (n >= GT_MAX) gt.full_cbs++;
+    gt.untimed += (u64)(untimed > 0 ? untimed : 0);
     gt.submits++;
     u64 now = now_ns();
     if (now - gt.last_ns > 5000000000ull) {
         if (gt.last_ns) {
-            fprintf(stderr, "victory_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws)\n",
-                    gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1]);
+            fprintf(stderr, "victory_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws), blit %.0f ms in %llu encoders (%llu commands)\n",
+                    gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1], gt.ms[2], gt.enc[2], gt.calls[2]);
             for (int j = 0; j < 5; j++) {
                 const struct gt_rec *r = &gt.top[j];
                 if (gt.top_ms[j] <= 0) continue;
                 if (r->kind == 0) fprintf(stderr, "victory_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe);
+                else if (r->kind == 2) fprintf(stderr, "victory_metal:   %6.2f ms blit, %u commands\n", gt.top_ms[j], r->calls);
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
+            }
+            // A render pass is timed from its vertex start to its fragment end: its load and store actions
+            // fall in the gaps before and after it.
+            fprintf(stderr, "victory_metal: gpu gaps before encoders (5 s, within a command buffer): compute title %.0f ms/%llu, "
+                    "pass prep %.0f ms/%llu, indirect split %.0f ms/%llu, depth sync %.0f ms/%llu, clear uav %.0f ms/%llu, "
+                    "render %.0f ms/%llu, blit %.0f ms/%llu, after encoders without timestamps %.0f ms/%llu; none or overlapping %llu, "
+                    "encoders without timestamps %llu, over 1 s (left out) %llu; timed encoders per "
+                    "command buffer at most %llu of %d, command buffers full %llu, encoders untimed %llu\n",
+                    gt.gap_ms[ENC_TITLE], gt.gap_n[ENC_TITLE], gt.gap_ms[ENC_PASS_PREP], gt.gap_n[ENC_PASS_PREP],
+                    gt.gap_ms[ENC_INDIRECT_SPLIT], gt.gap_n[ENC_INDIRECT_SPLIT], gt.gap_ms[ENC_DEPTH_SYNC], gt.gap_n[ENC_DEPTH_SYNC],
+                    gt.gap_ms[ENC_CLEAR_UAV], gt.gap_n[ENC_CLEAR_UAV], gt.gap_ms[ENC_CAUSES], gt.gap_n[ENC_CAUSES],
+                    gt.gap_ms[ENC_CAUSES + 1], gt.gap_n[ENC_CAUSES + 1], gt.gap_ms[ENC_CAUSES + 2], gt.gap_n[ENC_CAUSES + 2],
+                    gt.gap_none, gt.gap_unsampled, gt.gap_wild,
+                    gt.max_n, GT_MAX, gt.full_cbs, gt.untimed);
+            fprintf(stderr, "victory_metal: gpu gaps before render passes (5 s), by the encoder before: render %.0f ms/%llu, "
+                    "compute title %.0f ms/%llu, pass prep %.0f ms/%llu, indirect split %.0f ms/%llu, depth sync %.0f ms/%llu, "
+                    "clear uav %.0f ms/%llu, blit %.0f ms/%llu, without timestamps %.0f ms/%llu\n",
+                    gt.rg_prev_ms[ENC_CAUSES], gt.rg_prev_n[ENC_CAUSES], gt.rg_prev_ms[ENC_TITLE], gt.rg_prev_n[ENC_TITLE],
+                    gt.rg_prev_ms[ENC_PASS_PREP], gt.rg_prev_n[ENC_PASS_PREP], gt.rg_prev_ms[ENC_INDIRECT_SPLIT],
+                    gt.rg_prev_n[ENC_INDIRECT_SPLIT], gt.rg_prev_ms[ENC_DEPTH_SYNC], gt.rg_prev_n[ENC_DEPTH_SYNC],
+                    gt.rg_prev_ms[ENC_CLEAR_UAV], gt.rg_prev_n[ENC_CLEAR_UAV], gt.rg_prev_ms[ENC_CAUSES + 1],
+                    gt.rg_prev_n[ENC_CAUSES + 1], gt.rg_prev_ms[ENC_CAUSES + 2], gt.rg_prev_n[ENC_CAUSES + 2]);
+            {
+                // Attachments x pass area in pixels: loaded (load action Load) by this pass; after a render
+                // pass, stored (store action Store) by it, against this pass's loaded, nonzero cells only.
+                char rl[1600]; int rn = snprintf(rl, sizeof rl, "victory_metal: gpu gaps before render passes (5 s), by loaded attachments x area:");
+                for (int c = 0; c < RG_CLASSES; c++)
+                    rn += snprintf(rl + rn, sizeof rl - rn, " %s %.0f ms/%llu;", rg_class_name[c], gt.rg_load_ms[c], gt.rg_load_n[c]);
+                rn += snprintf(rl + rn, sizeof rl - rn, " after a render pass, by its stored x this one's loaded:");
+                for (int sc = 0; sc < RG_CLASSES; sc++)
+                    for (int lc = 0; lc < RG_CLASSES; lc++)
+                        if (gt.rg_rr_n[sc][lc] && rn < (int)sizeof rl - 60)
+                            rn += snprintf(rl + rn, sizeof rl - rn, " stored %s loaded %s %.0f ms/%llu;", rg_class_name[sc],
+                                           rg_class_name[lc], gt.rg_rr_ms[sc][lc], gt.rg_rr_n[sc][lc]);
+                fprintf(stderr, "%s\n", rl);
+            }
+            {
+                // By the encoder before (render, compute, other), nonzero cells only.
+                static const char *const pg_name[3] = {"after render", "after compute", "after other"};
+                char dl[2400]; int dn = snprintf(dl, sizeof dl, "victory_metal: gpu gaps before render passes (5 s), by jobs in the compute encoder before:");
+                for (int pp = 0; pp < 2; pp++)
+                    for (int pg = 0; pg < 3; pg++)
+                        if (gt.rg_prep_n[pp][pg] && dn < (int)sizeof dl - 80)
+                            dn += snprintf(dl + dn, sizeof dl - dn, " %s %s %.0f ms/%llu;", pp ? "jobs" : "no jobs", pg_name[pg],
+                                           gt.rg_prep_ms[pp][pg], gt.rg_prep_n[pp][pg]);
+                dn += snprintf(dl + dn, sizeof dl - dn, " by first draw:");
+                for (int fk = 0; fk < DK_KINDS; fk++)
+                    for (int pg = 0; pg < 3; pg++)
+                        if (gt.rg_first_n[fk][pg] && dn < (int)sizeof dl - 80)
+                            dn += snprintf(dl + dn, sizeof dl - dn, " %s %s %.0f ms/%llu;", dk_name[fk], pg_name[pg],
+                                           gt.rg_first_ms[fk][pg], gt.rg_first_n[fk][pg]);
+                dn += snprintf(dl + dn, sizeof dl - dn, " by mesh draws before the first vertex draw:");
+                for (int mc = 0; mc < MF_CLASSES; mc++)
+                    for (int pg = 0; pg < 3; pg++)
+                        if (gt.rg_mf_n[mc][pg] && dn < (int)sizeof dl - 80)
+                            dn += snprintf(dl + dn, sizeof dl - dn, " %s %s %.0f ms/%llu;", mf_name[mc], pg_name[pg],
+                                           gt.rg_mf_ms[mc][pg], gt.rg_mf_n[mc][pg]);
+                fprintf(stderr, "%s\n", dl);
             }
             if (merge_draws_on()) {
                 u64 mv[MERGE_COUNTERS];
@@ -3022,6 +3295,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                         "128-draw split %llu; no merged pipeline %llu, count buffer or several records %llu, no scratch room %llu)\n",
                         mv[MERGE_IN], mv[MERGE_OUT], mv[MERGE_RUNS], mv[MERGE_MERGED], singles, mv[MERGE_NOT_ARGS_ONLY],
                         mv[MERGE_OUTSIDE], mv[MERGE_SPLIT], mv[MERGE_NO_VARIANT], mv[MERGE_COUNTED], mv[MERGE_NO_SPACE]);
+                char brk[600]; int bn = snprintf(brk, sizeof brk, "victory_metal: draw merge (5 s): other commands between, by the first after a run's last draw:");
+                for (int q = 0; q < 32; q++) {
+                    u64 v = atomic_exchange(&merge_break[q], 0);
+                    if (v && bn < (int)sizeof brk - 40) bn += snprintf(brk + bn, sizeof brk - bn, " %s %llu;", k_name[q], v);
+                }
+                fprintf(stderr, "%s\n", brk);
             }
         }
         if (gt.last_ns && gp_n) {
@@ -3035,6 +3314,42 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
             gp_n = 0;
         }
+        if (gt.last_ns && swt_n) {
+            // In chain order; at one place, the costliest first.
+            double total = 0;
+            for (int j = 0; j < swt_n; j++) total += swt[j].ms;
+            fprintf(stderr, "victory_metal: gpu split chain (VICTORY_METAL_SPLIT_FNV, 5 s): %llu chains, %.0f ms in all\n", swt_chains, total);
+            for (int r = 0; r < swt_n; r++) {
+                int best = -1;
+                for (int j = 0; j < swt_n; j++) {
+                    if (swt[j].ms < 0) continue;
+                    if (best < 0 || swt[j].place < swt[best].place || (swt[j].place == swt[best].place && swt[j].ms > swt[best].ms)) best = j;
+                }
+                if (best < 0) break;
+                char what[240];
+                if (swt[best].how == 3)
+                    snprintf(what, sizeof what, "its encoder before the chain: %llu dispatches, first pipeline %#llx fnv %016llx; "
+                             "%llu indirect records, first pipeline %#llx fnv %016llx", swt[best].calls, swt[best].pipe,
+                             pf_find(swt[best].pipe), swt[best].ind, swt[best].ipipe, pf_find(swt[best].ipipe));
+                else if (swt[best].how == 2) snprintf(what, sizeof what, "indirect clamp only");
+                else if (swt[best].how == 1)
+                    snprintf(what, sizeof what, "pipeline %#llx fnv %016llx, indirect %llu records, groups of %ux%ux%u", swt[best].pipe,
+                             pf_find(swt[best].pipe), swt[best].ind, swt[best].tx, swt[best].ty, swt[best].tz);
+                else
+                    snprintf(what, sizeof what, "pipeline %#llx fnv %016llx, %llu dispatches, first %ux%ux%u groups of %ux%ux%u", swt[best].pipe,
+                             pf_find(swt[best].pipe), swt[best].calls, swt[best].gx, swt[best].gy, swt[best].gz, swt[best].tx, swt[best].ty, swt[best].tz);
+                // Thread groups: all the place's, per encoder, and its time per group.
+                char grp[120] = "";
+                if (swt[best].how != 2 && swt[best].enc)
+                    snprintf(grp, sizeof grp, "; %llu groups, %.0f per encoder, %.3f us per group", swt[best].groups,
+                             (double)swt[best].groups / (double)swt[best].enc,
+                             swt[best].groups ? swt[best].ms * 1000.0 / (double)swt[best].groups : 0.0);
+                fprintf(stderr, "victory_metal:   chain %3u: %s: %.2f ms in %llu encoders (%.0f us each)%s\n", swt[best].place, what,
+                        swt[best].ms, swt[best].enc, swt[best].enc ? swt[best].ms * 1000.0 / (double)swt[best].enc : 0.0, grp);
+                swt[best].ms = -1;
+            }
+        }
+        swt_n = 0; swt_chains = 0;
         if (gt.last_ns) {
             char line[400]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
             for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
@@ -3044,6 +3359,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
+        memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n);
+        gt.gap_none = 0; gt.gap_unsampled = 0; gt.gap_wild = 0; gt.max_n = 0; gt.full_cbs = 0; gt.untimed = 0;
+        memset(gt.rg_prev_ms, 0, sizeof gt.rg_prev_ms); memset(gt.rg_prev_n, 0, sizeof gt.rg_prev_n);
+        memset(gt.rg_load_ms, 0, sizeof gt.rg_load_ms); memset(gt.rg_load_n, 0, sizeof gt.rg_load_n);
+        memset(gt.rg_rr_ms, 0, sizeof gt.rg_rr_ms); memset(gt.rg_rr_n, 0, sizeof gt.rg_rr_n);
+        memset(gt.rg_prep_ms, 0, sizeof gt.rg_prep_ms); memset(gt.rg_prep_n, 0, sizeof gt.rg_prep_n);
+        memset(gt.rg_first_ms, 0, sizeof gt.rg_first_ms); memset(gt.rg_first_n, 0, sizeof gt.rg_first_n);
+        memset(gt.rg_mf_ms, 0, sizeof gt.rg_mf_ms); memset(gt.rg_mf_n, 0, sizeof gt.rg_mf_n);
     }
     os_unfair_lock_unlock(&gt_lock);
 }
@@ -3062,7 +3385,7 @@ static NTSTATUS submit(void *p)
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
         id<MTLCounterSampleBuffer> gt_sb = nil;
         struct gt_rec gt_rec[GT_MAX];
-        int gt_n = 0;
+        int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
             MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
@@ -3081,6 +3404,8 @@ static NTSTATUS submit(void *p)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
+        int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
+        int sw_chain = 0; // VICTORY_METAL_SPLIT_FNV: the place of the next compute encoder in a chain, 0 in none
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
         // on the same UAV without an intervening UAV barrier.
@@ -3105,6 +3430,7 @@ static NTSTATUS submit(void *p)
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+            atomic_fetch_add(&enc_cause[compute_cause], 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -3112,15 +3438,27 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
-                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->cause = (uint32_t)compute_cause; \
             } else { \
-                gt_cur = NULL; \
+                gt_cur = NULL; if (gt_sb) gt_untimed++; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
-            [compute waitForFence:fence]; }
-#define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
-            [blit waitForFence:fence]; }
+            [compute waitForFence:fence]; } \
+        compute_cause = ENC_TITLE;
+#define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; \
+            if (gt_sb && gt_n < GT_MAX) { \
+                MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
+                bpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
+                bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
+                bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
+                blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; \
+            } else { \
+                gt_cur = NULL; if (gt_sb) gt_untimed++; \
+                blit = [commands blitCommandEncoder]; \
+            } \
+            [blit waitForFence:fence]; } \
+        if (gt_cur && gt_cur->kind == 2) gt_cur->calls++;
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
@@ -3160,6 +3498,8 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        struct gq_job *gq = NULL; // VICTORY_METAL_SPLIT_FNV: indirect dispatches whose groups are read back
+        int gq_n = 0, gq_cap = 0;
         int32_t *merge_role = NULL; // per indirect: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
         struct merge_run *merge_runs = NULL;
         u64 merge_runs_n = 0, merge_runs_cap = 0;
@@ -3236,6 +3576,22 @@ static NTSTATUS submit(void *p)
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
+            if (gt_cur && gt_cur->kind == 1 && render) {
+                // A draw command's kind, before it runs: indirect draws by kind (0 and 1 vertex, 3 mesh, 4 and 5
+                // the geometry emulation; a merged run's head draws mesh, the draws after it nothing).
+                int dk = DK_NONE;
+                if (kind == K_DRAW || kind == K_DRAW_INDEXED) dk = DK_VERTEX;
+                else if (kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY) dk = DK_MESH;
+                else if (kind == K_INDIRECT && len == 17 && o[0] != 2 && o[4]) {
+                    int32_t role = merge_role && indirect_seen < indirect ? merge_role[indirect_seen] : 0;
+                    dk = role < 0 ? DK_NONE : role > 0 || o[0] >= 3 ? DK_MESH_INDIRECT : DK_VERTEX_INDIRECT;
+                }
+                if (dk != DK_NONE) {
+                    if (gt_cur->first == DK_NONE) gt_cur->first = (uint32_t)dk;
+                    if (dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT) gt_cur->vtx = 1;
+                    else if (!gt_cur->vtx) gt_cur->mesh_first++;
+                }
+            }
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -3304,12 +3660,55 @@ static NTSTATUS submit(void *p)
                             // processor waits on the MTLFence before reading clamped args
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
                             // buffer reads, not indirect dispatch fetches).
-                            END_COMPUTE
-                            COMPUTE
+                            // VICTORY_METAL_CLAMP_NO_SPLIT=1 keeps the encoder and puts a buffer
+                            // memory barrier there instead, a probe of whether the barrier orders
+                            // the fetch too (metal::tests' clamped_indirect_dispatches_read_this_
+                            // submits_records); the clamp's bindings are dropped from the cache.
+                            static int no_split = -1;
+                            if (no_split < 0) { const char *e = getenv("VICTORY_METAL_CLAMP_NO_SPLIT"); no_split = e && strcmp(e, "0") != 0; }
+                            if (no_split) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                RESET_COMPUTE_CACHE();
+                            } else {
+                                // In a chain, an encoder holding only this clamp is a place of its own.
+                                if (sw_chain && gt_cur && gt_cur->kind == 0 && !gt_cur->calls && !gt_cur->ind && !gt_cur->chain) {
+                                    gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 2;
+                                    sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0;
+                                }
+                                END_COMPUTE
+                                compute_cause = ENC_INDIRECT_SPLIT;
+                                COMPUTE
+                            }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
+                    // VICTORY_METAL_SPLIT_FNV: as for a dispatch (K_DISPATCH); ending the encoder here also orders
+                    // the clamp before the indirect fetch, as the split does.
+                    if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && split_pipe(o[8])) {
+                        if (gt_cur->calls || gt_cur->ind) {
+                            gt_cur->chain = 1; gt_cur->how = 3;
+                            END_COMPUTE
+                            COMPUTE
+                            sw_chain = 2;
+                        } else sw_chain = 1;
+                    }
+                    if (gt_cur && gt_cur->kind == 0) {
+                        if (!gt_cur->ipipe) gt_cur->ipipe = o[8];
+                        if (sw_chain && !gt_cur->chain && !gt_cur->calls && !gt_cur->ind) {
+                            gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 1; gt_cur->pipe = o[8];
+                            gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
+                        }
+                        gt_cur->ind += (uint32_t)records;
+                        if (split_n && scratch) {
+                            if (gq_n == gq_cap) {
+                                int cap = gq_cap ? 2 * gq_cap : 64;
+                                struct gq_job *more = realloc(gq, (size_t)cap * sizeof *gq);
+                                if (more) { gq = more; gq_cap = cap; }
+                            }
+                            if (gq_n < gq_cap) gq[gq_n++] = (struct gq_job){ (int)(gt_cur - gt_rec), (uint32_t)records, off };
+                        }
+                    }
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -3327,6 +3726,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                     compute_dirty = 1;
+                    if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                     break;
                 }
                 if (!render) { ok = 0; break; }
@@ -3417,10 +3817,23 @@ static NTSTATUS submit(void *p)
                     }
                 }
                 COMPUTE
+                // VICTORY_METAL_SPLIT_FNV: a dispatch of a listed pipeline outside a chain starts one in an encoder
+                // of its own. An encoder already holding work (indirect dispatches, as every encoder after a
+                // clamp's split begins; or other dispatches) ends first, and that work is the chain's place 1.
+                if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && compute && split_pipe(o[0])) {
+                    if (gt_cur->calls || gt_cur->ind) {
+                        gt_cur->chain = 1; gt_cur->how = 3;
+                        END_COMPUTE
+                        COMPUTE
+                        sw_chain = 2;
+                    } else sw_chain = 1;
+                }
                 want_conc = 0;
+                if (gt_cur && gt_cur->kind == 0 && compute) gt_cur->groups += o[5] * o[6] * o[7];
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
+                    if (sw_chain) gt_cur->chain = (uint32_t)sw_chain;
                 }
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
@@ -3438,6 +3851,7 @@ static NTSTATUS submit(void *p)
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 1;
+                if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                 break;
             case K_BARRIER:
                 // Inside a compute encoder or a render pass, a memory barrier;
@@ -3477,6 +3891,7 @@ static NTSTATUS submit(void *p)
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
+                sw_chain = 0; // a render pass ends a VICTORY_METAL_SPLIT_FNV chain
                 if (len >= 53) {
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
@@ -3499,6 +3914,7 @@ static NTSTATUS submit(void *p)
                 END_RENDER
                 // VICTORY_MERGE_DRAWS: the pass's runs of indirect mesh draws to merge, their tables and jobs.
                 u64 merge_jobs_off = 0, merge_jobs = 0;
+                u64 prep_jobs = 0; // the pass's clamp, merge and rectangle jobs, for VICTORY_METAL_GPU_TIMES
                 if (merge_role && clamped_at && scratch && merge_runs_pipeline()) {
                     u64 run_k[MERGE_MAX_RUN];
                     const u64 *run_m[MERGE_MAX_RUN][4];
@@ -3506,6 +3922,7 @@ static NTSTATUS submit(void *p)
                     u64 run_n = 0;
                     const u64 *pend[4] = {NULL, NULL, NULL, NULL}; // K_MARGS since the last indirect draw
                     int args_only = 0;
+                    u64 breaker = 0; // the first command other than arguments since the last indirect draw
                     struct merge_job jobs_here[512];
                     u64 jobs_n = 0;
                     // Ends the run collected so far: two draws or more become a merged run.
@@ -3571,6 +3988,7 @@ static NTSTATUS submit(void *p)
                                     if (joins && !args_only) {
                                         joins = 0;
                                         atomic_fetch_add(&merge_n[MERGE_NOT_ARGS_ONLY], 1);
+                                        atomic_fetch_add(&merge_break[breaker < 32 ? breaker : 31], 1);
                                     } else if (joins && (!margs_alike(run_m[0][2], mm) || !margs_alike(run_m[0][1], pend[1]))) {
                                         joins = 0; atomic_fetch_add(&merge_n[MERGE_OUTSIDE], 1);
                                     } else if (joins && run_n >= MERGE_MAX_RUN) { joins = 0; atomic_fetch_add(&merge_n[MERGE_SPLIT], 1); }
@@ -3585,6 +4003,7 @@ static NTSTATUS submit(void *p)
                             for (int st = 0; st < 4; st++) pend[st] = NULL;
                             args_only = 1;
                         } else if (hk != K_ARGS) {
+                            if (args_only) breaker = hk;
                             args_only = 0;
                         }
                         i += l;
@@ -3654,6 +4073,7 @@ static NTSTATUS submit(void *p)
                             }
                             i += l;
                         }
+                        compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -3661,8 +4081,11 @@ static NTSTATUS submit(void *p)
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         RESET_COMPUTE_CACHE();
+                        prep_jobs += ji;
                     }
                     if (merge_jobs) {
+                        prep_jobs += merge_jobs;
+                        compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -3685,8 +4108,10 @@ static NTSTATUS submit(void *p)
                             i += l;
                         }
                         if (n_rects_pass > 0) {
+                            prep_jobs += n_rects_pass;
                             id<MTLComputePipelineState> ep = expand_rects_pipeline(0);
                             id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
+                            compute_cause = ENC_PASS_PREP;
                             COMPUTE
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
@@ -3810,8 +4235,17 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
+                    gt_cur->prep = (uint32_t)(prep_jobs < 0xffffffffull ? prep_jobs : 0xffffffffull);
+                    // Attachments loaded (load code 0, Load) and stored (store code 0, Store): 8 colours, depth, stencil.
+                    for (int q = 0; q < 10; q++) {
+                        const u64 *at = q < 8 ? o + 5 * q : q == 8 ? o + 40 : o + 44;
+                        if (!at[0]) continue;
+                        if ((at[2] & 0xff) % 3 == 0) gt_cur->loads++;
+                        if ((at[2] >> 8 & 0xff) % 2 == 0) gt_cur->stores++;
+                    }
                 } else {
                     gt_cur = NULL;
+                    if (gt_sb) gt_untimed++;
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
@@ -4015,11 +4449,16 @@ static NTSTATUS submit(void *p)
                 if (len != 6) { ok = 0; break; }
                 u64 mode = o[0], w = o[3], h = o[4];
                 if (!o[1] || !o[2] || !w || !h) break;
+                if (mode < 6) {
+                    atomic_fetch_add(&sync_depth_n[mode], 1);
+                    atomic_fetch_add(&sync_depth_bytes, w * h * (mode <= 1 ? 2 : mode <= 3 ? 4 : 1));
+                }
                 if (mode == 1 || mode == 3 || mode == 5) {
                     // Depth/stencil -> color uint twin: compute read of depth/stencil is valid on Metal.
                     u64 pidx = mode == 1 ? 1 : (mode == 3 ? 2 : 3);
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
+                    compute_cause = ENC_DEPTH_SYNC;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [compute setComputePipelineState:sp];
@@ -4053,6 +4492,7 @@ static NTSTATUS submit(void *p)
                         id<MTLBuffer> scratch = sp ? sync_depth_scratch_buf(bytes) : nil;
                         if (!scratch) break;
                         uint32_t stride = (uint32_t)(bpr / 4);
+                        compute_cause = ENC_DEPTH_SYNC;
                         COMPUTE
                         if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:sp];
@@ -4093,6 +4533,7 @@ static NTSTATUS submit(void *p)
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
+                compute_cause = ENC_CLEAR_UAV;
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:ap];
@@ -4126,6 +4567,7 @@ static NTSTATUS submit(void *p)
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
+                    compute_cause = ENC_CLEAR_UAV;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     [compute setComputePipelineState:cp];
@@ -4138,6 +4580,7 @@ static NTSTATUS submit(void *p)
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
+                    compute_cause = ENC_CLEAR_UAV;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
@@ -4172,6 +4615,25 @@ static NTSTATUS submit(void *p)
         END_COMPUTE
         END_BLIT
         END_RENDER
+        // VICTORY_METAL_SPLIT_FNV: the clamped arguments of this command buffer's indirect dispatches, copied
+        // after all of its work for the completed handler to count their thread groups.
+        id<MTLBuffer> gq_buf = nil;
+        if (ok && gq_n && gt_sb) {
+            u64 bytes = 0;
+            for (int q = 0; q < gq_n; q++) bytes += 20ull * gq[q].records;
+            gq_buf = bytes ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+            if (gq_buf) {
+                id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+                [copy waitForFence:fence];
+                u64 to = 0;
+                for (int q = 0; q < gq_n; q++) {
+                    [copy copyFromBuffer:scratch sourceOffset:gq[q].off toBuffer:gq_buf destinationOffset:to size:20ull * gq[q].records];
+                    to += 20ull * gq[q].records;
+                }
+                [copy endEncoding];
+            }
+        }
+        if (!gq_buf) { free(gq); gq = NULL; gq_n = 0; }
         free(clamped_at);
         free(merge_role);
         free(merge_runs);
@@ -4184,6 +4646,7 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
+            free(gq);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -4211,7 +4674,7 @@ static NTSTATUS submit(void *p)
         [commands encodeSignalEvent:event value:serial];
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
-        int gt_count = gt_n;
+        int gt_count = gt_n, gt_missed = gt_untimed;
         double tl_commit = tl_on() ? tl_now() : 0;
         unsigned tl_nec = 0, tl_nd = 0, tl_ner = 0, tl_ndraw = 0;
         for (int q = 0; tl_commit > 0 && gt_copy && q < gt_count; q++) {
@@ -4222,8 +4685,19 @@ static NTSTATUS submit(void *p)
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
+            if (gt_copy && gq && done.status == MTLCommandBufferStatusCompleted) {
+                // Each record's thread groups (x, y, z first in its 20 bytes), to its encoder's.
+                const uint8_t *g = gq_buf.contents;
+                for (int q = 0; q < gq_n; q++) {
+                    for (uint32_t r = 0; r < gq[q].records; r++, g += 20) {
+                        const uint32_t *xyz = (const uint32_t *)(const void *)g;
+                        if (gq[q].rec >= 0 && gq[q].rec < gt_count) gt_copy[gq[q].rec].groups += (u64)xyz[0] * xyz[1] * xyz[2];
+                    }
+                }
+            }
+            free(gq);
             if (gt_copy) {
-                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
+                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed);
                 free(gt_copy);
             }
             if (done.status == MTLCommandBufferStatusError && error_word) {
@@ -4241,18 +4715,7 @@ static NTSTATUS submit(void *p)
                 else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("VICTORY_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
-                os_unfair_lock_lock(&gap_lock);
-                double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
-                if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
-                os_unfair_lock_unlock(&gap_lock);
-                atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-                atomic_fetch_add(&gap_cbs, 1);
-                if (gap > 0 && gap < 1.0) {
-                    atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
-                    if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
-                }
-            }
+            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -4647,9 +5110,13 @@ static void ct_note(int i, u64 ns)
     u64 now = now_ns(), last = atomic_load(&ct_last);
     if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
-    char line[1024]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
+    // Room for every part below (about 1,400 bytes in all): a part that did not fit would leave `n` past the end.
+    char line[2048]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
+    u64 submit_ns = 0, presents = 0;
     for (int k = 0; k < CT_N; k++) {
         u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
+        if (k == 7) submit_ns = t;
+        if (k == 3) presents = c;
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
         else if (c && k == 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " (wait %llu ms/%llu)", t / 1000000, c);
     }
@@ -4664,13 +5131,28 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));
+    n += snprintf(line + n, sizeof line - n, " | compute encoders by cause: title %llu pass prep %llu indirect split %llu depth sync %llu clear uav %llu",
+                  atomic_exchange(&enc_cause[ENC_TITLE], 0), atomic_exchange(&enc_cause[ENC_PASS_PREP], 0),
+                  atomic_exchange(&enc_cause[ENC_INDIRECT_SPLIT], 0), atomic_exchange(&enc_cause[ENC_DEPTH_SYNC], 0),
+                  atomic_exchange(&enc_cause[ENC_CLEAR_UAV], 0));
+    n += snprintf(line + n, sizeof line - n, " | depth twin syncs u16->d %llu d->u16 %llu u32->d %llu d->u32 %llu u8->s %llu s->u8 %llu (%llu MB)",
+                  atomic_exchange(&sync_depth_n[0], 0), atomic_exchange(&sync_depth_n[1], 0), atomic_exchange(&sync_depth_n[2], 0),
+                  atomic_exchange(&sync_depth_n[3], 0), atomic_exchange(&sync_depth_n[4], 0), atomic_exchange(&sync_depth_n[5], 0),
+                  atomic_exchange(&sync_depth_bytes, 0) >> 20);
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0));
+    u64 idle_ns = atomic_exchange(&gap_idle_ns, 0), commit_ns = atomic_exchange(&res_commit_ns, 0);
+    u64 pgpu_ns = atomic_exchange(&present_gpu_ns, 0);
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
-                  atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
+                  atomic_exchange(&gap_busy_ns, 0) / 1000000, idle_ns / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
     n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms)",
-                  atomic_exchange(&res_commits, 0), atomic_exchange(&res_commit_ns, 0) / 1000000);
+                  atomic_exchange(&res_commits, 0), commit_ns / 1000000);
+    // Per presented frame, to set beside the frame summary's frame_ms and gpu_ms (whose gpu_ms leaves out the present):
+    // frame_ms ~ gpu_ms + present gpu + gpu idle; submit is encoding and committing (with the wait for submit_lock).
+    if (presents)
+        n += snprintf(line + n, sizeof line - n, " | per frame (%llu presents): present gpu %.2f ms gpu idle %.2f ms submit %.2f ms residency commit %.2f ms",
+                      presents, pgpu_ns / 1e6 / presents, idle_ns / 1e6 / presents, submit_ns / 1e6 / presents, commit_ns / 1e6 / presents);
     fprintf(stderr, "%s\n", line);
 }
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { if (!ct_on()) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); ct_note(i, now_ns() - t); return r; }

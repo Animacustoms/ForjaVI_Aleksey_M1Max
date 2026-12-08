@@ -301,7 +301,9 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {
     if metal::on() && serial != 0 {
+        let started = std::time::Instant::now();
         metal::memory::wait_for_serial(serial);
+        metal::waits::add(metal::waits::Wait::Xmem, started.elapsed());
     }
 }
 // mac: stage 2's counts (`notes/alias-physical-design.md`, I0).
