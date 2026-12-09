@@ -1,4 +1,4 @@
-# ZverDVD_M1_Max = ForjaVI — Apple M1 Max Fork (32 GB)
+# ZverDVD_M1_Max 
 
 > **Evening of December 8 Update:** The new optimizations, `18+ FPS` T0 milestone, and **1080p + High Textures** breakthroughs described below are currently undergoing final polish and **have not been pushed to a release yet** — expect the code update and release around the **morning of December 9**.
 
