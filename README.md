@@ -1,7 +1,10 @@
-# ForjaVI — Apple M1 Max Fork (32 GB)
+# ZverDVD_M1_Max = ForjaVI — Apple M1 Max Fork (32 GB)
+
+> **Evening December 8 Update **
+Huge-huge success. Switched to high-texture and 1080p picture with saving 95% of performance. 
+Hope to push update to repo closer to morning. 
 
 > **December 8 Update **
->
 > So, folks, a quick late-night update for December 8.
 > Compared to the original ForjaVI, we've managed to gain practically 100%+ FPS on the M1 Max. The rough average FPS is now around 16, with frame times around 60 ms in the open world, and roughly 14 during chases, shootouts, and so on.
 > *(Short update: current rough average will be lower, I decided not to merge some things after new tests.)*
