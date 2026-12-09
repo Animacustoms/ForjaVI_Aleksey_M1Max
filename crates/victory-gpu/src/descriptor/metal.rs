@@ -203,8 +203,10 @@ impl MetalHeap {
             // The null views shaders read where a slot holds no buffer view:
             // null raw views with a stand-in for typed accesses (a texture
             // buffer id 0 faults the GPU).
-            let null = Entry { gpu: 0, view: stand_in(0).unwrap_or(0), metadata: 0 };
-            for i in [victory_shader::emit::NULL_BUFFER_VIEW - 1, victory_shader::emit::NULL_BUFFER_VIEW] {
+            // (mac: with `pages::null_guard` over memory of ours, the
+            // unordered one's scratch: address 0 faults without bounds checks.)
+            for (i, unordered) in [(victory_shader::emit::NULL_BUFFER_VIEW - 1, true), (victory_shader::emit::NULL_BUFFER_VIEW, false)] {
+                let null = Entry { gpu: pages::null_gpu(unordered), view: stand_in(0).unwrap_or(0), metadata: 0 };
                 if (i as usize) < entries_count {
                     // SAFETY: inside the entries.
                     unsafe { entries.add(i as usize).write(null) };
@@ -392,6 +394,10 @@ impl MetalHeap {
     /// hoisting `BUILDING.read()`, `WrapCacheGuard`, per-stripe locks, `VIEWS.read()`,
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
+        // mac: the changed slots by what they become, and their writing's time
+        // (`crate::metal::upload_stats`, log only).
+        use crate::metal::upload_stats::{self as stats, C as Stat};
+        let mut cleared = 0u64;
         let mut changed = Vec::new();
         for &(first, last) in ranges {
             let end = last.min(self.count);
@@ -404,13 +410,19 @@ impl MetalHeap {
                 if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
                     continue;
                 }
+                cleared += u64::from(tag != VIEW_TAG || key == 0);
                 changed.push((idx, handle));
             }
         }
         if changed.is_empty() {
             return;
         }
+        stats::add(Stat::Changed, changed.len() as u64);
+        stats::add(Stat::Cleared, cleared);
+        stats::add(Stat::Written, changed.len() as u64 - cleared);
+        let writing = std::time::Instant::now();
         self.sync_changed(&changed);
+        stats::since(Stat::ChangedNs, writing);
     }
 
     fn sync_changed(&self, changed: &[(u32, u64)]) {
@@ -797,6 +809,41 @@ pub(crate) fn own() -> Option<&'static MetalHeap> {
 /// Live heap twins by pinned `Arc::as_ptr` address (`Weak` so upgrading is
 /// memory-safe and a moved stack value can never be registered).
 static LIVE: Mutex<Option<HashMap<usize, Weak<MetalHeap>>>> = Mutex::new(None);
+
+/// mac (`VICTORY_METAL_RT_LAZY_USAGE`, `crate::metal::texture::repoint_promoted`):
+/// every title slot of every live view heap that names one of `ids`' old
+/// texture ids (a promoted texture's own and its views') names the new one
+/// instead; the slots rewritten. Each slot is looked at under its stripe
+/// lock, which a slot's writer holds from looking its texture up until its
+/// entry is written: a writer that found the old texture before the
+/// promotion has written it by then, and one after it finds the new one.
+/// Only the view word changes (one atomic store): a shader reading the
+/// entry meanwhile reads the old id or the new one, never a torn entry.
+pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flat_map(|m| m.values()).filter_map(Weak::upgrade).collect()
+    };
+    let mut rewritten = 0;
+    for heap in heaps.iter().filter(|h| !h.sampler) {
+        let count = heap.count as usize;
+        let mut first = 0;
+        while first < count {
+            let end = (first + 256).min(count);
+            let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            for idx in first..end {
+                // SAFETY: inside the entries; `Entry` is three `u64`s, 8-byte aligned.
+                let words = unsafe { &*(heap.entries.add(idx).cast::<[AtomicU64; 3]>()) };
+                if let Some(&new) = ids.get(&words[1].load(Ordering::Acquire)) {
+                    words[1].store(new, Ordering::Release);
+                    rewritten += 1;
+                }
+            }
+            first = end;
+        }
+    }
+    rewritten
+}
 /// Sharded by wrap instance id: the `(twin, chunk)` 1,024-slot chunks that
 /// contain slots made from that wrap (`forget_uses` scans each chunk's
 /// `slot_wraps` under `BUILDING.write()`).
@@ -844,7 +891,7 @@ fn forget_uses(wrap_id: u64) {
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
                 // SAFETY: inside its entries.
-                unsafe { write_entry(h.entries.add(slot), Entry { view, ..Entry::default() }) };
+                unsafe { write_entry(h.entries.add(slot), Entry { gpu: pages::null_gpu(false), view, metadata: 0 }) };
                 added.push(slot as u32);
             }
         }
@@ -1061,7 +1108,10 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
 fn unwritten(sampler: bool) -> Entry {
     static ENTRIES: std::sync::OnceLock<[Entry; 2]> = std::sync::OnceLock::new();
     let e = ENTRIES.get_or_init(|| {
-        let view = Entry { gpu: 0, view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
+        // (mac: what kind of view a shader takes it for is not known, so
+        // with `pages::null_guard` it is the zeros, which a write through it
+        // as an unordered buffer view would change for every reader.)
+        let view = Entry { gpu: pages::null_gpu(false), view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
         // D3D12_SAMPLER_DESC: linear, clamp, no bias, anisotropy 1, never,
         // border 0, LOD 0 to max.
         let sampler = sampler_entry([0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()]);
@@ -1079,7 +1129,7 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
     let (dxgi, dimension) = desc.map_or((0, 4), |d| (d[0], d[1]));
     // A buffer: no range, and a texture buffer for typed accesses.
     if dimension == 1 {
-        return Entry { view: stand_in(dxgi).unwrap_or(0), ..Entry::default() };
+        return Entry { gpu: pages::null_gpu(unordered), view: stand_in(dxgi).unwrap_or(0), metadata: 0 };
     }
     // Metal texture types by D3D12 view dimension, as `texture_entry`, but
     // 1D as 2D: the title fills empty slots with null 1D views its shaders
@@ -1097,7 +1147,7 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
         10 => 6,
         _ => 2,
     };
-    Entry { view: null_texture(kind, dxgi, unordered).unwrap_or(0), ..Entry::default() }
+    Entry { gpu: pages::null_gpu(unordered), view: null_texture(kind, dxgi, unordered).unwrap_or(0), metadata: 0 }
 }
 
 /// A 1×1 texture of Metal type `kind` over zeros of ours, of DXGI format
@@ -1203,10 +1253,19 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
     // memory's texture in that format.
-    let t = match desc.map(|d| d[0]) {
+    let mut t = match desc.map(|d| d[0]) {
         Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi)?,
         _ => crate::metal::texture::texture(resource)?,
     };
+    // mac: an unordered view of a render target made without shader write
+    // promotes it first (`VICTORY_METAL_RT_LAZY_USAGE`); the entry names the
+    // promoted texture.
+    if unordered {
+        crate::metal::texture::note_unordered(&t);
+        if let Some(n) = t.promoted() {
+            t = n;
+        }
+    }
     if !t.target {
         meta.texture = Some(t.clone());
     }
@@ -1215,7 +1274,6 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     }
     let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
     if unordered {
-        crate::metal::texture::note_unordered(&t);
         if crate::texback::wanted(resource) {
             meta.texback = Some(resource as usize);
         }
@@ -1411,7 +1469,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             if at + offset != 0 {
                 meta.missed_va = at + offset;
             }
-            Entry::default()
+            Entry { gpu: pages::null_gpu(unordered), ..Entry::default() }
         }
     };
     // What the slot takes when its wrap goes: a stand-in, typed or not.
@@ -1707,7 +1765,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
             if address != 0 {
                 meta.missed_va = address;
             }
-            Entry { gpu: 0, view, metadata: 0 }
+            Entry { gpu: pages::null_gpu(false), view, metadata: 0 }
         }
     }
 }

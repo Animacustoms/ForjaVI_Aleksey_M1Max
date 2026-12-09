@@ -492,6 +492,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the walk's skips kept as group branches
+    // (`VICTORY_HALVES_GROUP_SKIP=1`); off, it adds nothing.
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And buffer loads of the code's table (`VICTORY_CODE_TABLE_LOADS=1`);
     // off, nothing.
     let key = if options.code_table_loads {
@@ -508,6 +518,24 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"cross page reads");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And title-memory accesses without miss marks, with shared lookups,
+    // with guarded misses (`VICTORY_MEMORY_FAST`); off, nothing.
+    let key = if options.memory_quiet || options.memory_reuse || options.memory_guard {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        if options.memory_quiet {
+            h.update(b"memory quiet");
+        }
+        if options.memory_reuse {
+            h.update(b"memory reuse");
+        }
+        if options.memory_guard {
+            h.update(b"memory guard");
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -718,8 +746,13 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `VICTORY_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        // mac: `VICTORY_MEMORY_FAST`.
+        memory_quiet: crate::mac_switches::memory_fast()[0],
+        memory_reuse: crate::mac_switches::memory_fast()[1],
+        memory_guard: crate::mac_switches::memory_fast()[2],
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -1322,6 +1355,16 @@ mod tests {
         assert_eq!(translation_build(on), translation_build(victory_shader::emit::Options { halves_whole_wave_no_lds: false, ..on }));
     }
 
+    /// `VICTORY_HALVES_GROUP_SKIP` changes translations, so the cache keys
+    /// on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_halves_group_skip() {
+        let off = victory_shader::emit::Options { halves_whole_wave: true, ..Default::default() };
+        let on = victory_shader::emit::Options { halves_group_skip: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_group_skip: false, ..off }));
+    }
+
     /// The form for dispatches counted in threads (`Options::thread_counts`)
     /// is another translation, so the cache keys on it; off, nothing changes.
     #[test]
@@ -1350,6 +1393,23 @@ mod tests {
         let on = victory_shader::emit::Options { cross_page_reads: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { cross_page_reads: false, ..off }));
+    }
+
+    /// mac: each part of `VICTORY_MEMORY_FAST` changes the translation, so the
+    /// cache keys on each; off, nothing changes.
+    #[test]
+    fn the_cache_keys_on_the_memory_fast_parts() {
+        let off = victory_shader::emit::Options::default();
+        let quiet = victory_shader::emit::Options { memory_quiet: true, ..off };
+        let reuse = victory_shader::emit::Options { memory_reuse: true, ..quiet };
+        let guard = victory_shader::emit::Options { memory_guard: true, ..off };
+        let all = victory_shader::emit::Options { memory_guard: true, ..reuse };
+        let keys = [off, quiet, reuse, guard, all].map(translation_build);
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     /// The frame time in place of a constant dword

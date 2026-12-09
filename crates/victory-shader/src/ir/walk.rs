@@ -186,6 +186,20 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
 /// those skips; `None` if there is none, or the control flow that is left
 /// would need blocks copied.
 pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>)> {
+    walked_with(p, wanted, false)
+}
+
+/// [`walked`], or with `keep` (mac, `emit::Options::halves_group_skip`):
+/// the same skips found and checked, but each branch kept where it is, so
+/// that the caller can lower it as one the whole thread group takes
+/// together (`emit::walk`, "Group skips"): the program is then `p` with
+/// its values named anew, and each [`Skip`]'s `exec` is the EXEC its kept
+/// branch tests.
+pub(crate) fn walked_with(
+    p: &Program,
+    wanted: &[bool],
+    keep: bool,
+) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
@@ -194,7 +208,9 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
-            blocks[b].exit = Exit::Jump(next);
+            if !keep {
+                blocks[b].exit = Exit::Jump(next);
+            }
             left.push((b, inside, join));
         }
     }
@@ -226,7 +242,12 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
     q.thread_counts = p.thread_counts;
     let mut tested = Vec::new();
     for &(b, ..) in &left {
-        tested.push(q.blocks[b].insts.pop()?.read(Reg::S(EXEC))?);
+        let branch = if keep {
+            q.blocks[b].insts.last()?.clone()
+        } else {
+            q.blocks[b].insts.pop()?
+        };
+        tested.push(branch.read(Reg::S(EXEC))?);
     }
     let order = reverse_postorder(&q.blocks);
     let (live_in, _) = liveness(&q.blocks, &order);

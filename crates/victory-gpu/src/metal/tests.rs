@@ -879,6 +879,129 @@ fn render_target_usage_costs() {
     m.release(pipeline.handle);
 }
 
+/// `Metal::promote` (`promote_texture`): every level and slice of the old
+/// texture lands in the new one (a 2D array, a cube's six faces, a 3D
+/// texture's depth at each level), and a stream recorded before the
+/// promotion and submitted after it writes the new texture where it names
+/// the old one or a view of it. Textures of different shapes are refused.
+#[test]
+fn a_promoted_texture_keeps_its_texels_and_takes_over_its_handles() {
+    let Some(m) = bridge("a_promoted_texture_keeps_its_texels_and_takes_over_its_handles") else { return };
+    const RGBA8: u64 = 70;
+    const PRIVATE: u64 = 2;
+    const STRIDE: u64 = 0x8000;
+    let up = Memory::new(1 << 20);
+    let down = Memory::new(1 << 20);
+    let up_w = m.wrap(up.at, up.len).expect("wrap");
+    let down_w = m.wrap(down.at, down.len).expect("wrap");
+    // (MTLTextureType, width, height, depth, array length, levels, slices to copy)
+    for (kind, width, height, depth, layers, levels, slices) in
+        [(3u64, 64u32, 32u32, 1u32, 3u32, 3u32, 3u32), (5, 32, 32, 1, 1, 2, 6), (7, 32, 16, 8, 1, 3, 1)]
+    {
+        let make = |usage: u64| {
+            m.texture(TextureArgs {
+                kind,
+                format: RGBA8,
+                width: u64::from(width),
+                height: u64::from(height),
+                depth: u64::from(depth),
+                layers: u64::from(layers),
+                levels: u64::from(levels),
+                usage,
+                storage: PRIVATE,
+                ..Default::default()
+            })
+            .expect("texture")
+        };
+        let (old, new) = (make(1 | 4), make(1 | 2 | 4 | 0x10));
+        let size = |level: u32| {
+            let d = if kind == 7 { (depth >> level).max(1) } else { 1 };
+            [(width >> level).max(1), (height >> level).max(1), d]
+        };
+        let mut subresources = Vec::new();
+        for level in 0..levels {
+            for slice in 0..slices {
+                subresources.push((level, slice));
+            }
+        }
+        let mut s = Stream::default();
+        for (i, &(level, slice)) in subresources.iter().enumerate() {
+            let [w, h, d] = size(level);
+            let bytes = (w * h * d * 4) as usize;
+            let at = i * STRIDE as usize;
+            up.bytes()[at..at + bytes].fill(1 + (level * 16 + slice) as u8);
+            s.upload(up_w.handle, i as u64 * STRIDE, u64::from(w) * 4, u64::from(w * h) * 4, old.handle, level, slice, [0; 3], [w, h, d]);
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        // A view of level 1, slice 1 of the 2D array, and the same of the new texture.
+        let views = (kind == 3).then(|| {
+            let view = |texture: Handle| {
+                m.texture_view(ViewArgs { texture, format: RGBA8, kind: 2, level: 1, levels: 1, slice: 1, slices: 1, ..Default::default() })
+                    .expect("view")
+            };
+            (view(old.handle), view(new.handle))
+        });
+        // Recorded before the promotion, submitted after it: writes through the old handles.
+        let late = 0x7_0000u64;
+        up.bytes()[late as usize..late as usize + 0x2000].fill(0xee);
+        let mut before = Stream::default();
+        match views {
+            Some((ov, _)) => before.upload(up_w.handle, late, 32 * 4, 32 * 16 * 4, ov.handle, 0, 0, [0; 3], [32, 16, 1]),
+            None => before.upload(up_w.handle, late, 4, 4, old.handle, 0, 0, [0; 3], [1, 1, 1]),
+        }
+        let mut pairs = vec![[old.handle, new.handle]];
+        if let Some((ov, nv)) = views {
+            pairs.push([ov.handle, nv.handle]);
+        }
+        let promoted = m.promote(old.handle, new.handle, &pairs).expect("promote");
+        assert!(m.wait(promoted, Duration::from_secs(5)) >= promoted, "the GPU did not finish the copy");
+        let serial = m.submit(&mut before).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        let mut s = Stream::default();
+        for (i, &(level, slice)) in subresources.iter().enumerate() {
+            let [w, h, d] = size(level);
+            s.download(new.handle, level, slice, [0; 3], [w, h, d], down_w.handle, i as u64 * STRIDE, u64::from(w) * 4, u64::from(w * h) * 4);
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        for (i, &(level, slice)) in subresources.iter().enumerate() {
+            let [w, h, d] = size(level);
+            let at = i * STRIDE as usize;
+            let got = &down.bytes()[at..at + (w * h * d * 4) as usize];
+            let want = 1 + (level * 16 + slice) as u8;
+            let late_here = match views {
+                Some(_) => (level, slice) == (1, 1),
+                None => (level, slice) == (0, 0),
+            };
+            if late_here {
+                assert_eq!(got[0], 0xee, "kind {kind}: the late write through the old handle missed the new texture");
+                if views.is_some() {
+                    assert!(got.iter().all(|&b| b == 0xee), "kind {kind}: the late write is partial");
+                }
+                assert!(got[4..].iter().all(|&b| b == want) || views.is_some(), "kind {kind}: level {level} slice {slice}");
+            } else {
+                assert!(got.iter().all(|&b| b == want), "kind {kind}: level {level} slice {slice} was not copied: {:x?}", &got[..8]);
+            }
+        }
+        if let Some((ov, nv)) = views {
+            m.release(ov.handle);
+            m.release(nv.handle);
+        }
+        m.release(old.handle);
+        m.release(new.handle);
+    }
+    // Shapes that differ are refused, and nothing is remapped.
+    let a = m.texture(TextureArgs { kind: 2, format: RGBA8, width: 16, height: 16, usage: 1 | 4, storage: PRIVATE, ..Default::default() }).expect("texture");
+    let b = m.texture(TextureArgs { kind: 2, format: RGBA8, width: 32, height: 16, usage: 1 | 2 | 4, storage: PRIVATE, ..Default::default() }).expect("texture");
+    assert!(m.promote(a.handle, b.handle, &[[a.handle, b.handle]]).is_err(), "textures of two shapes were promoted");
+    m.release(a.handle);
+    m.release(b.handle);
+    m.release(up_w.handle);
+    m.release(down_w.handle);
+}
+
 /// Indirect draws, clamped before their render pass: records of
 /// draw-test.hlsl's triangle blended additively, so the target shows how
 /// many ran: 2 of 4 by their count, then 3 indexed ones of 4.

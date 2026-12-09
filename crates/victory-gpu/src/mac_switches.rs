@@ -210,6 +210,25 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// mac (`VICTORY_GPU=metal`, `crate::metal::rt_usage`): single-sample
+/// colour render targets of resources without unordered access are made
+/// without `MTLTextureUsageShaderWrite` and `MTLTextureUsagePixelFormatView`,
+/// so Apple GPUs compress them losslessly, and promoted (copied into one
+/// made with both) at the first use that needs either. Only with
+/// `VICTORY_METAL_RT_LAZY_USAGE=1`, until measured.
+pub(crate) fn rt_lazy_usage() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_RT_LAZY_USAGE").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_RT_LAZY_USAGE=1: single-sample colour render targets are made without shader write and pixel format views (lossless compression on Apple GPUs) and promoted to a copy with both at the first use that needs either"
+            );
+        }
+        on
+    })
+}
+
 /// `VICTORY_LEGACY_MUL=plain` (a measurement, off by default): legacy
 /// multiplies are translated as plain products, without the zero tests
 /// (`victory_shader::emit::Options::plain_legacy_mul`). Not exact: zero
@@ -343,6 +362,28 @@ pub(crate) fn whole_wave() -> bool {
         if on {
             tracing::info!(
                 "VICTORY_HALVES_WHOLE_WAVE=1: the halves' walk opens regions with whole-wave code, and first-lane reads under a narrowed EXEC are handed over, where that is exact"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a skip the halves' walk would leave out is kept as a branch the
+/// whole thread group takes together (`victory_shader::emit::Options::
+/// halves_group_skip`; `emit::walk`, "Group skips"): only with
+/// `VICTORY_HALVES_GROUP_SKIP=1`, and only where `VICTORY_HALVES_WALK=1`
+/// opens skips. A group with no thread in the EXEC such a branch tests goes
+/// round its region instead of walking it: the ray chain's
+/// `922e1d0ee1e19a85` and `be6ce5d849d51127` walk 18 and 19 regions under
+/// `VICTORY_HALVES_WHOLE_WAVE=1`. Exact where it applies (the walked
+/// form's values); a program it does not apply to is walked as before.
+pub(crate) fn group_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_HALVES_GROUP_SKIP").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_HALVES_GROUP_SKIP=1: skips the halves' walk opens are kept as branches the whole thread group takes together"
             );
         }
         on
@@ -683,6 +724,67 @@ pub(crate) fn code_table_loads() -> bool {
         }
         on
     })
+}
+
+/// `VICTORY_MEMORY_FAST`: what title-memory accesses leave out or share on
+/// the Mac (`victory_shader::emit::Options::memory_quiet`, `memory_reuse`,
+/// `memory_guard`), as `[quiet, reuse, guard]`. A list of `quiet` (no marks
+/// for missed pages, which Metal's drain never reads: a program that only
+/// reads title memory then has no bitmap to write), `reuse` (a read made
+/// from the one before it takes its page-table entry where both lie in one
+/// page; needs and turns on `quiet`) and `guard` (a miss goes to byte 0 of
+/// the null pair's view, for `VICTORY_METAL_FAST_IR=1`); `1` or `all` is
+/// all three. Unset, empty or `0`: none, the translations as before. Each
+/// part gives its own shader cache entries.
+pub(crate) fn memory_fast() -> [bool; 3] {
+    static ON: OnceLock<[bool; 3]> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = memory_fast_rule(std::env::var("VICTORY_MEMORY_FAST").ok().as_deref());
+        if on != [false; 3] {
+            tracing::info!(
+                quiet = on[0],
+                reuse = on[1],
+                guard = on[2],
+                "VICTORY_MEMORY_FAST: title-memory accesses mark no miss (quiet), share page-table lookups (reuse), \
+                 take a miss at byte 0 of the null pair (guard)"
+            );
+        }
+        on
+    })
+}
+
+/// [`memory_fast`]'s rule for a value of the variable.
+fn memory_fast_rule(value: Option<&str>) -> [bool; 3] {
+    let mut on = [false; 3];
+    for part in value.unwrap_or("").split(',').map(str::trim) {
+        match part {
+            "1" | "all" => on = [true; 3],
+            "quiet" => on[0] = true,
+            "reuse" => on[..2].fill(true),
+            "guard" => on[2] = true,
+            "" | "0" => {}
+            other => tracing::warn!(part = other, "VICTORY_MEMORY_FAST: an unknown part (quiet, reuse, guard, all)"),
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+mod memory_fast_tests {
+    use super::memory_fast_rule as rule;
+
+    #[test]
+    fn the_parts_turn_on_what_they_name() {
+        assert_eq!(rule(None), [false; 3]);
+        assert_eq!(rule(Some("")), [false; 3]);
+        assert_eq!(rule(Some("0")), [false; 3]);
+        assert_eq!(rule(Some("1")), [true; 3]);
+        assert_eq!(rule(Some("all")), [true; 3]);
+        assert_eq!(rule(Some("quiet")), [true, false, false]);
+        assert_eq!(rule(Some("reuse")), [true, true, false], "reuse needs quiet");
+        assert_eq!(rule(Some("guard")), [false, false, true]);
+        assert_eq!(rule(Some("quiet, guard")), [true, false, true]);
+    }
 }
 
 /// Whether a read of title memory that crosses onto the next 64 KiB page

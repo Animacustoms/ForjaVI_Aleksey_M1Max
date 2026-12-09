@@ -143,3 +143,36 @@ fn writes_the_emitters_mesh_program_for_the_wine_test() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(std::path::Path::new(&dir).join("emitted_ms.dxil"), &ms.dxil).unwrap();
 }
+
+/// The converter takes the title-memory programs `Options::memory_quiet`,
+/// `Options::memory_reuse` and `Options::memory_guard` make (a second
+/// lookup in a block of its own, its entry's two dwords joined with the
+/// first one's in phis and the handle made from the joined heap index; an
+/// offset chosen by the miss), with the page table as a root SRV.
+#[test]
+fn the_converter_takes_the_shared_title_memory_lookups() {
+    use super::lower::Mac;
+    let quiet = Mac { memory_quiet: true, ..Default::default() };
+    for (what, mac) in [
+        ("quiet", quiet),
+        ("reuse", Mac { memory_reuse: true, ..quiet }),
+        ("guard", Mac { memory_guard: true, ..quiet }),
+        ("all", Mac { memory_reuse: true, memory_guard: true, ..quiet }),
+    ] {
+        let l = super::lower::tests::two_title_memory_reads(0x10, mac);
+        if !installed() {
+            return;
+        }
+        let mut params = root_params(&l);
+        params.push(RootParam {
+            kind: RootParam::SRV,
+            register: 0,
+            space: super::MEMORY_SPACE,
+            value: 2,
+            visibility: 0,
+        });
+        let made = msc::convert(&l.dxil, STAGE_COMPUTE, 0xc00, params.into_iter(), &[], &[], false)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(made.threads, Some([1, 1, 1]), "{what}");
+    }
+}

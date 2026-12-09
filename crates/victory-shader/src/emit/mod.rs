@@ -308,6 +308,8 @@ mod image_store_tests;
 mod lds_order_tests;
 #[cfg(test)]
 mod lds_rounds_tests;
+#[cfg(test)]
+mod group_skip_tests;
 mod lockstep;
 mod lower;
 #[cfg(test)]
@@ -921,6 +923,14 @@ pub struct Options {
     /// before it came (`VICTORY_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `notes/far-ray.md`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_walk`]: a skip the walk would leave out is
+    /// kept as a branch the whole thread group takes together: round the
+    /// region when no thread of the group is in the EXEC it tests, else
+    /// into it with every thread, as the walk has them (`walk`, "Group
+    /// skips"). The same program for every lane where the walked one is
+    /// exact; a group with no lane inside no longer walks the region. Mac
+    /// (`VICTORY_HALVES_GROUP_SKIP=1`); the shader cache keys on it.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`; from
@@ -938,6 +948,26 @@ pub struct Options {
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
     pub cross_page_reads: bool,
+    /// Title-memory accesses mark no missed page or region in the page
+    /// table's bitmap ("Title memory"): a read marks nothing (a program
+    /// that only reads title memory then has no [`HostShader::memory_writes`]),
+    /// a write only the pages it writes. For a host that makes no copies on
+    /// a miss (Metal: the bitmap's written pages are all it reads). The
+    /// shader cache keys on it. Mac.
+    pub memory_quiet: bool,
+    /// With [`Options::memory_quiet`]: a read of title memory whose address
+    /// is the one before it in its block plus offsets takes that read's
+    /// page-table entry where the two addresses lie in one 64 KiB page (a
+    /// compare of their page numbers), and makes its own two table loads
+    /// only in the lanes where they do not. The shader cache keys on it.
+    /// Mac.
+    pub memory_reuse: bool,
+    /// A title-memory access that misses goes to byte 0 of the null pair's
+    /// view, not to the address's low dword in it: on a host whose
+    /// converter checks no bounds the null pair names memory of the host's
+    /// (zeros to read, scratch to write) instead of faulting. The shader
+    /// cache keys on it. Mac.
+    pub memory_guard: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1617,6 +1647,9 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
+            memory_quiet: options.memory_quiet,
+            memory_reuse: options.memory_reuse && options.memory_quiet,
+            memory_guard: options.memory_guard,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

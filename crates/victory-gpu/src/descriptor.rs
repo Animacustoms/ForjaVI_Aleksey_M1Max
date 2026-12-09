@@ -385,6 +385,36 @@ pub(crate) fn exclusive_sync() -> ExclusiveSync {
     ExclusiveSync(guard)
 }
 
+/// mac: the slot ranges `ranges` (`[first, last)` each, ascending, `slots` slots in
+/// all) as at most `workers` runs of ranges with about as many slots each, a range
+/// cut where a share ends; no share under 1,024 slots. Each slot is in one share,
+/// and the shares and the ranges in them stay ascending.
+#[cfg(any(windows, test))]
+fn slot_shares(ranges: &[(u32, u32)], slots: u64, workers: usize) -> Vec<Vec<(u32, u32)>> {
+    const LEAST: u64 = 1024;
+    let shares = (slots / LEAST).clamp(1, workers.max(1) as u64);
+    let each = slots.div_ceil(shares).max(1);
+    let mut out: Vec<Vec<(u32, u32)>> = Vec::with_capacity(shares as usize);
+    let mut cur: Vec<(u32, u32)> = Vec::new();
+    let mut held = 0u64;
+    for &(mut first, last) in ranges {
+        while first < last {
+            let take = (each - held).min(u64::from(last - first)) as u32;
+            cur.push((first, first + take));
+            first += take;
+            held += u64::from(take);
+            if held == each {
+                out.push(std::mem::take(&mut cur));
+                held = 0;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 #[cfg(windows)]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
@@ -404,8 +434,15 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 let step = u64::from(step);
                 let told = reports::told(start, heap.desc.count);
                 if told == reports::Told::Use {
+                    // mac: the sync's parts, for the frame line's "metal heap sync split"
+                    // (`crate::metal::upload_stats`, log only).
+                    use crate::metal::upload_stats::{self as stats, C as Stat};
+                    let taking = std::time::Instant::now();
                     let reported = reports::take(start);
+                    stats::since(Stat::TakeNs, taking);
+                    stats::add(Stat::Takings, 1);
                     if !reported.is_empty() {
+                        let ranging = std::time::Instant::now();
                         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
                         let mut reg_end = 0u64;
                         let mut reg_ok = false;
@@ -430,16 +467,23 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                 cur = next;
                             }
                         }
-                        if slots_n >= 4096 && ranges.len() >= 4 {
+                        stats::since(Stat::RangesNs, ranging);
+                        stats::add(Stat::Told, slots_n);
+                        let syncing = std::time::Instant::now();
+                        // mac: shared out by slots, not by ranges: the title's tables are told as a few
+                        // long runs, and a share of ranges gave one worker most of the slots (or, with
+                        // fewer than four ranges, this thread all of them).
+                        let workers = rayon::current_num_threads().clamp(1, 6);
+                        let parts = if slots_n >= 4096 && workers > 1 { slot_shares(&ranges, slots_n, workers) } else { Vec::new() };
+                        if parts.len() > 1 {
                             use rayon::prelude::*;
-                            let workers = rayon::current_num_threads().clamp(1, 6);
-                            let chunk = ranges.len().div_ceil(workers);
-                            ranges.par_chunks(chunk).for_each(|slice| {
+                            parts.par_iter().for_each(|slice| {
                                 twin.sync_ranges(slice, start, step);
                             });
                         } else if !ranges.is_empty() {
                             twin.sync_ranges(&ranges, start, step);
                         }
+                        stats::since(Stat::SyncNs, syncing);
                     }
                 }
                 let need_written = told != reports::Told::Use;
@@ -1591,6 +1635,13 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    // mac: when a texture's view was made, against its first slot in a heap
+    // (`crate::metal::upload_stats`, the frame line's "metal upload split"; log only).
+    if crate::metal::on()
+        && let Some((memory, _)) = crate::resource::texture_memory(resource)
+    {
+        crate::metal::upload_stats::view_made(memory as usize);
+    }
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1990,6 +2041,29 @@ pub(crate) mod tests {
         assert_eq!(heaps, [(40, 50, 4), (15, 35, 5)]);
         register_heap(&mut heaps, (35, 40), 6);
         assert_eq!(heaps, [(40, 50, 4), (15, 35, 5), (35, 40, 6)]);
+    }
+
+    /// mac: a heap sync's told slots go to its workers by slots: every slot in
+    /// one share, in order, the shares about equal however the ranges lie.
+    #[test]
+    fn slot_shares_cut_ranges_into_equal_ascending_shares() {
+        // One long run and a few short ones: 10,000 slots.
+        let ranges = [(0u32, 9_000u32), (9_500, 9_900), (12_000, 12_600)];
+        let shares = super::slot_shares(&ranges, 10_000, 4);
+        assert_eq!(shares.len(), 4);
+        let flat: Vec<(u32, u32)> = shares.iter().flatten().copied().collect();
+        assert!(flat.iter().all(|&(a, b)| a < b));
+        assert!(flat.windows(2).all(|w| w[0].1 <= w[1].0), "ascending, none twice: {flat:?}");
+        let slots = |r: &[(u32, u32)]| r.iter().map(|&(a, b)| u64::from(b - a)).sum::<u64>();
+        assert_eq!(slots(&flat), 10_000);
+        assert!(shares.iter().all(|s| slots(s) == 2_500), "{shares:?}");
+        // Every slot of the ranges, and no other.
+        let inside = |i: u32| ranges.iter().any(|&(a, b)| a <= i && i < b);
+        assert!(flat.iter().all(|&(a, b)| inside(a) && inside(b - 1)));
+        // Too few slots for more than one share; never more shares than workers.
+        assert_eq!(super::slot_shares(&[(5, 905)], 900, 6).len(), 1);
+        assert_eq!(super::slot_shares(&[(0, 100_000)], 100_000, 6).len(), 6);
+        assert!(super::slot_shares(&[], 0, 6).is_empty());
     }
 
     #[test]

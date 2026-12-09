@@ -258,6 +258,8 @@ struct PassKey {
     no_target_size: (u32, u32),
 }
 
+use crate::metal::clear_stats::Why as ClearWhy;
+
 /// A full-target `ClearRenderTargetView` / `ClearDepthStencilView` deferred so
 /// the next `pass()` targeting the same subresource can merge it into
 /// `MTLLoadActionClear` instead of opening an empty store+reload render pass.
@@ -486,7 +488,79 @@ impl Recording {
         }
     }
 
-    fn emit_clear(&mut self, c: PendingClear) {
+    /// Flushes `clears` (taken off the pending ones) for `why`. Clears of
+    /// one subresource each (not layered, not a 3D texture's planes), of one
+    /// size and sample count, go into one render pass: up to eight colour
+    /// targets and one depth-stencil target, each cleared by its load
+    /// action, in place of a pass per clear. A clear of a subresource its
+    /// pass already holds ends that pass and starts the next, so clears of
+    /// one target keep their order (those of different targets have none).
+    /// The others take passes of their own ([`Self::emit_clear`]), as
+    /// before.
+    fn emit_clears(&mut self, clears: Vec<PendingClear>, why: ClearWhy) {
+        #[derive(Default)]
+        struct Group {
+            colors: Vec<(Attachment, [f32; 4])>,
+            depth: Option<(Attachment, f32)>,
+            stencil: Option<(Attachment, u8)>,
+            size: (u32, u32),
+            samples: u32,
+            held: Vec<(Handle, u16, u16)>,
+        }
+        fn close(stream: &mut crate::metal::Stream, g: &mut Group) -> u64 {
+            if g.colors.is_empty() && g.depth.is_none() {
+                return 0;
+            }
+            stream.pass(&g.colors, g.depth, g.stencil, g.size, 1, 1);
+            stream.end_pass();
+            *g = Group::default();
+            1
+        }
+        let (n, mut passes) = (clears.len() as u64, 0u64);
+        // One open pass per size and sample count: clears of different
+        // subresources do not depend on each other's order.
+        let mut groups: Vec<Group> = Vec::new();
+        for c in clears {
+            if c.slice_count != 1 {
+                passes += self.emit_clear(c);
+                continue;
+            }
+            let key = (c.a.texture, c.a.level, c.a.slice);
+            let at = match groups.iter().position(|g| g.size == c.size && g.samples == c.tex.samples) {
+                Some(at) => at,
+                None => {
+                    groups.push(Group { size: c.size, samples: c.tex.samples, ..Group::default() });
+                    groups.len() - 1
+                }
+            };
+            let g = &mut groups[at];
+            let full = if c.depth { g.depth.is_some() } else { g.colors.len() == 8 };
+            if full || g.held.contains(&key) {
+                passes += close(&mut self.current.stream, g);
+                g.size = c.size;
+                g.samples = c.tex.samples;
+            }
+            g.held.push(key);
+            if c.depth {
+                let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..c.a };
+                let st = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..c.a };
+                g.depth = Some((d, c.dval));
+                g.stencil = format::has_stencil(c.tex.format).then_some((st, c.sval));
+            } else {
+                g.colors.push((Attachment { load: 1, ..c.a }, c.color));
+            }
+            self.current.keep.push(c.tex);
+        }
+        for g in &mut groups {
+            passes += close(&mut self.current.stream, g);
+        }
+        crate::metal::clear_stats::flushed(why, n, passes);
+    }
+
+    /// One clear in passes of its own (a layered target's, or a 3D
+    /// texture's planes): how many.
+    fn emit_clear(&mut self, c: PendingClear) -> u64 {
+        let mut passes = 0;
         let mut a = c.a;
         let first = a.slice;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
@@ -500,16 +574,19 @@ impl Recording {
             };
             if layered && first == 0 {
                 emit(&mut self.current.stream, a, c.slice_count);
+                passes += 1;
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
                 emit(&mut self.current.stream, a, c.slice_count);
+                passes += 1;
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
                     emit(&mut self.current.stream, a, 1);
+                    passes += 1;
                 }
             }
         } else {
@@ -517,6 +594,7 @@ impl Recording {
             if layered && first == 0 {
                 self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
                 self.current.stream.end_pass();
+                passes += 1;
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
@@ -524,29 +602,30 @@ impl Recording {
                 a.slice = 0;
                 self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
                 self.current.stream.end_pass();
+                passes += 1;
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
                     self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
                     self.current.stream.end_pass();
+                    passes += 1;
                 }
             }
         }
         self.current.keep.push(c.tex);
+        passes
     }
 
-    fn flush_pending_clears(&mut self) {
+    fn flush_pending_clears(&mut self, why: ClearWhy) {
         if self.pending_clears.is_empty() {
             return;
         }
         self.end_pass();
         let pending = std::mem::take(&mut self.pending_clears);
-        for c in pending {
-            self.emit_clear(c);
-        }
+        self.emit_clears(pending, why);
     }
 
-    fn flush_clears_for(&mut self, resource: This) {
+    fn flush_clears_for(&mut self, resource: This, why: ClearWhy) {
         if self.pending_clears.is_empty() {
             return;
         }
@@ -554,20 +633,14 @@ impl Recording {
             return;
         }
         self.end_pass();
-        let mut keep = Vec::new();
         let pending = std::mem::take(&mut self.pending_clears);
-        for c in pending {
-            if c.resource == resource {
-                self.emit_clear(c);
-            } else {
-                keep.push(c);
-            }
-        }
+        let (flush, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|c| c.resource == resource);
         self.pending_clears = keep;
+        self.emit_clears(flush, why);
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
-        self.flush_pending_clears();
+        self.flush_pending_clears(ClearWhy::Close);
         self.end_pass();
         if !self.texback_targets.is_empty() {
             self.current.stream.barrier();
@@ -1118,6 +1191,7 @@ impl Recording {
                             && slice_count == layers
                     }) {
                         let c = self.pending_clears.remove(pos);
+                        crate::metal::clear_stats::taken();
                         a.load = 1;
                         cval = c.color;
                     }
@@ -1151,6 +1225,7 @@ impl Recording {
                     && c.slice_count == layers
             }) {
                 let c = self.pending_clears.remove(pos);
+                crate::metal::clear_stats::taken();
                 if c.flags & 1 != 0 {
                     d_load = 1;
                     dval = c.dval;
@@ -1176,9 +1251,7 @@ impl Recording {
         // Flush any remaining unmatched pending clears before starting this pass.
         if !self.pending_clears.is_empty() {
             let rest = std::mem::take(&mut self.pending_clears);
-            for c in rest {
-                self.emit_clear(c);
-            }
+            self.emit_clears(rest, ClearWhy::OtherPass);
         }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
@@ -1879,6 +1952,12 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
+            // mac: a direct draw gets its merged arguments too, so the bridge
+            // can run a run of them as one draw (`merge_direct`). Groups in x
+            // alone: the merged grid is one-dimensional.
+            if y == 1 && z == 1 && merge_direct() {
+                r.merge_args();
+            }
             r.current.stream.draw_mesh([x, y, z], p.threads);
         }
     });
@@ -1886,6 +1965,25 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
 
 extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, _indirect: u64, _payload: u64) {
     dispatch_mesh(this, x, 1, 1);
+}
+
+/// With `VICTORY_MERGE_DRAWS=1`, whether direct mesh draws (`DispatchMesh`)
+/// are merged as indirect ones are: each is recorded with its merged
+/// pipeline's arguments, and the bridge runs a run of them (one pipeline,
+/// only their user data changing, nothing but arguments between) as one
+/// draw whose draw table it fills from the groups in the stream. On unless
+/// `VICTORY_MERGE_DIRECT=0`. On an M1 Max a mesh draw costs about 4 us of
+/// GPU time by itself (`tools/macos/mesh-probe.sh gap`), and a run of
+/// 9 December had 1,560 direct mesh draws a frame in 640 such runs.
+fn merge_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::pipeline::merge_draws() && !std::env::var("VICTORY_MERGE_DIRECT").is_ok_and(|v| v.trim() == "0");
+        if on {
+            tracing::info!("VICTORY_MERGE_DRAWS=1: runs of direct mesh draws run as one draw of the merged pipeline too (VICTORY_MERGE_DIRECT=0 leaves them)");
+        }
+        on
+    })
 }
 
 /// Whether a dispatch with title pipeline `pipeline` is held back, as the
@@ -1924,7 +2022,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         else {
             return;
         };
-        r.flush_pending_clears();
+        r.flush_pending_clears(ClearWhy::Dispatch);
         r.end_pass();
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
@@ -2049,7 +2147,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     }
     with_state(this, |r| {
         if global_barrier {
-            r.flush_pending_clears();
+            r.flush_pending_clears(ClearWhy::GlobalBarrier);
             r.end_pass();
         } else {
             let hits_target = r.pass.is_some()
@@ -2071,7 +2169,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                         })
                 });
             for &res in &touched {
-                r.flush_clears_for(res);
+                r.flush_clears_for(res, ClearWhy::ResourceBarrier);
             }
             if hits_target {
                 r.end_pass();
@@ -2108,8 +2206,15 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
+            // mac: a target made without shader write is promoted for it
+            // (`VICTORY_METAL_RT_LAZY_USAGE`).
+            let t = if !full_clear && format::shader_writable(view_format) {
+                crate::metal::texture::with_shader_write(t)
+            } else {
+                t
+            };
             if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
-                r.flush_clears_for(record.resource);
+                r.flush_clears_for(record.resource, ClearWhy::PartialClear);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
                     crate::metal::texture::kind::TWO_ARRAY
                 } else if t.kind == crate::metal::texture::kind::THREE {
@@ -2313,7 +2418,7 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
-            self.flush_pending_clears();
+            self.flush_pending_clears(ClearWhy::IndirectDispatch);
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
@@ -2629,8 +2734,8 @@ impl Recording {
         source_box: Option<[u32; 6]>,
         bracket: bool,
     ) -> bool {
-        self.flush_clears_for(src.resource);
-        self.flush_clears_for(dst.resource);
+        self.flush_clears_for(src.resource, ClearWhy::Copy);
+        self.flush_clears_for(dst.resource, ClearWhy::Copy);
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
@@ -2848,8 +2953,8 @@ impl Recording {
             // A subresource index shares the footprint's first dword.
             footprint: crate::resource::PlacedFootprint { offset: u64::from(index), format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
         };
-        self.flush_clears_for(src);
-        self.flush_clears_for(dst);
+        self.flush_clears_for(src, ClearWhy::Copy);
+        self.flush_clears_for(dst, ClearWhy::Copy);
         self.end_pass();
         self.current.stream.barrier();
         let mut all = true;
@@ -3019,7 +3124,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             _ => crate::metal::texture::texture(resource),
         };
         let Some(t) = t else { return };
-        r.flush_clears_for(resource);
+        r.flush_clears_for(resource, ClearWhy::UavClear);
         r.end_pass();
         crate::metal::texture::note_unordered(&t);
         r.note_texback(resource);
@@ -3174,7 +3279,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
         tracing::info!(n, "metal: console pipeline sync recorded");
     }
     with_state(this, |r| {
-        r.flush_pending_clears();
+        r.flush_pending_clears(ClearWhy::Sync);
         r.end_pass();
         r.current.stream.barrier();
     });

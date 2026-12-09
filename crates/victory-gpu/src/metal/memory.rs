@@ -116,8 +116,39 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// holds, our scratch. Pins the wrap if called inside [`collecting`].
 pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
     match translate(va, len) {
-        Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
+        Some(p) => {
+            if (p.left as u64) < len {
+                note_short(va, len, p.left as u64);
+            }
+            (p.handle, p.offset, p.wrap_offset, p.gpu, p.id)
+        }
         None => super::pages::scratch().map_or((0, 0, 0, 0, None), |(handle, gpu)| (handle, 0, 0, gpu, None)),
+    }
+}
+
+/// mac, with `VICTORY_METAL_ERROR_DETAIL=1` (log only): a recorded command
+/// names `len` bytes of title memory at `va` (a draw's vertex or index
+/// buffer, a copy's range, an indirect command's arguments) and the buffer
+/// that holds `va` ends `left` bytes on: the GPU reads or writes the rest
+/// past that buffer's end, where nothing checks (a vertex fetch, an index
+/// fetch and the indirect clamp take no length), which is one way to a GPU
+/// address fault. The first 16 are logged, then every 4096th, with a count.
+fn note_short(va: u64, len: u64, left: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_ERROR_DETAIL").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_multiple_of(4096) {
+        tracing::warn!(
+            va = format_args!("{va:#x}"),
+            len,
+            left,
+            n,
+            frame = crate::frame::current(),
+            "metal: a command's title memory range runs past the end of the buffer holding its start"
+        );
     }
 }
 

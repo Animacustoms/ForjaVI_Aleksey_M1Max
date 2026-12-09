@@ -224,6 +224,21 @@ pub(crate) struct Mac {
     /// through that page's copy (`lower::pages`,
     /// `emit::Options::cross_page_reads`; VIctory-macOS #595).
     pub cross_page_reads: bool,
+    /// A read of title memory sets no bit in the page table's bitmap and a
+    /// write only its written pages' (`emit::Options::memory_quiet`): no
+    /// marks for missed pages, which nothing reads on Metal
+    /// (`victory-gpu`'s `metal::pages::drain_bitmap` walks written pages).
+    pub memory_quiet: bool,
+    /// A read of title memory at an address made from the one before it
+    /// (`Lower::add64` on the same base) takes that one's page-table entry
+    /// where both lie in one 64 KiB page, looking its own up only where
+    /// they do not (`emit::Options::memory_reuse`; needs `memory_quiet`).
+    pub memory_reuse: bool,
+    /// An access of title memory that misses reads and writes the null
+    /// pair's views at byte 0 instead of at the address's low dword
+    /// (`emit::Options::memory_guard`): for a host that does not check
+    /// bounds and keeps memory of its own behind the null pair.
+    pub memory_guard: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).

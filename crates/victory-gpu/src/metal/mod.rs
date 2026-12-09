@@ -13,9 +13,12 @@ pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
+pub(crate) mod clear_stats;
+pub(crate) mod queue_stats;
 pub(crate) mod rt_usage;
 pub(crate) mod stream;
 pub(crate) mod texture;
+pub(crate) mod upload_stats;
 #[cfg(test)]
 mod tests;
 pub(crate) mod waits;
@@ -40,6 +43,7 @@ pub(crate) fn on() -> bool {
         let on = std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
         if on {
             tracing::info!("VICTORY_GPU=metal: native Metal backend enabled (D3D12 host disabled)");
+            let _ = crate::mac_switches::rt_lazy_usage();
         }
         on
     })
@@ -301,16 +305,26 @@ impl Metal {
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
-        // SAFETY: the entry's struct; the stream and its argument bytes
-        // outlive the call (the library copies arguments as it encodes).
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        self.submit_words(words)
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    ///
+    /// mac (`VICTORY_METAL_RT_LAZY_USAGE`): heap slots naming textures
+    /// promoted since the last submission are rewritten first
+    /// (`texture::repoint_promoted`), and no promotion runs between that and
+    /// the submission (`texture::PROMOTING`).
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        let _promoting = loop {
+            if texture::repoints_waiting() {
+                texture::repoint_promoted(self);
+            }
+            let guard = texture::PROMOTING.read().unwrap_or_else(|e| e.into_inner());
+            if !texture::repoints_waiting() {
+                break guard;
+            }
+        };
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
@@ -360,6 +374,28 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::View, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// Copies texture `old` into `new`, of the same shape with more usage,
+    /// after everything submitted so far, and has every stream submitted
+    /// after this call name `new` (or its view) where it names the first of
+    /// one of `pairs` (`[old, new]` handles: the texture's own and each of
+    /// its views'), until that handle is released. The serial the GPU
+    /// reaches when the copy is done, or why it was not made.
+    pub(crate) fn promote(&self, old: Handle, new: Handle, pairs: &[[Handle; 2]]) -> Result<u64, String> {
+        let mut a = bridge::PromoteArgs {
+            old,
+            neu: new,
+            pairs: pairs.as_ptr() as u64,
+            count: pairs.len() as u64,
+            ok: 0,
+            serial: 0,
+            err: [0; 128],
+        };
+        // SAFETY: the entry's struct; `pairs` is two words a pair and
+        // outlives the call.
+        unsafe { self.bridge.call(Call::Promote, &mut a) };
+        if a.ok == 0 { Err(bridge::text(&a.err)) } else { Ok(a.serial) }
     }
 
     /// A sampler that heaps can hold.
@@ -465,6 +501,7 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            upload_stats::log(frames);
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
             }
@@ -473,6 +510,9 @@ impl Metal {
                     "metal render target usage census (shader write, pixel format views): {}",
                     rt_usage::line()
                 );
+                if rt_usage::lazy() {
+                    tracing::info!("metal lazy render target usage (VICTORY_METAL_RT_LAZY_USAGE): {}", rt_usage::lazy_line());
+                }
             }
             tracing::info!(
                 frame,

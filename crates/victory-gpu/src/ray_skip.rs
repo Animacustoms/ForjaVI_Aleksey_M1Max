@@ -92,6 +92,12 @@
 //! a cut shows it). `VICTORY_RAY_SKIP=activate,shadow` is upstream's default
 //! ([`DEFAULT`]); `0`, `off` and every named value mean what they mean
 //! upstream.
+//!
+//! mac: the probes' structure walkers (shader hashes `be6ce5d849d51127` and
+//! `922e1d0ee1e19a85` in build 1.0.2.1; 2.7 and 1.9 ms of GPU time a frame on
+//! an M1 Max at 1080p output) cannot be left out the same way: a run on
+//! 9 December without their dispatches lost the indirect light (black
+//! shadows, squares around the character), so no part names them.
 
 // Used by `crate::pipeline` and `crate::draw`, which are only built for
 // Windows.

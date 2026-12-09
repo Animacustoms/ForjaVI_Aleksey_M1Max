@@ -538,6 +538,15 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// The null pair's view in the page table ([`Lower::memory_null`]).
     memory_null: Option<V>,
+    /// The last title-memory lookup, for the reads after it in its block
+    /// ([`Mac::memory_reuse`]).
+    memory_last: Option<Looked>,
+    /// Low address dwords [`Lower::add64`] made, by the low dword they were
+    /// made from first ([`Mac::memory_reuse`]).
+    memory_roots: Map<V, V>,
+    /// Root addresses read as title memory, by root parameter, so that
+    /// reads through one root view share a base ([`Mac::memory_reuse`]).
+    memory_root_addresses: Map<usize, (V, V)>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
@@ -626,6 +635,19 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 14;
 /// mask is written: structurisation's `active` masks hold only lanes that
 /// reach that block, so the ballot misses none.
 /// A page table lookup ([`Lower::memory`]).
+/// A title-memory lookup kept for the reads after it
+/// ([`Mac::memory_reuse`]): the block its values are in, the address looked
+/// up and the low dword it was made from, and the entry's two dwords.
+#[derive(Clone, Copy)]
+struct Looked {
+    block: usize,
+    root: V,
+    lo: V,
+    hi: V,
+    view: V,
+    start: V,
+}
+
 struct MemoryEntry {
     handle: V,
     offset: V,
@@ -1176,6 +1198,9 @@ impl<'a> Lower<'a> {
             section_out: Set::default(),
             code_table: None,
             memory_null: None,
+            memory_last: None,
+            memory_roots: Default::default(),
+            memory_root_addresses: Default::default(),
             pages: Default::default(),
             counters: HashMap::new(),
             abort: None,
@@ -2496,10 +2521,21 @@ impl<'a> Lower<'a> {
         if !self.root_memory || rp.root != RootType::Descriptor || cbv {
             return None;
         }
+        // One base per root parameter where lookups are shared, so that
+        // reads through one root view are of one base ([`Mac::memory_reuse`]).
+        // (Not in a merged run's variant, whose user data is per draw.)
+        let share = self.x.mac.memory_reuse && !self.x.mac.merged_draws;
+        if share && let Some(&known) = self.memory_root_addresses.get(&address.param) {
+            return Some(known);
+        }
         let lo = self.user_dword(address.param, 0);
         let hi = self.user_dword(address.param, 1);
         let mask = self.s.m.i32(0xFFFF);
-        Some((lo, self.s.m.bin(self.s.entry, Bin::And, hi, mask)))
+        let made = (lo, self.s.m.bin(self.s.entry, Bin::And, hi, mask));
+        if share {
+            self.memory_root_addresses.insert(address.param, made);
+        }
+        Some(made)
     }
 
     /// A raw view `src` at byte offset `off` (`props` as [`Self::handle`]
@@ -5421,6 +5457,10 @@ impl<'a> Lower<'a> {
     fn add64(&mut self, lo: V, hi: V, x: V, negative: bool) -> (V, V) {
         let c = self.cur;
         let sum = self.s.m.bin(c, Bin::Add, lo, x);
+        if self.x.mac.memory_reuse {
+            let root = self.memory_roots.get(&lo).copied().unwrap_or(lo);
+            self.memory_roots.insert(sum, root);
+        }
         let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
         let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
         let hi = self.s.m.bin(c, Bin::Add, hi, carry);
@@ -5732,27 +5772,51 @@ impl<'a> Lower<'a> {
         coherent: bool,
         active: Option<V>,
     ) -> (V, V) {
+        let quiet = self.x.mac.memory_quiet;
+        if !write && quiet {
+            // Nothing is marked: a miss reads the null pair's view.
+            let (handle, offset) = self.memory_read_quiet(lo, hi, coherent);
+            if bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
+                self.page_tail(lo, hi, bytes, handle, offset, active);
+                // The tail's blocks are its own: nothing is kept past them.
+                self.memory_last = None;
+            }
+            return (handle, offset);
+        }
         let e = self.memory_entry(lo, hi, write, coherent);
         let c = self.cur;
-        // Writes always mark (written or missed pages), reads only misses.
-        let marks = match (write, active) {
-            (true, Some(a)) => Some(a),
-            (true, None) => None,
-            (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
-            (false, None) => Some(e.miss),
-        };
-        // A miss marks its page's entry, or with no block its region's
-        // level-1 index (bits 0-4095, block 0's entries, which no copy has).
-        let missed = self.memory_mark_index(e.entry, e.block, e.l1);
-        let first = self.s.m.select(c, e.miss, missed, e.entry);
-        let bitmap = self.s.memory_dirty_handle();
-        if write {
-            self.mark_memory_bit_if_clear(bitmap, first, marks);
+        let bitmap = if quiet {
+            // Only the pages written are marked: no bit for a miss.
+            let t = self.s.m.bool(true);
+            let mut hit = self.s.m.bin(c, Bin::Xor, e.miss, t);
+            if let Some(a) = active {
+                hit = self.s.m.bin(c, Bin::And, hit, a);
+            }
+            let bitmap = self.s.memory_dirty_handle();
+            self.mark_memory_bit_if_clear(bitmap, e.entry, Some(hit));
+            bitmap
         } else {
-            let at = self.begin_guarded(marks);
-            self.mark_memory_bit(bitmap, first);
-            self.end_guarded(at, &[]);
-        }
+            // Writes always mark (written or missed pages), reads only misses.
+            let marks = match (write, active) {
+                (true, Some(a)) => Some(a),
+                (true, None) => None,
+                (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
+                (false, None) => Some(e.miss),
+            };
+            // A miss marks its page's entry, or with no block its region's
+            // level-1 index (bits 0-4095, block 0's entries, which no copy has).
+            let missed = self.memory_mark_index(e.entry, e.block, e.l1);
+            let first = self.s.m.select(c, e.miss, missed, e.entry);
+            let bitmap = self.s.memory_dirty_handle();
+            if write {
+                self.mark_memory_bit_if_clear(bitmap, first, marks);
+            } else {
+                let at = self.begin_guarded(marks);
+                self.mark_memory_bit(bitmap, first);
+                self.end_guarded(at, &[]);
+            }
+            bitmap
+        };
         if write && bytes > 1 {
             // A multi-byte write crossing a 64 KiB boundary can enter another
             // 256 MiB region or cross 4 GiB, so look up its last byte in the
@@ -5780,7 +5844,52 @@ impl<'a> Lower<'a> {
         if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
             self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
         }
+        // The marks' blocks end where every path through them meets again,
+        // which the lookup's block dominates: its values hold there.
+        if let Some(last) = &mut self.memory_last {
+            last.block = self.cur;
+        }
         (e.handle, e.offset)
+    }
+
+    /// [`Self::memory`] for a read that marks nothing ([`Mac::memory_quiet`]):
+    /// the handle and the offset in it. With [`Mac::memory_reuse`], a read
+    /// in the block of the lookup before it, at an address made from the
+    /// same low dword, takes that lookup's entry in the lanes where both
+    /// addresses lie in one 64 KiB page (the same high dword, the same low
+    /// dword above bit 15: the entry is that page's), and loads its own
+    /// only in the other lanes. May end in a new block.
+    fn memory_read_quiet(&mut self, lo: V, hi: V, coherent: bool) -> (V, V) {
+        let root = self.memory_roots.get(&lo).copied().unwrap_or(lo);
+        let kept = self
+            .memory_last
+            .filter(|k| self.x.mac.memory_reuse && k.block == self.cur && k.root == root);
+        let (view, start) = match kept {
+            Some(k) if k.lo == lo && k.hi == hi => (k.view, k.start),
+            Some(k) => {
+                let c = self.cur;
+                let (zero, k16) = (self.s.m.i32(0), self.s.m.i32(16));
+                let x = self.s.m.bin(c, Bin::Xor, lo, k.lo);
+                let x = self.s.m.bin(c, Bin::LShr, x, k16);
+                let y = self.s.m.bin(c, Bin::Xor, hi, k.hi);
+                let x = self.s.m.bin(c, Bin::Or, x, y);
+                let other = self.s.m.cmp(c, pred::NE, x, zero);
+                let at = self.begin_guarded(Some(other));
+                let (entry, _, _) = self.memory_page(lo, hi);
+                let (view, start) = self.memory_pair(entry);
+                let both = self.end_guarded(at, &[(view, k.view), (start, k.start)]);
+                (both[0], both[1])
+            }
+            None => {
+                let (entry, _, _) = self.memory_page(lo, hi);
+                self.memory_pair(entry)
+            }
+        };
+        if self.x.mac.memory_reuse {
+            self.memory_last = Some(Looked { block: self.cur, root, lo, hi, view, start });
+        }
+        let (handle, offset, _) = self.memory_view(view, start, lo, false, coherent);
+        (handle, offset)
     }
 
     /// Bitmap bit for a page-table lookup: `l1` in block 0 when the 256 MiB
@@ -5865,19 +5974,47 @@ impl<'a> Lower<'a> {
     /// [`Self::memory`]'s lookup in the page table.
     fn memory_entry(&mut self, lo: V, hi: V, write: bool, coherent: bool) -> MemoryEntry {
         let (entry, block, l1) = self.memory_page(lo, hi);
+        let (view, start) = self.memory_pair(entry);
+        if self.x.mac.memory_reuse {
+            let root = self.memory_roots.get(&lo).copied().unwrap_or(lo);
+            self.memory_last = Some(Looked { block: self.cur, root, lo, hi, view, start });
+        }
+        let (handle, offset, miss) = self.memory_view(view, start, lo, write, coherent);
+        MemoryEntry {
+            handle,
+            offset,
+            entry,
+            block,
+            l1,
+            miss,
+        }
+    }
+
+    /// Page-table entry `entry`'s two dwords in one load: the view (the
+    /// raw SRV's heap index), then the low dword of the title address its
+    /// memory starts at.
+    fn memory_pair(&mut self, entry: V) -> (V, V) {
         let c = self.cur;
         let map = self.s.memory_handle();
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let (k3, first) = (k(self, 3), k(self, 4096 * 4));
         let at = self.s.m.bin(c, Bin::Shl, entry, k3);
         let at = self.s.m.bin(c, Bin::Add, at, first);
-        // The entry's two dwords in one load: view, then start.
         let (u, mask, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), k(self, 4));
         let r = self.raw_buffer_load(c, &[map, at, u, mask, al]);
         let [view, start] = [0, 1].map(|j| {
             let x = self.s.m.extract(c, r, j);
             self.as_int(x)
         });
+        (view, start)
+    }
+
+    /// The handle of an entry's view for an access at low address dword
+    /// `lo`, the access's byte offset in it, and whether it is a miss (the
+    /// null pair's view). With [`Mac::memory_guard`] a miss is at byte 0.
+    fn memory_view(&mut self, view: V, start: V, lo: V, write: bool, coherent: bool) -> (V, V, V) {
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let null = self.memory_null();
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
         // Views come in pairs: the raw SRV, then the raw UAV of one copy.
@@ -5893,14 +6030,12 @@ impl<'a> Lower<'a> {
         let handle = self.s.heap_handle(c, view, false, true, props);
         // Pages written here are marked in the page table's bitmap.
         self.s.view_index.remove(&handle);
-        MemoryEntry {
-            handle,
-            offset: self.s.m.bin(c, Bin::Sub, lo, start),
-            entry,
-            block,
-            l1,
-            miss,
+        let mut offset = self.s.m.bin(c, Bin::Sub, lo, start);
+        if self.x.mac.memory_guard {
+            let zero = k(self, 0);
+            offset = self.s.m.select(c, miss, zero, offset);
         }
+        (handle, offset, miss)
     }
 
     /// Block 0's first entry in the page table, the null pair's view: no
@@ -11083,6 +11218,17 @@ impl<'a> Lower<'a> {
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) =
                     if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
+                        // Mac (`emit::walk`'s group skips): the group's
+                        // decision has barriers, so every thread must come
+                        // here together.
+                        let group_skip =
+                            self.lockstep.is_some_and(|l| l.decided.get(b).copied().unwrap_or(false));
+                        if group_skip && !self.exchange_together(b) {
+                            return Err(unsupported(
+                                offset,
+                                "a group skip in a block the group does not run together",
+                            ));
+                        }
                         let stay = self
                             .lockstep_stay(gb)
                             .map_err(|w| unsupported(offset, w))?;
@@ -11824,7 +11970,7 @@ impl<'a> Lower<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 /// The rows a signature element takes (one: elements here are a row each).
 fn e_rows(_e: &SigElement) -> u32 {
     1
