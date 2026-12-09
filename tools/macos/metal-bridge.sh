@@ -83,9 +83,18 @@ static id<MTLSharedEvent> event;
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
+// VICTORY_METAL_RR_FRAG_WAIT=3: a second fence that only compute and blit encoders update (never a render pass), so
+// a pass prep encoder after a render pass can wait for the compute and blit work before that pass, not for the pass.
+static id<MTLFence> gfence;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
+// Whether an allocation was added since the set was last asked for residency (`requestResidency`), under the
+// residency lock. A commit does not clear it: the background commit (VICTORY_METAL_ASYNC_RESIDENCY) used to
+// clear `residency_dirty` alone, and the next submit, finding the set clean, then never asked for the new
+// allocations (submit asked only with its own commit). With VICTORY_METAL_RESIDENCY_BATCH=1 whoever commits
+// asks too, and submit asks whenever this is still set.
+static int residency_unrequested;
 // VICTORY_METAL_RESIDENCY_BATCH=1: released allocations leave the residency set in batches (at most
 // twice a second, kept alive until then) instead of each forcing a commit of the whole set at the next
 // submit, and a commit asks for residency at once rather than at the GPU's first use.
@@ -234,6 +243,36 @@ static void mark_archive_dirty(void)
 // queue's order.
 static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
 static u64 last_serial;
+// VICTORY_METAL_ERROR_DETAIL=1 (off by default): a submission's command buffer is made with the encoder execution
+// status kept (still without retained references), its encoders are labelled (kind, number in the buffer, why a
+// compute encoder was opened, a pass's size) and get a signpost at each pipeline they set, and a failed buffer's
+// report names the encoders that faulted or were affected (`report_error`). For finding what a GPU address fault
+// came from in one run; the labels and signposts cost a string each, so only with the switch.
+static int error_detail(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_ERROR_DETAIL");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_ERROR_DETAIL=1: a failed command buffer names its faulted and affected encoders\n");
+    }
+    return on;
+}
+// A queue the system has stopped taking submissions from (code 4, "Ignored (for causing prior/excessive GPU
+// errors)": after four address faults in one frame every later buffer came back so until the run ended). A
+// completed handler notes it (`note_revoked`), only for a buffer of the live queue: `queue_raw` is that queue's
+// address, compared and never retained or released, so a handler's thread touches no reference of `queue`
+// itself (buffers of a queue already replaced still come back ignored, and must not ask again). The next
+// command buffer made under the submit lock makes a new queue and new fences first (`recover_queue_locked`).
+static _Atomic int queue_dead;
+static _Atomic(void *) queue_raw;
+static void recover_queue_locked(void);
+static void note_revoked(id<MTLCommandBuffer> done)
+{
+    if (done.error.code != MTLCommandBufferErrorAccessRevoked) return;
+    void *live = atomic_load(&queue_raw);
+    if (live && (__bridge void *)done.commandQueue == live) atomic_store(&queue_dead, 1);
+}
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
@@ -260,10 +299,135 @@ static void gap_note(id<MTLCommandBuffer> done)
 }
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
+// Indirect dispatches (K_INDIRECT of kind 2), for the VICTORY_METAL_CPU_TIMES line: runs of them clamped by one
+// dispatch of ours (IC_RUNS) and the records clamped in those (IC_JOBS are the commands); the memory barriers put
+// before a clamp (work since the last barrier) and after it (VICTORY_METAL_CLAMP_NO_SPLIT=1), and the encoders ended
+// and begun anew after it instead (without that switch); commands and records run from the clamped copy, and
+// commands and records run straight from the title's buffer (VICTORY_METAL_INDIRECT_NO_CLAMP=1).
+enum { IC_RUNS, IC_JOBS, IC_BAR_BEFORE, IC_BAR_AFTER, IC_SPLITS, IC_CLAMPED, IC_CLAMPED_RECORDS, IC_DIRECT, IC_DIRECT_RECORDS, IC_COUNTERS };
+static _Atomic u64 ic_n[IC_COUNTERS];
+// VICTORY_METAL_INDIRECT_NO_CLAMP=1 (a measurement, off by default): an indirect dispatch with no count buffer,
+// whose records lie at multiples of 4 bytes, reads its groups straight from the title's buffer (x, y, z first in
+// each record, as Metal reads them): no clamp dispatch of ours and no barrier or encoder split after it. Nothing
+// bounds the groups then: arguments a dropped or wrong pass left can run the GPU until the system ends the
+// command buffer, and a list's budget is not kept. One with a count buffer is clamped as before (only the clamp
+// reads the count).
+static int indirect_no_clamp(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_INDIRECT_NO_CLAMP");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_INDIRECT_NO_CLAMP=1: indirect dispatches without a count buffer read the title's arguments unclamped (a measurement)\n");
+    }
+    return on;
+}
+// Whether the K_INDIRECT command with operands `c` (kind 2) runs straight from the title's buffer.
+static inline int indirect_direct(const u64 *c)
+{
+    return indirect_no_clamp() && c[1] && !c[5] && ((c[2] | c[3]) & 3) == 0;
+}
 // VICTORY_METAL_RR_FRAG_WAIT=1: render passes that waited for the fence only before their fragment stage.
 static _Atomic u64 rr_frag_waits;
+// VICTORY_METAL_RR_FRAG_WAIT as a level: unset or 0 off; 1 a pass right after a pass with no barrier since the one
+// before began waits for the fence only before its fragment stage; 2 also with barriers between; 3 also a pass whose
+// pass prep encoder came right after a render pass (that encoder waits and updates `gfence` only, the pass waits for
+// `gfence` before its object, mesh and vertex stages and for `fence` before its fragment stage). A value that is not
+// a number (but not "0") is 1, as before.
+static int rr_frag_level(void)
+{
+    static int level = -1;
+    if (level < 0) {
+        const char *e = getenv("VICTORY_METAL_RR_FRAG_WAIT");
+        level = 0;
+        if (e && strcmp(e, "0") != 0) { level = atoi(e); if (level < 1) level = 1; if (level > 3) level = 3; }
+        if (level >= 3 && !gfence) level = 2;
+    }
+    return level;
+}
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
+// The same question past what the stream holds between two passes (the census above sees only passes with
+// nothing between, and every list's passes are parted from the next list's by a barrier at least): each pass
+// against the one before it, by what lay between them: nothing, barriers only, compute work (dispatches, depth
+// syncs, UAV clears, the ambient passes), copies only, or several of these. Per kind: pairs, pairs with the same
+// targets, and of those the ones with no clear (one pass would do, were the encoder kept). `bpx_one`: passes that
+// continue the one before (same targets, no clear, nothing or barriers between); of them with pass prep jobs
+// (their indirect clamps and merged runs would have to run before the pass they continue), and of 0.3 megapixels
+// or more. `bpx_aba`: passes with other targets than the one before but those of the pass before that (two
+// target sets taking turns). The state is kept across submissions (all under the submit lock); a present starts
+// it anew. Log only: the VICTORY_METAL_CPU_TIMES line, and with VICTORY_METAL_GPU_TIMES the continuing passes'
+// GPU time and the gaps before them.
+enum { BPB_NONE, BPB_BARRIER, BPB_COMPUTE, BPB_BLIT, BPB_MIXED, BPB_KINDS };
+static const char *const bpb_name[BPB_KINDS] = {"nothing", "barriers", "compute", "copies", "mixed"};
+static _Atomic u64 bpx_pairs[BPB_KINDS], bpx_same[BPB_KINDS], bpx_merge[BPB_KINDS];
+static _Atomic u64 bpx_one, bpx_one_prep, bpx_one_big, bpx_aba;
+static u64 bpx_prev[52], bpx_prev2[52];
+static int bpx_have, bpx_have2, bpx_open;
+static unsigned bpx_between;
+// Mesh draws by how they reach Metal, with VICTORY_METAL_GPU_TIMES set and nothing else (the read-back below adds
+// a blit encoder and a buffer to each command buffer with mesh draws, which a run that measures frame rate with
+// VICTORY_METAL_CPU_TIMES or VICTORY_METAL_QUEUE_STATS alone must not pay). Log only, a line every 5 s:
+// commands, their mesh thread groups (x * y * z of the
+// arguments Metal runs), the commands with no group at all (draws the title's culling emptied still cost a
+// command), and threads (groups times the threads of a group: the vertex and primitive slots a group's mesh
+// function has, which the translation fills to the declared maximum, `victory-shader`'s `mesh_prologue`).
+// MQ_INDIRECT: a record of an indirect mesh draw, its clamped arguments; MQ_MERGED: a merged run's one draw
+// (VICTORY_MERGE_DRAWS), its summed arguments; MQ_GEOMETRY: a record through the geometry emulation; MQ_DIRECT:
+// draws whose groups the stream gives (counted as encoded). The first three are written by the GPU into the
+// command buffer's scratch: the scratch is copied once after the buffer's work (it may be reused before the
+// completed handler runs) and read there, as VICTORY_METAL_SPLIT_FNV reads its dispatches' groups.
+enum { MQ_INDIRECT, MQ_MERGED, MQ_GEOMETRY, MQ_DIRECT, MQ_KINDS };
+static const char *const mq_name[MQ_KINDS] = {"indirect", "merged runs", "geometry emulation", "direct"};
+static _Atomic u64 mq_cmds[MQ_KINDS], mq_groups[MQ_KINDS], mq_none[MQ_KINDS], mq_threads[MQ_KINDS], mq_most, mq_presents, mq_said_ns;
+struct mq_job { u64 off; uint32_t kind, threads; };
+static int mesh_count_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("VICTORY_METAL_GPU_TIMES") != NULL;
+    return on;
+}
+static void mq_note(int kind, u64 groups, u64 threads)
+{
+    atomic_fetch_add(&mq_cmds[kind], 1);
+    atomic_fetch_add(&mq_groups[kind], groups);
+    atomic_fetch_add(&mq_threads[kind], groups * threads);
+    if (!groups) atomic_fetch_add(&mq_none[kind], 1);
+    u64 most = atomic_load(&mq_most);
+    while (groups > most && !atomic_compare_exchange_weak(&mq_most, &most, groups)) {}
+}
+// Every 5 s, from a completed handler.
+static u64 now_ns(void);
+static void mq_say(void)
+{
+    u64 now = now_ns(), last = atomic_load(&mq_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&mq_said_ns, &last, now)) return;
+    if (!last) return; // the first window starts here
+    char line[700];
+    int n = snprintf(line, sizeof line, "victory_metal: mesh draws (5 s, %llu presents; commands/groups/commands with no group/threads):",
+                     atomic_exchange(&mq_presents, 0));
+    for (int k = 0; k < MQ_KINDS; k++)
+        n += snprintf(line + n, sizeof line - n, " %s %llu/%llu/%llu/%llu%s", mq_name[k], atomic_exchange(&mq_cmds[k], 0),
+                      atomic_exchange(&mq_groups[k], 0), atomic_exchange(&mq_none[k], 0), atomic_exchange(&mq_threads[k], 0),
+                      k + 1 < MQ_KINDS ? "," : "");
+    snprintf(line + n, sizeof line - n, "; most groups in one command %llu", atomic_exchange(&mq_most, 0));
+    fprintf(stderr, "%s\n", line);
+}
+// Whether pass `o` has the targets of pass `p` (K_PASS operands); `clear`: whether `o` clears any of them.
+static int bpx_same_targets(const u64 *o, const u64 *p, int *clear)
+{
+    int same = 1;
+    *clear = 0;
+    for (int q = 0; q < 8; q++) {
+        if (o[5 * q] != p[5 * q] || o[5 * q + 1] != p[5 * q + 1]) same = 0;
+        if (o[5 * q] && (o[5 * q + 2] & 0xff) % 3 == 1) *clear = 1;
+    }
+    if (o[40] != p[40] || o[41] != p[41] || o[44] != p[44] || o[45] != p[45]) same = 0;
+    if (o[48] != p[48] || o[49] != p[49] || o[50] != p[50] || o[51] != p[51]) same = 0;
+    if (o[40] && (o[42] & 0xff) % 3 == 1) *clear = 1;
+    if (o[44] && (o[46] & 0xff) % 3 == 1) *clear = 1;
+    return same;
+}
 // VICTORY_MERGE_DRAWS=1: a run of indirect mesh draws of one pipeline with only their user data changing between
 // them runs as one indirect draw of the merged pipeline (victory-shader `Options::merged_draws`), which finds each
 // thread group's draw in a draw table: dwords 0 the draws, 1 and 2 the mesh stage's user-data stride and first row,
@@ -298,7 +462,13 @@ struct merge_run {
     u64 table_off;        // the draw table, in scratch
     u64 args_off;         // the merged draw's arguments {groups, 1, 1}, in scratch
     const u64 *margs[4];  // the run's first draw's K_MARGS operands by stage (fragment 1, mesh 2)
+    u64 groups;           // a run of direct draws (K_DRAW_MESH): its groups in all, known here (`args_off` unused)
 };
+// A run of direct mesh draws (K_DRAW_MESH, each with its K_MARGS, `victory-gpu`'s VICTORY_MERGE_DIRECT) of one
+// pipeline, with only their arguments between them and groups in x alone, runs as one draw of the merged pipeline
+// too: their groups are in the stream, so the draw table is written here and no compute pass sums anything.
+// `dmm_*`: such runs and the draws they took, per 5 s with VICTORY_METAL_GPU_TIMES.
+static _Atomic u64 dmm_runs, dmm_draws;
 struct merge_job {
     uint32_t table_off, addrs_off, args_off, n;
 };
@@ -567,6 +737,8 @@ static void *res_worker(void *arg)
                 u64 rc0 = rs_on() ? now_ns() : 0;
                 [residency commit];
                 residency_dirty = 0;
+                // As submit's own commit does: asked for at once, not left to the GPU's first use.
+                if (res_batch() && residency_unrequested) { [residency requestResidency]; residency_unrequested = 0; }
                 if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
             }
             os_unfair_lock_unlock(&residency_lock);
@@ -598,12 +770,33 @@ static void make_resident(id<MTLAllocation> allocation)
     u64 t1 = t0 ? now_ns() : 0;
     [residency addAllocation:allocation];
     residency_dirty = 1;
+    residency_unrequested = 1;
     os_unfair_lock_unlock(&residency_lock);
     if (t0) {
         atomic_fetch_add(&rs_ns[0], t1 - t0); atomic_fetch_add(&rs_n[0], 1);
         atomic_fetch_add(&rs_ns[1], now_ns() - t1); atomic_fetch_add(&rs_n[1], 1);
     }
     res_kick();
+}
+// A new buffer heap: added, committed and asked for at once, on the calling thread, before any buffer of it is
+// handed out. Its buffers back title memory (physical-page sections, named in the page tables as soon as they
+// are mapped) and upload staging, so the GPU can reach one within the same frame, from a command buffer being
+// encoded or one already in flight; left to the background commit, a 256 MiB heap took 93 ms to commit in the
+// run of 2026-12-09 (1080p), and the one GPU address fault of that run fell in those seconds, with the new heap
+// in the memory snapshot of the error. Whatever the residency switches: a heap is made a few times a run.
+static void make_resident_now(id<MTLAllocation> allocation)
+{
+    os_unfair_lock_lock(&residency_lock);
+    u64 rc0 = now_ns();
+    [residency addAllocation:allocation];
+    [residency commit];
+    [residency requestResidency];
+    residency_dirty = 0;
+    residency_unrequested = 0;
+    atomic_fetch_add(&res_commits, 1);
+    atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
+    if (rs_on()) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
+    os_unfair_lock_unlock(&residency_lock);
 }
 
 // 0: the device, its queue, the completion event and the residency set,
@@ -621,8 +814,10 @@ static NTSTATUS init(void *p)
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            atomic_store(&queue_raw, (__bridge void *)queue);
             event = [device newSharedEvent];
             fence = [device newFence];
+            gfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"victory";
             rd.initialCapacity = 4096;
@@ -1155,6 +1350,7 @@ static void fg_show(int p, int l)
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         pthread_mutex_lock(&submit_lock);
+        recover_queue_locked();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
         [e waitForFence:fence beforeStages:MTLRenderStageFragment];
@@ -1225,12 +1421,14 @@ static void fg_submit(struct present_args *a)
     if (ov) fg_oring[w] = fg_fit(fg_oring[w], ov);
     fg_ohas[w] = ov != nil;
     BOOL fresh = l >= 0 && (fg_ring[l].width != cur.width || fg_ring[l].height != cur.height || fg_ring[l].pixelFormat != cur.pixelFormat);
+    recover_queue_locked();
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
     [b waitForFence:fence];
     [b copyFromTexture:cur toTexture:fg_ring[w]];
     if (ov) [b copyFromTexture:ov toTexture:fg_oring[w]];
     [b updateFence:fence];
+    if (rr_frag_level() >= 3) [b updateFence:gfence];
     [b endEncoding];
     [commands commit];
     pthread_mutex_unlock(&submit_lock);
@@ -1285,6 +1483,9 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
+        recover_queue_locked();
+        bpx_have = 0; bpx_have2 = 0; bpx_between = 0; bpx_open = 0; // the pass census: a frame's passes against its own
+        atomic_fetch_add(&mq_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
         struct shot_item shots[40]; int nshots = 0; BOOL shooting = NO;
@@ -1341,6 +1542,7 @@ static NTSTATUS present(void *p)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
             if (done.status == MTLCommandBufferStatusError) {
+                note_revoked(done);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "victory_metal: present command buffer failed: code %ld, %s\n",
@@ -1524,7 +1726,7 @@ static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
 // VICTORY_METAL_HOLD_RELEASE=1: command buffers are made without retained references, so a released
-// buffer or texture not in a heap (a wrap of title memory, mostly) is held (and kept in the residency set) until the GPU has
+// buffer or texture (a wrap of title memory, a texture of a heap) is held (and one not in a heap kept in the residency set) until the GPU has
 // finished every command buffer committed up to the next serial after its release, then let go at a
 // later submit. Without it, an object leaves at once (or at the next half-second batch) even while a
 // command buffer still in flight reads it: a GPU address fault (kIOGPUCommandBufferCallbackErrorPageFault)
@@ -1578,14 +1780,23 @@ static NTSTATUS release_handle(void *p)
     conc_drop(a->handle);
     if (hold_release()) {
         @autoreleasepool {
-            id peek = (__bridge id)(void *)(uintptr_t)a->handle;
-            // Heap-backed resources go at once as before: held, their heap space is not reused and the
-            // texture heaps grow without end (about 160 to 590 heaps in 6 minutes).
-            if ([peek conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)peek heap] != nil) {
+            // Heap-backed resources (textures of the texture and render target heaps, mostly) are held as well: a
+            // texture let go while a command buffer in flight still samples it through a heap slot it read before
+            // the slot changed is a GPU address fault too (the faults of 9 December were in passes of skinned and
+            // textured shadow and G-buffer draws). Their heap space is reused that much later, so the texture heaps
+            // may grow (an earlier trial saw about 160 to 590 heaps in 6 minutes, before held objects were freed off
+            // the submit path): VICTORY_METAL_HOLD_HEAP=0 lets them go at once as before, to compare the "tex heaps"
+            // count of the memory lines.
+            static int hold_heap = -1;
+            if (hold_heap < 0) { const char *v = getenv("VICTORY_METAL_HOLD_HEAP"); hold_heap = !(v && strcmp(v, "0") == 0); }
+            if (!hold_heap) {
+                id peek = (__bridge id)(void *)(uintptr_t)a->handle;
+                if ([peek conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)peek heap] != nil) {
+                    peek = nil;
+                    return release_now((void *)(uintptr_t)a->handle);
+                }
                 peek = nil;
-                return release_now((void *)(uintptr_t)a->handle);
             }
-            peek = nil;
             id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
             // A command buffer being encoded now commits as last_serial + 1.
             u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
@@ -2054,7 +2265,7 @@ static int conc_pipe(u64 handle)
 // pass or blit encoder (a chain, at most SW_MAX encoders): each dispatch gets timestamps of its own, where the
 // timing sums an encoder by its first pipeline, and the chain's encoders are summed by place every 5 s. Each
 // extra encoder waits on the fence, so the chain runs a little slower; a probe, off by default. Under conc_lock.
-#define SW_MAX 128
+#define SW_MAX 512
 static u64 split_handles[64];
 static int split_n;
 static int split_pipe(u64 handle)
@@ -2075,8 +2286,8 @@ static void conc_drop(u64 handle)
 }
 // VICTORY_METAL_GPU_TIMES=1: each compute pipeline's FNV by handle, for the chain's lines (a handle made again
 // takes its new hash).
-#define PF_MAX 16384
-static u64 pf_h[PF_MAX], pf_fnv[PF_MAX];
+#define PFN_MAX 16384
+static u64 pf_h[PFN_MAX], pf_fnv[PFN_MAX];
 static int pf_n;
 static os_unfair_lock pf_lock = OS_UNFAIR_LOCK_INIT;
 static void pf_note(u64 handle, u64 fnv)
@@ -2084,7 +2295,7 @@ static void pf_note(u64 handle, u64 fnv)
     os_unfair_lock_lock(&pf_lock);
     int i = 0;
     while (i < pf_n && pf_h[i] != handle) i++;
-    if (i < PF_MAX) { pf_h[i] = handle; pf_fnv[i] = fnv; if (i == pf_n) pf_n++; }
+    if (i < PFN_MAX) { pf_h[i] = handle; pf_fnv[i] = fnv; if (i == pf_n) pf_n++; }
     os_unfair_lock_unlock(&pf_lock);
 }
 static u64 pf_find(u64 handle)
@@ -2140,7 +2351,7 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
+        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
@@ -2151,6 +2362,8 @@ static NTSTATUS make_pipeline(void *p)
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
             const char *split_list = getenv("VICTORY_METAL_SPLIT_FNV");
+            // VICTORY_METAL_ERROR_DETAIL=1: the hash by handle for an encoder's signposts.
+            if (error_detail() && !getenv("VICTORY_METAL_GPU_TIMES")) pf_note(a->handle, h);
             if (getenv("VICTORY_METAL_GPU_TIMES")) {
                 pf_note(a->handle, h);
                 if (split_list && strcasestr(split_list, hex) && split_n < 64) {
@@ -3062,6 +3275,9 @@ static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuf
 {
     id<MTLComputePipelineState> p = clamp_batch_pipeline();
     if (!p || !scratch || !n_jobs) return;
+    // VICTORY_METAL_ERROR_DETAIL=1: our clamp reads the title's indirect arguments at their GPU address, with no
+    // length: named in a failed buffer's report like the pipelines an encoder sets.
+    if (error_detail()) [compute insertDebugSignpost:[NSString stringWithFormat:@"indirect clamp of ours, %llu jobs", (unsigned long long)n_jobs]];
     [compute setComputePipelineState:p];
     [compute setBuffer:scratch offset:jobs_off atIndex:0];
     [compute setBuffer:scratch offset:0 atIndex:1];
@@ -3092,10 +3308,86 @@ static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageF
 
 // Report the first few command buffers that caused GPU errors (not the victims
 // of an earlier fault, code 1).
+// With the submit lock held, before a command buffer is made (every place that makes one): a queue noted as taking
+// no more submissions is replaced. `queue`, `fence` and `gfence` are read and written under the submit lock alone
+// (each command buffer is made, encoded and committed under it), so they change here with no reader beside; the
+// old ones are kept (`dead_queues`): their buffers still in flight come back through them. The fences are new too:
+// one updated by an encoder of an ignored buffer is never updated for a waiter on the new queue. The new queue's
+// first buffer is ours and only updates both new fences, so no encoder after it waits for a fence nothing has
+// updated; its completed handler says whether the new queue runs. At most three times a run, two seconds apart
+// (a queue that dies at once again is a fault that repeats, not one to hide).
+static NSMutableArray *dead_queues;
+static void recover_queue_locked(void)
+{
+    if (!atomic_load(&queue_dead)) return;
+    static int made, gave_up;
+    static u64 last_ns;
+    if (gave_up) return;
+    u64 now = now_ns();
+    if (last_ns && now - last_ns < 2000000000ull) return;
+    if (made >= 3) {
+        gave_up = 1;
+        fprintf(stderr, "victory_metal: the command queue takes no submissions again after 3 new queues; left as it is\n");
+        return;
+    }
+    last_ns = now;
+    made++;
+    @autoreleasepool {
+        id<MTLCommandQueue> nq = [device newCommandQueueWithMaxCommandBufferCount:256];
+        id<MTLFence> nf = [device newFence], ng = [device newFence];
+        if (!nq || !nf || !ng) {
+            fprintf(stderr, "victory_metal: the command queue takes no submissions, and no new queue or fence could be made (try %d of 3)\n", made);
+            return;
+        }
+        os_unfair_lock_lock(&residency_lock);
+        [nq addResidencySet:residency];
+        os_unfair_lock_unlock(&residency_lock);
+        if (!dead_queues) dead_queues = [NSMutableArray new];
+        [dead_queues addObject:queue];
+        [dead_queues addObject:fence];
+        if (gfence) [dead_queues addObject:gfence];
+        queue = nq;
+        fence = nf;
+        gfence = ng;
+        atomic_store(&queue_raw, (__bridge void *)nq);
+        atomic_store(&queue_dead, 0);
+        const int n = made;
+        id<MTLCommandBuffer> first = [nq commandBuffer];
+        id<MTLBlitCommandEncoder> b = [first blitCommandEncoder];
+        [b updateFence:nf];
+        [b updateFence:ng];
+        [b endEncoding];
+        [first addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError) {
+                note_revoked(done);
+                fprintf(stderr, "victory_metal: new command queue %d of 3: its first command buffer failed: code %ld, %s\n", n,
+                        (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+            } else {
+                fprintf(stderr, "victory_metal: new command queue %d of 3 runs command buffers\n", n);
+            }
+        }];
+        [first commit];
+        fprintf(stderr, "victory_metal: the command queue took no more submissions (code 4): a new queue and new fences made (%d of 3)\n", n);
+    }
+}
+
+static const char *encoder_state(MTLCommandEncoderErrorState s)
+{
+    switch (s) {
+    case MTLCommandEncoderErrorStateCompleted: return "completed";
+    case MTLCommandEncoderErrorStateAffected: return "affected";
+    case MTLCommandEncoderErrorStatePending: return "pending";
+    case MTLCommandEncoderErrorStateFaulted: return "FAULTED";
+    default: return "unknown";
+    }
+}
+
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
     static _Atomic u64 said, said_code1;
     NSError *e = done.error;
+    // Before the limits below: a queue that died is noted however many errors were said.
+    note_revoked(done);
     if (e.code == 1) {
         if (atomic_fetch_add(&said_code1, 1) >= 4) return;
     } else if (atomic_fetch_add(&said, 1) >= 10) {
@@ -3104,6 +3396,37 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     say_memory("a GPU error");
     fprintf(stderr, "victory_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
+    // VICTORY_METAL_ERROR_DETAIL=1: the buffer's encoders by state, and each faulted or affected one (at most 12)
+    // with its label and the last pipelines it set (its signposts, the last 6).
+    if (!error_detail()) return;
+    NSArray<id<MTLCommandBufferEncoderInfo>> *infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+    if (!infos.count) {
+        fprintf(stderr, "victory_metal:   no encoder status came with the error\n");
+        return;
+    }
+    unsigned long by[5] = {0, 0, 0, 0, 0};
+    for (id<MTLCommandBufferEncoderInfo> info in infos) {
+        NSInteger s = info.errorState;
+        by[s >= 0 && s < 5 ? s : 0]++;
+    }
+    fprintf(stderr, "victory_metal:   %lu encoders: %lu completed, %lu faulted, %lu affected, %lu pending, %lu unknown\n",
+            (unsigned long)infos.count, by[MTLCommandEncoderErrorStateCompleted], by[MTLCommandEncoderErrorStateFaulted],
+            by[MTLCommandEncoderErrorStateAffected], by[MTLCommandEncoderErrorStatePending], by[MTLCommandEncoderErrorStateUnknown]);
+    int shown = 0;
+    unsigned long at = 0;
+    for (id<MTLCommandBufferEncoderInfo> info in infos) {
+        MTLCommandEncoderErrorState s = info.errorState;
+        if ((s == MTLCommandEncoderErrorStateFaulted || s == MTLCommandEncoderErrorStateAffected) && shown < 12) {
+            NSArray<NSString *> *posts = info.debugSignposts;
+            NSUInteger from = posts.count > 6 ? posts.count - 6 : 0;
+            NSString *last = [[posts subarrayWithRange:NSMakeRange(from, posts.count - from)] componentsJoinedByString:@"; "];
+            fprintf(stderr, "victory_metal:   encoder %lu %s: %s; %lu pipelines set%s%s\n", at, encoder_state(s),
+                    info.label.UTF8String ?: "(no label)", (unsigned long)posts.count, posts.count ? ", the last: " : "",
+                    last.UTF8String ?: "");
+            shown++;
+        }
+        at++;
+    }
 }
 
 // 7: encodes one stream into one command buffer and commits it. `serial`
@@ -3125,7 +3448,11 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx; u64 pipe, ipipe, groups; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds; u64 pipe, ipipe, groups, root; };
+// `dcmds`: a render pass's draw commands of every kind (`calls` leaves the indirect ones out; a merged run is one).
+// `root`: the listed pipeline that began the VICTORY_METAL_SPLIT_FNV chain a compute encoder is a place of (several
+// may be listed: each one's chain is summed and printed apart).
+// `cont`: a render pass that continues the one before (`bpx_one`): 1 with no pass prep jobs, 2 with.
 // `groups`: a compute encoder's thread groups, its dispatches' by their sizes and, with VICTORY_METAL_SPLIT_FNV,
 // its indirect dispatches' by their clamped arguments, read back after the command buffer: a `gq_job` each,
 // its records copied from the scratch at the command buffer's end (the scratch is not reused before then).
@@ -3147,6 +3474,10 @@ static const char *const mf_name[MF_CLASSES] = {"vertex first", "1-3", "4-15", "
 #define RG_CLASSES 5
 static int rg_class(u64 px) { return px == 0 ? 0 : px < 500000 ? 1 : px < 2000000 ? 2 : px < 8000000 ? 3 : 4; }
 static const char *const rg_class_name[RG_CLASSES] = {"0", "<0.5M", "0.5-2M", "2-8M", ">=8M"};
+// Render pass times by draw commands: none, 1, 2-7, 8-31, 32 or more.
+#define DC_CLASSES 5
+static int dc_class(uint32_t n) { return n == 0 ? 0 : n == 1 ? 1 : n < 8 ? 2 : n < 32 ? 3 : 4; }
+static const char *const dc_class_name[DC_CLASSES] = {"no draw", "1", "2-7", "8-31", "32+"};
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -3167,7 +3498,7 @@ static struct {
     double ms[3]; u64 enc[3], calls[3], submits, last_ns;
     double top_ms[5]; struct gt_rec top[5];
     // Render passes summed per size (the top five hide how many small ones add up).
-    struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
+    struct { uint32_t w, h; u64 passes, draws; double ms; } sz[32];
     // GPU time between one encoder's end and the next one's start in the same command buffer, by the
     // next encoder: compute by cause (ENC_*), then render, then blit, then (ENC_CAUSES + 2) any encoder
     // after one or more without timestamps, from the last that had them. `gap_none`: the next started
@@ -3186,23 +3517,70 @@ static struct {
     // commands before its first vertex one (passes with draws).
     double rg_prep_ms[2][3], rg_first_ms[DK_KINDS][3], rg_mf_ms[MF_CLASSES][3];
     u64 rg_prep_n[2][3], rg_first_n[DK_KINDS][3], rg_mf_n[MF_CLASSES][3];
+    // Render passes that continue the one before (`gt_rec.cont`; [1] with no pass prep jobs, [2] with), and all
+    // the others ([0]): their time, their draws, and the gaps before them.
+    double cont_ms[3], cont_gap_ms[3];
+    u64 cont_n[3], cont_draws[3], cont_gap_n[3];
+    // Render pass times (vertex stage start to fragment stage end, so with what the pass waited between its
+    // stages) by loaded attachments x area crossed with draw commands, and by stored attachments x area: what a
+    // pass costs with few draws at each class is its loads and stores, what grows with the draws is their work.
+    double pl_ms[RG_CLASSES][DC_CLASSES], ps_ms[RG_CLASSES];
+    u64 pl_n[RG_CLASSES][DC_CLASSES], ps_n[RG_CLASSES];
+    // Render passes' stages (four samples an encoder), by the pass's first draw command (DK_*) and by its draw commands
+    // (DC_CLASSES): [0] the vertex stage (start to end), [1] between the vertex stage's end and the fragment
+    // stage's start, [2] the fragment stage; passes with all four timestamps, and those without (a stage that
+    // did not run leaves no timestamp).
+    double st_first_ms[DK_KINDS][3], st_dc_ms[DC_CLASSES][3];
+    u64 st_first_n[DK_KINDS], st_dc_n[DC_CLASSES], st_none, two_only;
 } gt;
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
-#define GP_MAX 128
+#define GP_MAX 512
 static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
 static double gp_ms[GP_MAX];
 static int gp_n;
+// And render passes by the first render pipeline they set (a pass has many: its time goes to the first, as a
+// compute encoder's does), with the passes' vertex stage and fragment stage times apart (four samples an encoder): the 30
+// costliest every 5 s. `victory-gpu` logs each handle's shaders ("metal render pipeline").
+#define GR_MAX 1024
+static u64 gr_h[GR_MAX], gr_enc[GR_MAX], gr_calls[GR_MAX];
+static double gr_ms[GR_MAX], gr_vms[GR_MAX], gr_fms[GR_MAX];
+static int gr_n;
+// How many of each the 5 s lines name (the rest are summed in a line of their own).
+#define GP_TOP 30
+// Four samples an encoder (`GT_AT`): its start and end, and for a render pass (start of its vertex stage, end of its
+// fragment stage) also the end of its vertex stage and the start of its fragment stage, so a pass's time splits
+// into its geometry (vertex, or object and mesh stages as far as the GPU counts them there), the wait between the
+// stages and its fragments. 4 x GT_MAX timestamps are the 32768 bytes a counter sample buffer may hold; where the
+// device gives no buffer of that many (seen right after a command queue was replaced, with the old queue's
+// buffers still holding theirs), that command buffer takes two an encoder as before and its passes' stages are
+// not split: `gt_q` is the samples an encoder of the command buffer at hand (4 or 2), kept with it, so buffers
+// of both kinds in flight are each read as they were written.
+#define GT_AT(i) (gt_q * (i))
+// VICTORY_METAL_GPU_TIMES, for merging direct mesh draws (log only; written under the submit lock): the direct
+// mesh draws (K_DRAW_MESH), the runs they form (draws one after another in a pass with one render pipeline and
+// only arguments between: what one merged draw could take), the runs of one draw, the draws that follow another
+// direct mesh draw but start a new run, by the first command other than arguments between the two, and of those
+// the ones whose pipeline is the same (another depth-stencil state, or other state between).
+static _Atomic u64 dm_draws, dm_runs, dm_single, dm_same_pipe, dm_break[32];
+// And render pipelines by pass: passes that set one, the pipelines set (changes of pipeline), the different ones,
+// the sets of a pipeline the pass had set before (A, B, A: what sorting a pass's draws by pipeline would join),
+// and passes by their different pipelines (1, 2-3, 4-7, 8-15, 16 or more).
+static _Atomic u64 pp_passes, pp_sets, pp_distinct, pp_returns, pp_hist[5];
+// The same by pass size, for the sizes seen first in a window (under the submit lock; read with `gt_lock` held
+// too, so a line may miss a pass): where the sets of a pipeline set before are (shadow maps, the G-buffer).
+#define PPZ 16
+static struct { uint32_t w, h; u64 passes, sets, distinct, returns; } pp_sz[PPZ];
 // VICTORY_METAL_SPLIT_FNV's chains (under gt_lock): encoders by place, pipeline and what they run, and the
 // chains begun (their first encoders timed).
-#define SWT_MAX 256
-static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind, groups; double ms; } swt[SWT_MAX];
+#define SWT_MAX 2048
+static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind, groups, root; double ms; } swt[SWT_MAX];
 static int swt_n;
 static u64 swt_chains;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed)
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q)
 {
-    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
-    if (!data || data.length < 16 * (NSUInteger)n) return;
+    NSData *data = [sb resolveCounterRange:NSMakeRange(0, (NSUInteger)GT_AT(n))];
+    if (!data || data.length < 8 * (NSUInteger)GT_AT(n)) return;
     const uint64_t *t = data.bytes;
     MTLTimestamp cpu = 0, gpu = 0;
     [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
@@ -3211,11 +3589,30 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
     if (gt.ns_per_tick > 0) {
         for (int i = 0; i < n; i++) {
-            uint64_t a = t[2 * i], b = t[2 * i + 1];
+            uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
             if (a == ~0ull || b == ~0ull || b < a || (a == 0 && b != 0)) continue;
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            // A render pass's stages: vertex start `a`, vertex end, fragment start, fragment end `b`.
+            double vms = -1, wms = 0, fms = 0;
+            if (k == 1 && gt_q == 4) {
+                uint64_t ve = t[GT_AT(i) + 2], fs = t[GT_AT(i) + 3];
+                if (a && ve && fs && ve != ~0ull && fs != ~0ull && ve >= a && fs <= b) {
+                    vms = (double)(ve - a) * gt.ns_per_tick / 1e6;
+                    wms = fs > ve ? (double)(fs - ve) * gt.ns_per_tick / 1e6 : 0;
+                    fms = (double)(b - fs) * gt.ns_per_tick / 1e6;
+                    const int fk = rec[i].first < DK_KINDS ? (int)rec[i].first : DK_NONE, dc = dc_class(rec[i].dcmds);
+                    gt.st_first_ms[fk][0] += vms; gt.st_first_ms[fk][1] += wms; gt.st_first_ms[fk][2] += fms; gt.st_first_n[fk]++;
+                    gt.st_dc_ms[dc][0] += vms; gt.st_dc_ms[dc][1] += wms; gt.st_dc_ms[dc][2] += fms; gt.st_dc_n[dc]++;
+                } else gt.st_none++;
+            }
+            if (k == 1 && rec[i].pipe) {
+                int g = -1;
+                for (int j = 0; j < gr_n; j++) if (gr_h[j] == rec[i].pipe) { g = j; break; }
+                if (g < 0 && gr_n < GR_MAX) { g = gr_n++; gr_h[g] = rec[i].pipe; gr_ms[g] = 0; gr_vms[g] = 0; gr_fms[g] = 0; gr_enc[g] = 0; gr_calls[g] = 0; }
+                if (g >= 0) { gr_ms[g] += ms; gr_enc[g]++; gr_calls[g] += rec[i].dcmds; if (vms >= 0) { gr_vms[g] += vms; gr_fms[g] += fms; } }
+            }
             if (k == 0 && rec[i].pipe) {
                 int g = -1;
                 for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
@@ -3226,11 +3623,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 const struct gt_rec *r = &rec[i];
                 int s = -1;
                 for (int j = 0; j < swt_n; j++)
-                    if (swt[j].place == r->chain && swt[j].pipe == r->pipe && swt[j].ipipe == r->ipipe && swt[j].how == r->how) { s = j; break; }
+                    if (swt[j].place == r->chain && swt[j].pipe == r->pipe && swt[j].ipipe == r->ipipe && swt[j].how == r->how && swt[j].root == r->root) { s = j; break; }
                 if (s < 0 && swt_n < SWT_MAX) {
                     s = swt_n++;
                     memset(&swt[s], 0, sizeof swt[s]);
-                    swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe; swt[s].ipipe = r->ipipe;
+                    swt[s].place = r->chain; swt[s].how = r->how; swt[s].pipe = r->pipe; swt[s].ipipe = r->ipipe; swt[s].root = r->root;
                     swt[s].gx = r->gx; swt[s].gy = r->gy; swt[s].gz = r->gz; swt[s].tx = r->tx; swt[s].ty = r->ty; swt[s].tz = r->tz;
                 }
                 if (s >= 0) { swt[s].ms += ms; swt[s].enc++; swt[s].calls += r->calls; swt[s].ind += r->ind; swt[s].groups += r->groups; }
@@ -3238,9 +3635,15 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
             if (k == 1) {
                 int b = -1;
-                for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
-                if (b < 0) for (int j = 0; j < 12; j++) if (!gt.sz[j].passes) { b = j; gt.sz[j].w = rec[i].w; gt.sz[j].h = rec[i].h; break; }
+                for (int j = 0; j < 32; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
+                if (b < 0) for (int j = 0; j < 32; j++) if (!gt.sz[j].passes) { b = j; gt.sz[j].w = rec[i].w; gt.sz[j].h = rec[i].h; break; }
                 if (b >= 0) { gt.sz[b].passes++; gt.sz[b].draws += rec[i].calls; gt.sz[b].ms += ms; }
+                const int cc = rec[i].cont < 3 ? (int)rec[i].cont : 0;
+                gt.cont_ms[cc] += ms; gt.cont_n[cc]++; gt.cont_draws[cc] += rec[i].calls;
+                const u64 area = (u64)rec[i].w * rec[i].h;
+                const int lc = rg_class(rec[i].loads * area), sc = rg_class(rec[i].stores * area), dc = dc_class(rec[i].dcmds);
+                gt.pl_ms[lc][dc] += ms; gt.pl_n[lc][dc]++;
+                gt.ps_ms[sc] += ms; gt.ps_n[sc]++;
             }
             int worst = 0;
             for (int j = 1; j < 5; j++) if (gt.top_ms[j] < gt.top_ms[worst]) worst = j;
@@ -3253,7 +3656,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         uint64_t last_end = 0;
         int across = 0, last_i = -1;
         for (int i = 0; i < n; i++) {
-            uint64_t start_cur = t[2 * i], end_cur = t[2 * i + 1];
+            uint64_t start_cur = t[GT_AT(i)], end_cur = t[GT_AT(i) + 1];
             if (!start_cur || !end_cur || start_cur == ~0ull || end_cur == ~0ull || end_cur < start_cur) {
                 gt.gap_unsampled++;
                 if (last_end) across = 1;
@@ -3275,6 +3678,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                             int lc = rg_class((u64)rec[i].loads * rec[i].w * rec[i].h);
                             gt.rg_prev_ms[pk] += ms; gt.rg_prev_n[pk]++;
                             gt.rg_load_ms[lc] += ms; gt.rg_load_n[lc]++;
+                            { const int cc = rec[i].cont < 3 ? (int)rec[i].cont : 0; gt.cont_gap_ms[cc] += ms; gt.cont_gap_n[cc]++; }
                             if (pk == ENC_CAUSES) {
                                 int sc = rg_class((u64)pr->stores * pr->w * pr->h);
                                 gt.rg_rr_ms[sc][lc] += ms; gt.rg_rr_n[sc][lc]++;
@@ -3296,6 +3700,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     if ((u64)n > gt.max_n) gt.max_n = (u64)n;
     if (n >= GT_MAX) gt.full_cbs++;
     gt.untimed += (u64)(untimed > 0 ? untimed : 0);
+    if (gt_q != 4) gt.two_only++;
     gt.submits++;
     u64 now = now_ns();
     if (now - gt.last_ns > 5000000000ull) {
@@ -3387,16 +3792,83 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
         }
         if (gt.last_ns && gp_n) {
-            for (int r = 0; r < 10; r++) {
+            // The GP_TOP costliest (with their container's hash, as "compute pipeline ... fnv" gives it), then
+            // all the others in one line: every encoder's time is in one of the two.
+            for (int r = 0; r < GP_TOP; r++) {
                 int best = -1;
                 for (int j = 0; j < gp_n; j++) if (gp_ms[j] > 0 && (best < 0 || gp_ms[j] > gp_ms[best])) best = j;
                 if (best < 0) break;
-                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %#llx %.0f ms in %llu encoders, %llu dispatches\n",
-                        gp_h[best], gp_ms[best], gp_enc[best], gp_calls[best]);
+                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %#llx %.0f ms in %llu encoders, %llu dispatches, fnv %016llx, %.1f us an encoder\n",
+                        gp_h[best], gp_ms[best], gp_enc[best], gp_calls[best], pf_find(gp_h[best]),
+                        gp_enc[best] ? gp_ms[best] * 1000.0 / (double)gp_enc[best] : 0.0);
                 gp_ms[best] = -1;
             }
-            gp_n = 0;
+            double rest_ms = 0; u64 rest_enc = 0, rest_calls = 0, rest_n = 0;
+            for (int j = 0; j < gp_n; j++) if (gp_ms[j] > 0) { rest_ms += gp_ms[j]; rest_enc += gp_enc[j]; rest_calls += gp_calls[j]; rest_n++; }
+            if (rest_n)
+                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %llu other first pipelines %.0f ms in %llu encoders, %llu dispatches%s\n",
+                        rest_n, rest_ms, rest_enc, rest_calls, gp_n >= GP_MAX ? " (the table was full: more went uncounted)" : "");
         }
+        gp_n = 0;
+        if (gt.last_ns && gr_n) {
+            for (int r = 0; r < GP_TOP; r++) {
+                int best = -1;
+                for (int j = 0; j < gr_n; j++) if (gr_ms[j] > 0 && (best < 0 || gr_ms[j] > gr_ms[best])) best = j;
+                if (best < 0) break;
+                fprintf(stderr, "victory_metal: gpu by render pipeline (5 s; a pass's first): %#llx %.0f ms in %llu passes, %llu draw commands; "
+                        "vertex stage %.0f ms, fragment stage %.0f ms\n",
+                        gr_h[best], gr_ms[best], gr_enc[best], gr_calls[best], gr_vms[best], gr_fms[best]);
+                gr_ms[best] = -1;
+            }
+            double rest_ms = 0; u64 rest_enc = 0, rest_n = 0;
+            for (int j = 0; j < gr_n; j++) if (gr_ms[j] > 0) { rest_ms += gr_ms[j]; rest_enc += gr_enc[j]; rest_n++; }
+            if (rest_n)
+                fprintf(stderr, "victory_metal: gpu by render pipeline (5 s; a pass's first): %llu others %.0f ms in %llu passes%s\n",
+                        rest_n, rest_ms, rest_enc, gr_n >= GR_MAX ? " (the table was full: more went uncounted)" : "");
+        }
+        gr_n = 0;
+        if (gt.last_ns) {
+            char line[1500]; int n = snprintf(line, sizeof line, "victory_metal: render pass stages (5 s; vertex stage/between/fragment stage ms, passes) by first draw:");
+            for (int fk = 0; fk < DK_KINDS; fk++)
+                if (gt.st_first_n[fk] && n < (int)sizeof line - 100)
+                    n += snprintf(line + n, sizeof line - n, " %s %.0f/%.0f/%.0f %llu;", dk_name[fk], gt.st_first_ms[fk][0],
+                                  gt.st_first_ms[fk][1], gt.st_first_ms[fk][2], gt.st_first_n[fk]);
+            n += snprintf(line + n, sizeof line - n, " by draw commands:");
+            for (int d = 0; d < DC_CLASSES; d++)
+                if (gt.st_dc_n[d] && n < (int)sizeof line - 100)
+                    n += snprintf(line + n, sizeof line - n, " %s %.0f/%.0f/%.0f %llu;", dc_class_name[d], gt.st_dc_ms[d][0],
+                                  gt.st_dc_ms[d][1], gt.st_dc_ms[d][2], gt.st_dc_n[d]);
+            snprintf(line + n, sizeof line - n, " passes without all four timestamps %llu; command buffers with two samples an encoder %llu",
+                     gt.st_none, gt.two_only);
+            fprintf(stderr, "%s\n", line);
+            // Direct mesh draws and the runs a merged draw could take; pipelines by pass.
+            u64 dd = atomic_exchange(&dm_draws, 0), dr = atomic_exchange(&dm_runs, 0), ds = atomic_exchange(&dm_single, 0);
+            u64 dp = atomic_exchange(&dm_same_pipe, 0);
+            n = snprintf(line, sizeof line, "victory_metal: direct mesh draws (5 s): %llu draws in %llu runs of one pipeline with only arguments "
+                         "between (%llu runs of one draw); a draw after another starts a new run at:", dd, dr, ds);
+            for (int q = 0; q < 32; q++) {
+                u64 v = atomic_exchange(&dm_break[q], 0);
+                if (v && n < (int)sizeof line - 120) n += snprintf(line + n, sizeof line - n, " %s %llu;", k_name[q], v);
+            }
+            snprintf(line + n, sizeof line - n, " of them with the same pipeline %llu; merged (VICTORY_MERGE_DIRECT): %llu runs of %llu draws", dp,
+                     atomic_exchange(&dmm_runs, 0), atomic_exchange(&dmm_draws, 0));
+            fprintf(stderr, "%s\n", line);
+            u64 ph[5];
+            for (int q = 0; q < 5; q++) ph[q] = atomic_exchange(&pp_hist[q], 0);
+            fprintf(stderr, "victory_metal: render pipelines by pass (5 s): %llu passes set %llu pipelines, %llu different ones, %llu sets of one the "
+                    "pass had set before; passes by different pipelines: 1 %llu, 2-3 %llu, 4-7 %llu, 8-15 %llu, 16+ %llu\n",
+                    atomic_exchange(&pp_passes, 0), atomic_exchange(&pp_sets, 0), atomic_exchange(&pp_distinct, 0),
+                    atomic_exchange(&pp_returns, 0), ph[0], ph[1], ph[2], ph[3], ph[4]);
+            n = snprintf(line, sizeof line, "victory_metal: render pipelines by pass size (5 s; passes/pipelines set/different/set before):");
+            for (int q = 0; q < PPZ; q++)
+                if (pp_sz[q].passes && pp_sz[q].sets > pp_sz[q].passes && n < (int)sizeof line - 90)
+                    n += snprintf(line + n, sizeof line - n, " %ux%u %llu/%llu/%llu/%llu;", pp_sz[q].w, pp_sz[q].h, pp_sz[q].passes, pp_sz[q].sets,
+                                  pp_sz[q].distinct, pp_sz[q].returns);
+            fprintf(stderr, "%s\n", line);
+            memset(pp_sz, 0, sizeof pp_sz);
+        }
+        memset(gt.st_first_ms, 0, sizeof gt.st_first_ms); memset(gt.st_first_n, 0, sizeof gt.st_first_n);
+        memset(gt.st_dc_ms, 0, sizeof gt.st_dc_ms); memset(gt.st_dc_n, 0, sizeof gt.st_dc_n); gt.st_none = 0; gt.two_only = 0;
         if (gt.last_ns && swt_n) {
             // In chain order; at one place, the costliest first.
             double total = 0;
@@ -3406,7 +3878,8 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 int best = -1;
                 for (int j = 0; j < swt_n; j++) {
                     if (swt[j].ms < 0) continue;
-                    if (best < 0 || swt[j].place < swt[best].place || (swt[j].place == swt[best].place && swt[j].ms > swt[best].ms)) best = j;
+                    if (best < 0 || swt[j].root < swt[best].root
+                        || (swt[j].root == swt[best].root && (swt[j].place < swt[best].place || (swt[j].place == swt[best].place && swt[j].ms > swt[best].ms)))) best = j;
                 }
                 if (best < 0) break;
                 char what[240];
@@ -3427,18 +3900,45 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     snprintf(grp, sizeof grp, "; %llu groups, %.0f per encoder, %.3f us per group", swt[best].groups,
                              (double)swt[best].groups / (double)swt[best].enc,
                              swt[best].groups ? swt[best].ms * 1000.0 / (double)swt[best].groups : 0.0);
-                fprintf(stderr, "victory_metal:   chain %3u: %s: %.2f ms in %llu encoders (%.0f us each)%s\n", swt[best].place, what,
-                        swt[best].ms, swt[best].enc, swt[best].enc ? swt[best].ms * 1000.0 / (double)swt[best].enc : 0.0, grp);
+                fprintf(stderr, "victory_metal:   chain of %016llx %3u: %s: %.2f ms in %llu encoders (%.0f us each)%s\n", pf_find(swt[best].root),
+                        swt[best].place, what, swt[best].ms, swt[best].enc, swt[best].enc ? swt[best].ms * 1000.0 / (double)swt[best].enc : 0.0, grp);
                 swt[best].ms = -1;
             }
         }
         swt_n = 0; swt_chains = 0;
         if (gt.last_ns) {
-            char line[400]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
-            for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
+            char line[2600]; int n = snprintf(line, sizeof line, "victory_metal: render passes by size (5 s):");
+            for (int j = 0; j < 32; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
                 n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms;", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms);
             fprintf(stderr, "%s\n", line);
+            fprintf(stderr, "victory_metal: render passes continuing the one before (5 s; same targets, no clear, nothing or only "
+                    "barriers between): without pass prep jobs %llu passes %llu draws %.0f ms, gaps before them %.0f ms/%llu; with "
+                    "pass prep jobs %llu passes %llu draws %.0f ms, gaps before them %.0f ms/%llu; all other passes %llu passes "
+                    "%llu draws %.0f ms, gaps before them %.0f ms/%llu\n",
+                    gt.cont_n[1], gt.cont_draws[1], gt.cont_ms[1], gt.cont_gap_ms[1], gt.cont_gap_n[1],
+                    gt.cont_n[2], gt.cont_draws[2], gt.cont_ms[2], gt.cont_gap_ms[2], gt.cont_gap_n[2],
+                    gt.cont_n[0], gt.cont_draws[0], gt.cont_ms[0], gt.cont_gap_ms[0], gt.cont_gap_n[0]);
         }
+        if (gt.last_ns) {
+            char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: render pass times (5 s; ms/passes) by loaded attachments x area, each by draw commands:");
+            for (int l = 0; l < RG_CLASSES; l++) {
+                u64 any = 0;
+                for (int d = 0; d < DC_CLASSES; d++) any += gt.pl_n[l][d];
+                if (!any) continue;
+                n += snprintf(line + n, sizeof line - n, " %s:", rg_class_name[l]);
+                for (int d = 0; d < DC_CLASSES; d++)
+                    if (gt.pl_n[l][d]) n += snprintf(line + n, sizeof line - n, " %s %.0f/%llu,", dc_class_name[d], gt.pl_ms[l][d], gt.pl_n[l][d]);
+                line[n - 1] = ';';
+            }
+            n += snprintf(line + n, sizeof line - n, " by stored attachments x area:");
+            for (int c = 0; c < RG_CLASSES; c++)
+                if (gt.ps_n[c]) n += snprintf(line + n, sizeof line - n, " %s %.0f/%llu;", rg_class_name[c], gt.ps_ms[c], gt.ps_n[c]);
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.pl_ms, 0, sizeof gt.pl_ms); memset(gt.pl_n, 0, sizeof gt.pl_n);
+        memset(gt.ps_ms, 0, sizeof gt.ps_ms); memset(gt.ps_n, 0, sizeof gt.ps_n);
+        memset(gt.cont_ms, 0, sizeof gt.cont_ms); memset(gt.cont_gap_ms, 0, sizeof gt.cont_gap_ms);
+        memset(gt.cont_n, 0, sizeof gt.cont_n); memset(gt.cont_draws, 0, sizeof gt.cont_draws); memset(gt.cont_gap_n, 0, sizeof gt.cont_gap_n);
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
@@ -3465,8 +3965,22 @@ static NTSTATUS submit(void *p)
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
-        id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        recover_queue_locked();
+        // VICTORY_METAL_ERROR_DETAIL=1: the same buffer (no retained references) with its encoders' execution status
+        // kept for `report_error`; `ed_n` numbers its encoders in the order they are opened.
+        const int ed = error_detail();
+        unsigned ed_n = 0;
+        id<MTLCommandBuffer> commands;
+        if (ed) {
+            MTLCommandBufferDescriptor *cbd = [MTLCommandBufferDescriptor new];
+            cbd.retainedReferences = NO;
+            cbd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+            commands = [queue commandBufferWithDescriptor:cbd];
+        } else {
+            commands = [queue commandBufferWithUnretainedReferences];
+        }
         id<MTLCounterSampleBuffer> gt_sb = nil;
+        int gt_q = 4; // samples an encoder in `gt_sb` (GT_AT)
         struct gt_rec gt_rec[GT_MAX];
         int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
@@ -3474,8 +3988,18 @@ static NTSTATUS submit(void *p)
             MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
             sd.counterSet = gt_set;
             sd.storageMode = MTLStorageModeShared;
-            sd.sampleCount = 2 * GT_MAX;
+            sd.sampleCount = (NSUInteger)GT_AT(GT_MAX);
             gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
+            if (!gt_sb) {
+                // No buffer of four samples an encoder now: this command buffer's takes two.
+                static _Atomic int told;
+                if (!atomic_exchange(&told, 1))
+                    fprintf(stderr, "victory_metal: GPU timestamps: no sample buffer of %d samples for a command buffer; two an encoder there, "
+                            "its render pass stages not split (counted in the \"render pass stages\" line)\n", 4 * GT_MAX);
+                gt_q = 2;
+                sd.sampleCount = (NSUInteger)GT_AT(GT_MAX);
+                gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
+            }
         }
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -3487,14 +4011,19 @@ static NTSTATUS submit(void *p)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
-        // VICTORY_METAL_RR_FRAG_WAIT=1: the last encoder ended (0 none, 1 compute, 2 blit, 3 render) and whether a
-        // barrier came since the last render pass began; a pass right after a pass, with no barrier since the one
-        // before began, waits for the fence only before its fragment stage, so its vertex/object/mesh work overlaps.
-        static int rr_frag_wait = -1;
-        if (rr_frag_wait < 0) { const char *e = getenv("VICTORY_METAL_RR_FRAG_WAIT"); rr_frag_wait = e && strcmp(e, "0") != 0; }
+        // VICTORY_METAL_RR_FRAG_WAIT (`rr_frag_level`): the last encoder ended (0 none, 1 compute, 2 blit, 3 render)
+        // and whether a barrier came since the last render pass began; a pass right after a pass, with no barrier
+        // since the one before began (level 1) or with (2), waits for the fence only before its fragment stage, so its
+        // vertex/object/mesh work overlaps. Level 3: `prep_gonly` whether the open compute encoder is a pass prep
+        // encoder opened right after a render pass (it waits and updates `gfence` only), `after_gonly` whether the
+        // last encoder ended was one (the pass after it waits for `gfence` before its geometry, `fence` before its
+        // fragment stage); `g3` whether compute and blit encoders update `gfence` too.
+        const int rr_frag_wait = rr_frag_level(), g3 = rr_frag_wait >= 3;
+        int prep_gonly = 0, after_gonly = 0;
         int last_enc = 0, bar_since_render = 1;
         int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
         int sw_chain = 0; // VICTORY_METAL_SPLIT_FNV: the place of the next compute encoder in a chain, 0 in none
+        u64 sw_root = 0;  // and the listed pipeline that began that chain (each place's `gt_rec.root`)
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
         // on the same UAV without an intervening UAV barrier.
@@ -3512,11 +4041,20 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0;
+        // VICTORY_METAL_ERROR_DETAIL=1: a compute encoder's label names why it was opened; ED_POST leaves a signpost
+        // for a pipeline an encoder sets (a compute pipeline's FNV when it is known, as VICTORY_METAL_GPU_TIMES logs it).
+        static const char *const ED_CAUSE[ENC_CAUSES] = { "title", "pass prep", "indirect split", "depth sync", "clear uav" };
+#define ED_POST(enc, what, handle) do { if (ed) { u64 ed_f = pf_find(handle); \
+            [(enc) insertDebugSignpost:ed_f ? [NSString stringWithFormat:@"%s %#llx fnv %016llx", (what), (unsigned long long)(handle), (unsigned long long)ed_f] \
+                                            : [NSString stringWithFormat:@"%s %#llx", (what), (unsigned long long)(handle)]]; } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { last_enc = 1; [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { last_enc = 2; [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { last_enc = 3; [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_COMPUTE if (compute) { last_enc = 1; if (gt_cur && gt_cur->kind == 0 && gt_cur->chain) gt_cur->root = sw_root; \
+            if (prep_gonly) { [compute updateFence:gfence]; after_gonly = 1; } \
+            else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
+            prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
+#define END_RENDER if (render) { last_enc = 3; after_gonly = 0; [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
             atomic_fetch_add(&enc_cause[compute_cause], 1); \
@@ -3524,34 +4062,37 @@ static NTSTATUS submit(void *p)
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
-                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
-                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
+                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = GT_AT(gt_n); \
+                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = GT_AT(gt_n) + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
                 gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->cause = (uint32_t)compute_cause; \
             } else { \
                 gt_cur = NULL; if (gt_sb) gt_untimed++; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
-            [compute waitForFence:fence]; } \
+            if (ed) compute.label = [NSString stringWithFormat:@"compute %u (%s%s)", ed_n++, ED_CAUSE[compute_cause < ENC_CAUSES ? compute_cause : 0], want_conc ? ", concurrent" : ""]; \
+            if (g3 && compute_cause == ENC_PASS_PREP && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
+            else [compute waitForFence:fence]; } \
         compute_cause = ENC_TITLE;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
-                bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
-                bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
+                bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = GT_AT(gt_n); \
+                bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = GT_AT(gt_n) + 1; \
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
                 gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; \
             } else { \
                 gt_cur = NULL; if (gt_sb) gt_untimed++; \
                 blit = [commands blitCommandEncoder]; \
             } \
+            if (ed) blit.label = [NSString stringWithFormat:@"blit %u", ed_n++]; \
             [blit waitForFence:fence]; } \
         if (gt_cur && gt_cur->kind == 2) gt_cur->calls++;
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
-        u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
+        u64 indirect = 0, dmesh = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
@@ -3568,6 +4109,10 @@ static NTSTATUS submit(void *p)
                 // grid end, merged arguments and job (a run has two draws or more).
                 if (w[i + 1] == 3) scratch_bytes += 96;
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
+            } else if (k == K_DRAW_MESH && l == 7) {
+                // A merged run of direct draws: a draw's first group, and its share of the run's header and end.
+                dmesh++;
+                scratch_bytes += 64;
             } else if (k == K_MARGS && l == 10) {
                 // The merged draw's arguments and the restored ones after it; its table rows.
                 tlab_bytes += 2 * ((w[i + 3] + 15) & ~15ull);
@@ -3586,15 +4131,24 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
-        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0, dmesh_seen = 0;
+        int32_t *dm_role = NULL; // per direct mesh draw: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
+        // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
+        const int mq_on = mesh_count_on();
+        struct mq_job *mq = NULL;
+        int mq_n = 0, mq_cap = 0;
+#define MQ_ADD(at_off, what, thr) do { if (mq_on) { \
+            if (mq_n == mq_cap) { int cap = mq_cap ? 2 * mq_cap : 256; struct mq_job *more = realloc(mq, (size_t)cap * sizeof *mq); if (more) { mq = more; mq_cap = cap; } } \
+            if (mq_n < mq_cap) mq[mq_n++] = (struct mq_job){ (at_off), (uint32_t)(what), (uint32_t)(thr) }; } } while (0)
         struct gq_job *gq = NULL; // VICTORY_METAL_SPLIT_FNV: indirect dispatches whose groups are read back
         int gq_n = 0, gq_cap = 0;
         int32_t *merge_role = NULL; // per indirect: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
         struct merge_run *merge_runs = NULL;
         u64 merge_runs_n = 0, merge_runs_cap = 0;
         const u64 *last_args[4] = {NULL, NULL, NULL, NULL}; // the last K_ARGS operands by stage, to restore after a merged draw
-        u64 done_serial = (indirect || tlab_bytes) ? event.signaledValue : 0;
-        if (indirect) {
+        const int direct_runs = dmesh >= 2 && merge_draws_on();
+        u64 done_serial = (indirect || direct_runs || tlab_bytes) ? event.signaledValue : 0;
+        if (indirect || direct_runs) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
@@ -3616,8 +4170,9 @@ static NTSTATUS submit(void *p)
                 }
             }
             if (scratch) memset(scratch.contents, 0, 16);
-            clamped_at = calloc(indirect, sizeof(u64));
-            if (merge_draws_on()) merge_role = calloc(indirect, sizeof(int32_t));
+            if (indirect) clamped_at = calloc(indirect, sizeof(u64));
+            if (indirect && merge_draws_on()) merge_role = calloc(indirect, sizeof(int32_t));
+            if (direct_runs && scratch) dm_role = calloc(dmesh, sizeof(int32_t));
         }
         static u64 tlab_serial[32];
         static __strong id<MTLBuffer> tlab_buf[32];
@@ -3656,26 +4211,79 @@ static NTSTATUS submit(void *p)
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0;
+        // The open pass's run of direct mesh draws and its pipelines (`dm_*`, `pp_*`; past 64 different pipelines
+        // every further one counts as new).
+        int dmr_prev = 0, dmr_args_only = 0, dmr_len = 0, pp_n = 0, pp_sets_here = 0, pp_returns_here = 0;
+        u64 dmr_pipe = 0, dmr_breaker = 0, pp_seen[64];
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
+            if (!bpx_open && kind != K_PASS && kind != K_END_PASS)
+                bpx_between |= kind == K_BARRIER ? 1u
+                             : kind == K_DISPATCH || kind == K_SYNC_DEPTH || kind == K_AMBIENT || kind == K_CLEAR_UAV
+                               || (kind == K_INDIRECT && len == 17 && o[0] == 2) ? 2u
+                             : kind == K_COPY || kind == K_FILL || kind == K_UPLOAD || kind == K_DOWNLOAD || kind == K_COPY_TEXTURE ? 4u : 8u;
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
+            if (gt_sb && render) {
+                // Direct mesh draws' runs and the pass's pipelines (`dm_*`, `pp_*`), before the command runs:
+                // `cur_rpipe` is still the pipeline before a K_RENDER_PIPELINE here.
+                if (kind == K_DRAW_MESH) {
+                    atomic_fetch_add(&dm_draws, 1);
+                    if (dmr_prev && dmr_args_only && dmr_pipe == cur_rpipe) dmr_len++;
+                    else {
+                        if (dmr_prev) {
+                            atomic_fetch_add(&dm_break[dmr_breaker < 32 ? dmr_breaker : 31], 1);
+                            if (dmr_pipe == cur_rpipe) atomic_fetch_add(&dm_same_pipe, 1);
+                            if (dmr_len == 1) atomic_fetch_add(&dm_single, 1);
+                        }
+                        atomic_fetch_add(&dm_runs, 1);
+                        dmr_len = 1;
+                    }
+                    dmr_prev = 1; dmr_args_only = 1; dmr_pipe = cur_rpipe; dmr_breaker = 0;
+                } else if (kind != K_ARGS && kind != K_MARGS && kind != K_END_PASS && kind != K_PASS) {
+                    if (dmr_args_only) dmr_breaker = kind;
+                    dmr_args_only = 0;
+                }
+                if (kind == K_RENDER_PIPELINE && len == 3 && o[0] != cur_rpipe) {
+                    int seen = 0;
+                    for (int q = 0; q < pp_n; q++) if (pp_seen[q] == o[0]) { seen = 1; break; }
+                    pp_sets_here++;
+                    if (seen) pp_returns_here++;
+                    else { if (pp_n < 64) pp_seen[pp_n] = o[0]; pp_n++; }
+                }
+                if (kind == K_END_PASS || kind == K_PASS) { // (a pass also ends where the next begins)
+                    if (dmr_prev && dmr_len == 1) atomic_fetch_add(&dm_single, 1);
+                    dmr_prev = 0; dmr_len = 0;
+                    if (pp_n) {
+                        atomic_fetch_add(&pp_passes, 1); atomic_fetch_add(&pp_sets, (u64)pp_sets_here);
+                        atomic_fetch_add(&pp_distinct, (u64)pp_n); atomic_fetch_add(&pp_returns, (u64)pp_returns_here);
+                        atomic_fetch_add(&pp_hist[pp_n == 1 ? 0 : pp_n < 4 ? 1 : pp_n < 8 ? 2 : pp_n < 16 ? 3 : 4], 1);
+                        int z = -1;
+                        for (int q = 0; q < PPZ; q++) if (pp_sz[q].passes && pp_sz[q].w == (uint32_t)pass_w && pp_sz[q].h == (uint32_t)pass_h) { z = q; break; }
+                        if (z < 0) for (int q = 0; q < PPZ; q++) if (!pp_sz[q].passes) { z = q; pp_sz[q].w = (uint32_t)pass_w; pp_sz[q].h = (uint32_t)pass_h; break; }
+                        if (z >= 0) { pp_sz[z].passes++; pp_sz[z].sets += (u64)pp_sets_here; pp_sz[z].distinct += (u64)pp_n; pp_sz[z].returns += (u64)pp_returns_here; }
+                    }
+                    pp_n = 0; pp_sets_here = 0; pp_returns_here = 0;
+                }
+            }
             if (gt_cur && gt_cur->kind == 1 && render) {
                 // A draw command's kind, before it runs: indirect draws by kind (0 and 1 vertex, 3 mesh, 4 and 5
                 // the geometry emulation; a merged run's head draws mesh, the draws after it nothing).
                 int dk = DK_NONE;
                 if (kind == K_DRAW || kind == K_DRAW_INDEXED) dk = DK_VERTEX;
+                else if (kind == K_DRAW_MESH && dm_role && dmesh_seen < dmesh && dm_role[dmesh_seen] < 0) dk = DK_NONE;
                 else if (kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY) dk = DK_MESH;
                 else if (kind == K_INDIRECT && len == 17 && o[0] != 2 && o[4]) {
                     int32_t role = merge_role && indirect_seen < indirect ? merge_role[indirect_seen] : 0;
                     dk = role < 0 ? DK_NONE : role > 0 || o[0] >= 3 ? DK_MESH_INDIRECT : DK_VERTEX_INDIRECT;
                 }
                 if (dk != DK_NONE) {
+                    gt_cur->dcmds++;
                     if (gt_cur->first == DK_NONE) gt_cur->first = (uint32_t)dk;
                     if (dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT) gt_cur->vtx = 1;
                     else if (!gt_cur->vtx) gt_cur->mesh_first++;
@@ -3689,7 +4297,11 @@ static NTSTATUS submit(void *p)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
-                    if (clamped_at && clamped_at[k]) {
+                    // VICTORY_METAL_INDIRECT_NO_CLAMP=1: straight from the title's records.
+                    const int direct = indirect_direct(o);
+                    if (direct) {
+                        off = 0;
+                    } else if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
                         // Batch all consecutive kind-2 K_INDIRECTs up to the next barrier/non-compute command.
@@ -3698,7 +4310,7 @@ static NTSTATUS submit(void *p)
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
+                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1)) n_jobs++;
                                 sk++;
                             } else if (skind != K_DISPATCH) {
                                 break;
@@ -3715,7 +4327,7 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    if (!clamped_at[sk] && co[4] && co[1]) {
+                                    if (!clamped_at[sk] && co[4] && co[1] && !indirect_direct(co)) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
                                         __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);
@@ -3743,8 +4355,11 @@ static NTSTATUS submit(void *p)
                             if (compute_dirty) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 compute_dirty = 0;
+                                atomic_fetch_add(&ic_n[IC_BAR_BEFORE], 1);
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                            atomic_fetch_add(&ic_n[IC_RUNS], 1);
+                            atomic_fetch_add(&ic_n[IC_JOBS], ji);
                             // End and restart the compute encoder so the indirect command
                             // processor waits on the MTLFence before reading clamped args
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
@@ -3758,7 +4373,9 @@ static NTSTATUS submit(void *p)
                             if (no_split) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 RESET_COMPUTE_CACHE();
+                                atomic_fetch_add(&ic_n[IC_BAR_AFTER], 1);
                             } else {
+                                atomic_fetch_add(&ic_n[IC_SPLITS], 1);
                                 // In a chain, an encoder holding only this clamp is a place of its own.
                                 if (sw_chain && gt_cur && gt_cur->kind == 0 && !gt_cur->calls && !gt_cur->ind && !gt_cur->chain) {
                                     gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 2;
@@ -3775,6 +4392,7 @@ static NTSTATUS submit(void *p)
                     // VICTORY_METAL_SPLIT_FNV: as for a dispatch (K_DISPATCH); ending the encoder here also orders
                     // the clamp before the indirect fetch, as the split does.
                     if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && split_pipe(o[8])) {
+                        sw_root = o[8];
                         if (gt_cur->calls || gt_cur->ind) {
                             gt_cur->chain = 1; gt_cur->how = 3;
                             END_COMPUTE
@@ -3789,7 +4407,7 @@ static NTSTATUS submit(void *p)
                             gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
                         }
                         gt_cur->ind += (uint32_t)records;
-                        if (split_n && scratch) {
+                        if (split_n && scratch && !direct) {
                             if (gq_n == gq_cap) {
                                 int cap = gq_cap ? 2 * gq_cap : 64;
                                 struct gq_job *more = realloc(gq, (size_t)cap * sizeof *gq);
@@ -3798,7 +4416,7 @@ static NTSTATUS submit(void *p)
                             if (gq_n < gq_cap) gq[gq_n++] = (struct gq_job){ (int)(gt_cur - gt_rec), (uint32_t)records, off };
                         }
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; ED_POST(compute, "indirect dispatch", o[8]); }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -3811,9 +4429,21 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
-                    for (u64 r = 0; r < records; r++)
-                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
-                                                 threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                    if (direct) {
+                        // Each record's first three words are its groups, where the title wrote them.
+                        __unsafe_unretained id<MTLBuffer> records_buffer = OBJ(o[1]);
+                        for (u64 r = 0; r < records; r++)
+                            [compute dispatchThreadgroupsWithIndirectBuffer:records_buffer indirectBufferOffset:o[2] + o[3] * r
+                                                     threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        atomic_fetch_add(&ic_n[IC_DIRECT], 1);
+                        atomic_fetch_add(&ic_n[IC_DIRECT_RECORDS], records);
+                    } else {
+                        for (u64 r = 0; r < records; r++)
+                            [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
+                                                     threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        atomic_fetch_add(&ic_n[IC_CLAMPED], 1);
+                        atomic_fetch_add(&ic_n[IC_CLAMPED_RECORDS], records);
+                    }
                     compute_dirty = 1;
                     if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                     break;
@@ -3833,6 +4463,7 @@ static NTSTATUS submit(void *p)
                     [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:mr->args_off
                                        threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                                          threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                    MQ_ADD(mr->args_off, MQ_MERGED, o[8] * o[9] * o[10]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
                     if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
                     for (int st = 1; st <= 2; st++) {
@@ -3866,6 +4497,7 @@ static NTSTATUS submit(void *p)
                         [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec + 20
                                            threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                                              threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+                        MQ_ADD(rec + 20, MQ_GEOMETRY, prims);
                     }
                     break;
                 }
@@ -3876,10 +4508,12 @@ static NTSTATUS submit(void *p)
                     else if (o[0] == 1)
                         [render drawIndexedPrimitives:(MTLPrimitiveType)o[8] indexType:o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                           indexBuffer:OBJ(o[10]) indexBufferOffset:o[11] indirectBuffer:scratch indirectBufferOffset:rec];
-                    else
+                    else {
                         [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec
                                            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                                              threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                        MQ_ADD(rec, MQ_INDIRECT, o[8] * o[9] * o[10]);
+                    }
                 }
                 rect_expanded_next = 0;
                 break;
@@ -3910,6 +4544,7 @@ static NTSTATUS submit(void *p)
                 // of its own. An encoder already holding work (indirect dispatches, as every encoder after a
                 // clamp's split begins; or other dispatches) ends first, and that work is the chain's place 1.
                 if (split_n && !sw_chain && gt_cur && gt_cur->kind == 0 && compute && split_pipe(o[0])) {
+                    sw_root = o[0];
                     if (gt_cur->calls || gt_cur->ind) {
                         gt_cur->chain = 1; gt_cur->how = 3;
                         END_COMPUTE
@@ -3924,7 +4559,7 @@ static NTSTATUS submit(void *p)
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                     if (sw_chain) gt_cur->chain = (uint32_t)sw_chain;
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; ED_POST(compute, "dispatch", o[0]); }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -3998,6 +4633,24 @@ static NTSTATUS submit(void *p)
                         if (same) { atomic_fetch_add(&bp_same, 1); if (!clear) atomic_fetch_add(&bp_merge, 1); }
                     }
                     memcpy(cur_begin, o, 52 * sizeof(u64)); have_cur = 1; adj = 0;
+                }
+                // The pass against the one before it, whatever lay between (`bpx_*`).
+                int bpx_cont = 0;
+                if (len >= 53) {
+                    if (bpx_have) {
+                        const unsigned bw = bpx_between;
+                        const int b = bw == 0 ? BPB_NONE : bw == 1 ? BPB_BARRIER : (bw & ~1u) == 2 ? BPB_COMPUTE
+                                    : (bw & ~1u) == 4 ? BPB_BLIT : BPB_MIXED;
+                        int clear = 0, clear2 = 0;
+                        const int same = bpx_same_targets(o, bpx_prev, &clear);
+                        atomic_fetch_add(&bpx_pairs[b], 1);
+                        if (same) { atomic_fetch_add(&bpx_same[b], 1); if (!clear) atomic_fetch_add(&bpx_merge[b], 1); }
+                        bpx_cont = same && !clear && b <= BPB_BARRIER;
+                        if (!same && bpx_have2 && bpx_same_targets(o, bpx_prev2, &clear2)) atomic_fetch_add(&bpx_aba, 1);
+                    }
+                    memcpy(bpx_prev2, bpx_prev, sizeof bpx_prev2); bpx_have2 = bpx_have;
+                    memcpy(bpx_prev, o, sizeof bpx_prev); bpx_have = 1;
+                    bpx_between = 0; bpx_open = 1;
                 }
                 if (len != 53) { ok = 0; break; }
                 END_BLIT
@@ -4116,6 +4769,86 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+                // Runs of direct mesh draws to merge (`dm_role`): the same test as for indirect ones (a merged
+                // pipeline, the same arguments outside the user data, only arguments between two draws), and groups
+                // in x alone with one thread group size. The table is whole here: each draw's first group, the end.
+                if (dm_role && scratch) {
+                    u64 run_k[MERGE_MAX_RUN], run_g[MERGE_MAX_RUN], run_n = 0;
+                    const u64 *run_m[MERGE_MAX_RUN][4];
+                    const u64 *run_c0 = NULL;
+                    const u64 *pend[4] = {NULL, NULL, NULL, NULL};
+                    int args_only = 0;
+                    #define DIRECT_CLOSE() do { \
+                        if (run_n >= 2) { \
+                            const u64 *mm = run_m[0][2], *mf = run_m[0][1]; \
+                            u64 sm = mm[6], sp = mf ? mf[6] : 0; \
+                            u64 rows_m = (8 + run_n + 1 + 3) & ~3ull, rows_p = rows_m + run_n * sm; \
+                            u64 words = rows_p + run_n * sp; \
+                            u64 t_off = (scratch_used + 15) & ~15ull; \
+                            if (t_off + 4 * words + 16 <= scratch.length) { \
+                                scratch_used = t_off + 4 * words; \
+                                uint32_t *t = (uint32_t *)((uint8_t *)scratch.contents + t_off); \
+                                memset(t, 0, 32); \
+                                t[0] = (uint32_t)run_n; t[1] = (uint32_t)sm; t[2] = (uint32_t)rows_m; t[3] = (uint32_t)sp; t[4] = (uint32_t)rows_p; \
+                                u64 first = 0; \
+                                for (u64 d = 0; d < run_n; d++) { \
+                                    t[8 + d] = (uint32_t)first; first += run_g[d]; \
+                                    const uint8_t *bm = (const uint8_t *)(uintptr_t)run_m[d][2][1]; \
+                                    memcpy(t + rows_m + d * sm, bm + run_m[d][2][5], 4 * sm); \
+                                    if (sp) { \
+                                        const uint8_t *bp = (const uint8_t *)(uintptr_t)run_m[d][1][1]; \
+                                        memcpy(t + rows_p + d * sp, bp + run_m[d][1][5], 4 * sp); \
+                                    } \
+                                } \
+                                t[8 + run_n] = (uint32_t)first; \
+                                if (merge_runs_n == merge_runs_cap) { \
+                                    merge_runs_cap = merge_runs_cap ? 2 * merge_runs_cap : 64; \
+                                    merge_runs = realloc(merge_runs, merge_runs_cap * sizeof *merge_runs); \
+                                } \
+                                struct merge_run *mr = &merge_runs[merge_runs_n++]; \
+                                mr->pipeline = mm[8]; mr->table_off = t_off; mr->args_off = 0; mr->groups = first; \
+                                for (int st = 0; st < 4; st++) mr->margs[st] = run_m[0][st]; \
+                                dm_role[run_k[0]] = (int32_t)merge_runs_n; \
+                                for (u64 d = 1; d < run_n; d++) dm_role[run_k[d]] = -1; \
+                                atomic_fetch_add(&dmm_runs, 1); \
+                                atomic_fetch_add(&dmm_draws, run_n); \
+                            } \
+                        } \
+                        run_n = 0; \
+                    } while (0)
+                    for (u64 i = at + len, k = dmesh_seen; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
+                        if (l == 0 || hk == K_END_PASS || hk == K_PASS) break;
+                        const u64 *c = w + i + 1;
+                        if (hk == K_MARGS && l == 10) {
+                            if (c[0] < 4) pend[c[0]] = c;
+                        } else if (hk == K_DRAW_MESH && l == 7) {
+                            const u64 *mm = pend[2];
+                            // The merged draw needs every member's mesh-stage rows and, where the first has a
+                            // fragment stage, each one's fragment rows too.
+                            if (!mm || !mm[8] || c[1] != 1 || c[2] != 1 || c[0] > 0xffffff) {
+                                DIRECT_CLOSE();
+                            } else {
+                                int joins = run_n > 0 && args_only && run_n < MERGE_MAX_RUN
+                                    && c[3] == run_c0[3] && c[4] == run_c0[4] && c[5] == run_c0[5]
+                                    && margs_alike(run_m[0][2], mm) && margs_alike(run_m[0][1], pend[1]);
+                                if (!joins) DIRECT_CLOSE();
+                                if (!run_n) run_c0 = c;
+                                run_k[run_n] = k; run_g[run_n] = c[0];
+                                for (int st = 0; st < 4; st++) run_m[run_n][st] = pend[st];
+                                run_n++;
+                            }
+                            k++;
+                            for (int st = 0; st < 4; st++) pend[st] = NULL;
+                            args_only = 1;
+                        } else if (hk != K_ARGS) {
+                            args_only = 0;
+                        }
+                        i += l;
+                    }
+                    DIRECT_CLOSE();
+                    #undef DIRECT_CLOSE
+                }
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts (not the
                 // merged ones: `merge_runs` reads their arguments).
                 if (clamped_at && scratch) {
@@ -4181,6 +4914,7 @@ static NTSTATUS submit(void *p)
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                             compute_dirty = 0;
                         }
+                        if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"merged runs' sums of ours, %llu runs", (unsigned long long)merge_jobs]];
                         [compute setComputePipelineState:merge_runs_pipeline()];
                         [compute setBuffer:scratch offset:merge_jobs_off atIndex:0];
                         [compute setBuffer:scratch offset:0 atIndex:1];
@@ -4321,11 +5055,16 @@ static NTSTATUS submit(void *p)
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
                 if (gt_sb && gt_n < GT_MAX) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gt_sb;
-                    pass.sampleBufferAttachments[0].startOfVertexSampleIndex = 2 * gt_n;
-                    pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
+                    pass.sampleBufferAttachments[0].startOfVertexSampleIndex = GT_AT(gt_n);
+                    pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = GT_AT(gt_n) + 1;
+                    if (gt_q == 4) {
+                        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = GT_AT(gt_n) + 2;
+                        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = GT_AT(gt_n) + 3;
+                    }
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
                     gt_cur->prep = (uint32_t)(prep_jobs < 0xffffffffull ? prep_jobs : 0xffffffffull);
+                    gt_cur->cont = bpx_cont ? (prep_jobs ? 2 : 1) : 0;
                     // Attachments loaded (load code 0, Load) and stored (store code 0, Store): 8 colours, depth, stencil.
                     for (int q = 0; q < 10; q++) {
                         const u64 *at = q < 8 ? o + 5 * q : q == 8 ? o + 40 : o + 44;
@@ -4337,14 +5076,30 @@ static NTSTATUS submit(void *p)
                     gt_cur = NULL;
                     if (gt_sb) gt_untimed++;
                 }
+                if (bpx_cont) {
+                    atomic_fetch_add(&bpx_one, 1);
+                    if (prep_jobs) atomic_fetch_add(&bpx_one_prep, 1);
+                    if (o[48] * o[49] >= 300000) atomic_fetch_add(&bpx_one_big, 1);
+                }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                if (ed) render.label = [NSString stringWithFormat:@"render %u (%llux%llu)", ed_n++, (unsigned long long)o[48], (unsigned long long)o[49]];
                 if (shot_dir()) shot_note_pass(pass);
                 RESET_RENDER_CACHE();
-                if (rr_frag_wait && last_enc == 3 && !bar_since_render) {
+                if (after_gonly) {
+                    // Level 3: the geometry after this pass's prep (which waited for the compute and blit work
+                    // before the pass before), the fragment stage after the pass before.
+                    [render waitForFence:gfence beforeStages:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh];
+                    [render waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    atomic_fetch_add(&rr_frag_waits, 1);
+                } else if (rr_frag_wait && last_enc == 3 && (rr_frag_wait >= 2 || !bar_since_render)) {
+                    // Level 3: the geometry still after the compute and blit work before the pass before (done
+                    // already, mostly), which levels 1 and 2 leave unordered.
+                    if (g3) [render waitForFence:gfence beforeStages:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh];
                     [render waitForFence:fence beforeStages:MTLRenderStageFragment];
                     atomic_fetch_add(&rr_frag_waits, 1);
                 } else [render waitForFence:fence beforeStages:ALL_RENDER];
+                after_gonly = 0;
                 bar_since_render = 0;
                 pass_w = o[48];
                 pass_h = o[49];
@@ -4352,11 +5107,13 @@ static NTSTATUS submit(void *p)
             }
             case K_END_PASS:
                 if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
+                bpx_open = 0;
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
+                if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
+                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -4530,15 +5287,45 @@ static NTSTATUS submit(void *p)
                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+                if (mq_on) mq_note(MQ_DIRECT, (u64)((count + vertices - 1) / vertices) * instances, prims);
                 break;
             }
-            case K_DRAW_MESH:
+            case K_DRAW_MESH: {
                 if (len != 7 || !render) { ok = 0; break; }
+                const u64 dk = dmesh_seen++;
+                if (dm_role && dk < dmesh && dm_role[dk] < 0) break; // drawn by its run's merged draw
+                if (dm_role && dk < dmesh && dm_role[dk] > 0) {
+                    struct merge_run *mr = &merge_runs[dm_role[dk] - 1];
+                    u64 table = scratch.gpuAddress + mr->table_off;
+                    for (int st = 1; st <= 2; st++) {
+                        const u64 *m = mr->margs[st];
+                        if (m) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
+                                          (const void *)(uintptr_t)m[1], m[2], m[3], m[4], m[7], table);
+                    }
+                    [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                    [render setRenderPipelineState:OBJ(mr->pipeline)];
+                    if (mr->groups)
+                        [render drawMeshThreadgroups:MTLSizeMake(mr->groups, 1, 1)
+                         threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                           threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
+                    if (mq_on) mq_note(MQ_MERGED, mr->groups, o[3] * o[4] * o[5]);
+                    // Back to the title's pipeline and the last draw's arguments, for what follows.
+                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    for (int st = 1; st <= 2; st++) {
+                        const u64 *la = last_args[st];
+                        if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
+                                           (const void *)(uintptr_t)la[1], la[2], la[3], la[4], ~0ull, 0);
+                    }
+                    render_dirty = 1;
+                    break;
+                }
                 render_dirty = 1;
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
+                if (mq_on) mq_note(MQ_DIRECT, o[0] * o[1] * o[2], o[3] * o[4] * o[5]);
                 break;
+            }
             case K_SYNC_DEPTH: {
                 if (len != 6) { ok = 0; break; }
                 u64 mode = o[0], w = o[3], h = o[4];
@@ -4728,10 +5515,29 @@ static NTSTATUS submit(void *p)
             }
         }
         if (!gq_buf) { free(gq); gq = NULL; gq_n = 0; }
+        // The mesh draws' arguments (`mq_*`): the scratch up to the last of them, copied after all of the buffer's
+        // work for the completed handler to read.
+        id<MTLBuffer> mq_buf = nil;
+        if (ok && mq_n && scratch) {
+            u64 bytes = 0;
+            for (int q = 0; q < mq_n; q++) if (mq[q].off + 12 > bytes) bytes = mq[q].off + 12;
+            if (bytes > scratch.length) bytes = scratch.length;
+            mq_buf = bytes ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+            if (mq_buf) {
+                id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+                [copy waitForFence:fence];
+                [copy copyFromBuffer:scratch sourceOffset:0 toBuffer:mq_buf destinationOffset:0 size:bytes];
+                [copy endEncoding];
+            }
+        }
+        if (!mq_buf) { free(mq); mq = NULL; mq_n = 0; }
+#undef MQ_ADD
         free(clamped_at);
         free(merge_role);
+        free(dm_role);
         free(merge_runs);
         free(rect_offs);
+#undef ED_POST
 #undef RESET_COMPUTE_CACHE
 #undef RESET_RENDER_CACHE
 #undef END_COMPUTE
@@ -4741,6 +5547,7 @@ static NTSTATUS submit(void *p)
 #undef BLIT
         if (!ok) {
             free(gq);
+            free(mq);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -4755,11 +5562,15 @@ static NTSTATUS submit(void *p)
         if (residency_dirty) {
             u64 rc0 = now_ns();
             [residency commit];
-            if (res_batch()) [residency requestResidency];
+            if (res_batch()) { [residency requestResidency]; residency_unrequested = 0; }
             residency_dirty = 0;
             atomic_fetch_add(&res_commits, 1);
             atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
             if (rs_on()) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
+        } else if (res_batch() && residency_unrequested) {
+            // Committed by the background thread since: still to be asked for before this buffer goes.
+            [residency requestResidency];
+            residency_unrequested = 0;
         }
         os_unfair_lock_unlock(&residency_lock);
         u64 serial = ++last_serial;
@@ -4790,8 +5601,21 @@ static NTSTATUS submit(void *p)
                 }
             }
             free(gq);
+            if (mq) {
+                if (done.status == MTLCommandBufferStatusCompleted) {
+                    const uint8_t *base = mq_buf.contents;
+                    const u64 length = mq_buf.length;
+                    for (int q = 0; q < mq_n; q++) {
+                        if (mq[q].off + 12 > length) continue;
+                        const uint32_t *xyz = (const uint32_t *)(const void *)(base + mq[q].off);
+                        mq_note((int)mq[q].kind, (u64)xyz[0] * xyz[1] * xyz[2], mq[q].threads);
+                    }
+                }
+                free(mq);
+            }
+            if (mq_on) mq_say();
             if (gt_copy) {
-                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed);
+                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q);
                 free(gt_copy);
             }
             if (done.status == MTLCommandBufferStatusError && error_word) {
@@ -5118,6 +5942,7 @@ static NTSTATUS promote_texture(void *p)
         NSUInteger slices = from.arrayLength * faces;
         const u64 *pairs = (const u64 *)(uintptr_t)a->pairs;
         pthread_mutex_lock(&submit_lock);
+        recover_queue_locked();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         [blit waitForFence:fence];
@@ -5130,6 +5955,7 @@ static NTSTATUS promote_texture(void *p)
                     destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
         [blit updateFence:fence];
+        if (rr_frag_level() >= 3) [blit updateFence:gfence];
         [blit endEncoding];
         os_unfair_lock_lock(&remap_lock);
         if (!remap_map) remap_map = [NSMutableDictionary new];
@@ -5228,7 +6054,7 @@ static NTSTATUS make_buffer(void *p)
                     hd.size = BUF_HEAP_BYTES;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
-                        make_resident(h);
+                        make_resident_now(h);
                         [buf_heaps addObject:h];
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
@@ -5278,7 +6104,7 @@ static void ct_note(int i, u64 ns)
     if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
     // Room for every part below (about 1,400 bytes in all): a part that did not fit would leave `n` past the end.
-    char line[2048]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
+    char line[4096]; int n = snprintf(line, sizeof line, "victory_metal: cpu in calls (5 s):");
     u64 submit_ns = 0, presents = 0;
     for (int k = 0; k < CT_N; k++) {
         u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
@@ -5295,6 +6121,14 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
+    {
+        u64 ic[IC_COUNTERS];
+        for (int q = 0; q < IC_COUNTERS; q++) ic[q] = atomic_exchange(&ic_n[q], 0);
+        n += snprintf(line + n, sizeof line - n, " | indirect dispatch: clamp runs %llu (commands %llu; barriers before %llu after %llu, encoder splits %llu), "
+                      "clamped commands %llu records %llu, direct commands %llu records %llu",
+                      ic[IC_RUNS], ic[IC_JOBS], ic[IC_BAR_BEFORE], ic[IC_BAR_AFTER], ic[IC_SPLITS],
+                      ic[IC_CLAMPED], ic[IC_CLAMPED_RECORDS], ic[IC_DIRECT], ic[IC_DIRECT_RECORDS]);
+    }
     if (getenv("VICTORY_METAL_RR_FRAG_WAIT"))
         n += snprintf(line + n, sizeof line - n, " | passes waiting before fragment only %llu", atomic_exchange(&rr_frag_waits, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
@@ -5310,6 +6144,13 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&sync_depth_bytes, 0) >> 20);
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0));
+    n += snprintf(line + n, sizeof line - n, " | pass pairs by what lies between (pairs/same targets/same and no clear):");
+    for (int b = 0; b < BPB_KINDS; b++)
+        n += snprintf(line + n, sizeof line - n, " %s %llu/%llu/%llu%s", bpb_name[b], atomic_exchange(&bpx_pairs[b], 0),
+                      atomic_exchange(&bpx_same[b], 0), atomic_exchange(&bpx_merge[b], 0), b + 1 < BPB_KINDS ? "," : "");
+    n += snprintf(line + n, sizeof line - n, "; passes continuing the one before %llu (with pass prep jobs %llu, 0.3 MP or more %llu), "
+                  "targets of the pass before the last %llu",
+                  atomic_exchange(&bpx_one, 0), atomic_exchange(&bpx_one_prep, 0), atomic_exchange(&bpx_one_big, 0), atomic_exchange(&bpx_aba, 0));
     u64 idle_ns = atomic_exchange(&gap_idle_ns, 0), commit_ns = atomic_exchange(&res_commit_ns, 0);
     u64 pgpu_ns = atomic_exchange(&present_gpu_ns, 0);
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",

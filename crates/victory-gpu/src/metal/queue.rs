@@ -237,6 +237,10 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    // mac (`VICTORY_METAL_BG_REFRESH=1`): the next frame's look through the
+    // viewed textures begins now, beside the title's work up to its next
+    // submission (`upload_viewed` takes it).
+    super::texture::background::start(crate::frame::current() + 1);
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         let flushed = std::time::Instant::now();
         flush_submits();
@@ -418,6 +422,9 @@ fn pump(s: &mut State) {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
+        if super::queue_stats::on() {
+            super::queue_stats::command_buffer();
+        }
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -451,10 +458,16 @@ fn pump(s: &mut State) {
             submit_chunk(chunk);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
+    let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
+        if super::queue_stats::on() {
+            super::queue_stats::piece(Some(crate::queue::kind(queue)));
+        }
         submit_batch(segments.into_iter().map(|s| (s, false)).collect());
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+    let mut run_joined = |queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+        if super::queue_stats::on() {
+            super::queue_stats::piece(queue.map(crate::queue::kind));
+        }
         submit_batch(segments);
     };
     let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
@@ -519,12 +532,16 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
     upload_viewed();
     complete();
+    let segments: Vec<Arc<Segment>> = lists.iter().flat_map(|&list| crate::list::metal::segments(list)).collect();
+    // mac (`VICTORY_METAL_QUEUE_STATS=1`): what each queue type executes.
+    if super::queue_stats::on() {
+        let kind = crate::queue::kind(queue as usize);
+        super::queue_stats::executed(kind, lists.len(), segments.iter().map(|s| s.stream.words()));
+    }
     let mut s = state();
-    for &list in lists {
-        for segment in crate::list::metal::segments(list) {
-            let waits = segment.waits.clone();
-            s.held.push(queue as usize, Item::Segment(segment, waits));
-        }
+    for segment in segments {
+        let waits = segment.waits.clone();
+        s.held.push(queue as usize, Item::Segment(segment, waits));
     }
     pump(&mut s);
 }
@@ -544,6 +561,21 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// blank for a frame.
 fn upload_viewed() {
     let frame = crate::frame::current();
+    // mac (`VICTORY_METAL_BG_REFRESH=1`): the look begun at the last present
+    // (`texture::background`), waited for if it still runs. Its uploads go
+    // first, before any look of this thread's and before the submission.
+    // Taken by whichever submission comes first after it, a later one of the
+    // presented frame too: what it recorded is never held back. The wait is
+    // part of `upload_ms`, as the look it stands for was.
+    let started = std::time::Instant::now();
+    let background = super::texture::background::take();
+    let taken = background.is_some();
+    if let Some((stream, staging)) = background {
+        UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if !stream.is_empty() {
+            enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
+        }
+    }
     let full = {
         let mut s = state();
         if s.refreshed == frame {
@@ -553,6 +585,9 @@ fn upload_viewed() {
             true
         }
     };
+    // The background look stands for the frame's whole look; the textures
+    // bound since it began are looked at here, as on a later submission.
+    let full = full && !taken;
     if !full && !super::texture::has_untried() {
         return;
     }
@@ -576,6 +611,9 @@ fn upload_viewed() {
 /// A queue's `Signal`: behind what the queue holds, else once what was
 /// submitted has run.
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
+    if super::queue_stats::on() {
+        super::queue_stats::signal(crate::queue::kind(queue as usize));
+    }
     workers();
     complete();
     let mut s = state();
@@ -591,7 +629,11 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
 
 /// A queue's fence `Wait`: the queue's later work waits for the value.
 pub(crate) fn wait(queue: This, fence: This, value: u64) {
-    if crate::fence::value(fence) >= value {
+    let met = crate::fence::value(fence) >= value;
+    if super::queue_stats::on() {
+        super::queue_stats::wait(crate::queue::kind(queue as usize), !met);
+    }
+    if met {
         return;
     }
     complete();

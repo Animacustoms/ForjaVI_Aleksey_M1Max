@@ -13,9 +13,12 @@ pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
+pub(crate) mod clear_stats;
+pub(crate) mod queue_stats;
 pub(crate) mod rt_usage;
 pub(crate) mod stream;
 pub(crate) mod texture;
+pub(crate) mod upload_stats;
 #[cfg(test)]
 mod tests;
 pub(crate) mod waits;
@@ -498,6 +501,7 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            upload_stats::log(frames);
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
             }

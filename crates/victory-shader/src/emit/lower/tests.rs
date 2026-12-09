@@ -2192,3 +2192,139 @@ fn only_the_named_constant_dword_is_the_host_frame_time() {
     // At the load's first dword too.
     assert_eq!(frame_seconds_reads(ResourceType::Cbv, 0x3a4, Some(0x3a4)).0.len(), 1);
 }
+
+/// Two scalar loads of four dwords from title memory at one base (a
+/// pointer in root constants), at byte 0 and byte `second`, every dword
+/// stored through a table's UAV so none is dropped, lowered with `mac`.
+pub(crate) fn two_title_memory_reads(second: u32, mac: super::Mac) -> Lowered {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0: the table at s4
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0: the UAV
+        0xF408_0300,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[0:1], 0: title memory
+        0xF408_0400,
+        0xFA00_0000 | second, // s_load_dwordx4 s[16:19], s[0:1], <second>
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    for k in 0..8u32 {
+        words.extend([
+            0x7E02_020C + k,   // v_mov_b32 v1, s<12 + k>
+            0xE070_0000 | 4 * k,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4k
+        ]);
+    }
+    words.push(S_ENDPGM);
+    let layout = vec![
+        RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        },
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        },
+    ];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    }];
+    lower_mac(&words, layout, used, false, mac).expect("lower")
+}
+
+/// Mac (`Mac::memory_quiet`): a program that only reads title memory marks
+/// nothing, so it has no bitmap of written pages and no atomic; off, each
+/// read keeps its mark for a miss.
+#[test]
+fn quiet_title_memory_reads_mark_nothing() {
+    let off = two_title_memory_reads(0x10, super::Mac::default());
+    let on = two_title_memory_reads(
+        0x10,
+        super::Mac {
+            memory_quiet: true,
+            ..Default::default()
+        },
+    );
+    assert!(off.memory && on.memory);
+    assert!(off.memory_writes, "a miss is marked");
+    assert_eq!(off.shape.atomics.len(), 2, "one mark a read");
+    assert!(!on.memory_writes, "no bitmap");
+    assert!(on.shape.atomics.is_empty());
+    // The same lookups: only the marks, their branches and the null
+    // pair's view they compared with (byte 16384 of the table) go.
+    let null = |a: &&(Option<u32>, Option<u32>)| a.0 != Some(4096 * 4);
+    assert_eq!(on.raw_load_args, off.raw_load_args.iter().filter(null).copied().collect::<Vec<_>>());
+    assert_eq!(on.shape.branches + 2, off.shape.branches);
+}
+
+/// Mac (`Mac::memory_reuse`): the second read, made from the first one's
+/// base, loads its own page-table entry (level 1, then the pair) only in a
+/// block of its own, which the lanes whose two addresses lie in one page
+/// skip; the loads written are the same.
+#[test]
+fn a_title_memory_read_takes_the_entry_of_the_read_before_it() {
+    let quiet = super::Mac {
+        memory_quiet: true,
+        ..Default::default()
+    };
+    let reuse = super::Mac {
+        memory_reuse: true,
+        ..quiet
+    };
+    let (off, on) = (two_title_memory_reads(0x10, quiet), two_title_memory_reads(0x10, reuse));
+    assert_eq!(on.raw_load_args, off.raw_load_args, "its lookup is still written");
+    assert_eq!(on.shape.branches, off.shape.branches + 1, "and guarded");
+    assert_eq!(on.shape.blocks, off.shape.blocks + 2);
+    // The page table's loads: the first read's two (and the null pair's)
+    // in its block, the second read's two in another.
+    let table = &on.raw_loads[1];
+    let mut blocks: Vec<usize> = table.clone();
+    blocks.sort_unstable();
+    blocks.dedup();
+    assert!(blocks.len() > off.raw_loads[1].iter().collect::<std::collections::BTreeSet<_>>().len(), "{table:?}");
+    // Without `memory_quiet` nothing is shared (the marks need each entry).
+    let alone = two_title_memory_reads(
+        0x10,
+        super::Mac {
+            memory_reuse: true,
+            ..Default::default()
+        },
+    );
+    let plain = two_title_memory_reads(0x10, super::Mac::default());
+    assert_eq!(alone.shape.blocks, plain.shape.blocks);
+    assert_eq!(alone.shape.instructions, plain.shape.instructions);
+}
+
+/// Mac (`Mac::memory_guard`): each lookup's offset is chosen (0 on a miss),
+/// one select a read; nothing else changes.
+#[test]
+fn a_guarded_title_memory_miss_reads_at_byte_zero() {
+    let quiet = super::Mac {
+        memory_quiet: true,
+        ..Default::default()
+    };
+    let guard = super::Mac {
+        memory_guard: true,
+        ..quiet
+    };
+    let (off, on) = (two_title_memory_reads(0x10, quiet), two_title_memory_reads(0x10, guard));
+    // The null pair's view is read again, to tell a miss.
+    assert_eq!(on.raw_load_args.len(), off.raw_load_args.len() + 1);
+    assert!(on.raw_load_args.contains(&(Some(4096 * 4), Some(1))), "{:?}", on.raw_load_args);
+    assert_eq!(on.shape.blocks, off.shape.blocks);
+    assert!(on.shape.instructions > off.shape.instructions);
+}

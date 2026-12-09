@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::format::{self, mtl};
+use super::upload_stats::C as Stat;
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
@@ -356,6 +357,10 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         }
         t.live_slots.fetch_add(1, Ordering::Relaxed);
         if !t.listed.swap(true, Ordering::Relaxed) {
+            // mac: how long after its view was made (`super::upload_stats`, log only).
+            if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
+                super::upload_stats::first_bound(t.memory);
+            }
             VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
         }
         if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
@@ -414,6 +419,14 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         return Vec::new();
     }
+    // mac: its time and textures, for the upload split's line (`super::upload_stats`).
+    let started = std::time::Instant::now();
+    let stagings = refresh_untried_taken(frame, stream);
+    super::upload_stats::since(Stat::UntriedNs, started);
+    stagings
+}
+
+fn refresh_untried_taken(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let todo: Vec<Arc<MetalTexture>> = {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
@@ -429,6 +442,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
+    super::upload_stats::add(Stat::UntriedTextures, work.len() as u64);
     if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
@@ -448,6 +462,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             .collect();
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
+            super::upload_stats::add(Stat::Commands, cmds.len() as u64);
             for c in cmds {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
             }
@@ -462,6 +477,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for dw in &work {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
+        super::upload_stats::add(Stat::Commands, cmds.len() as u64);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -482,9 +498,19 @@ fn upload_budget() -> u64 {
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
-    if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
+    refresh_viewed_as(frame, stream, false)
+}
+
+/// [`refresh_viewed`]; `background` for the look begun at a present
+/// (`VICTORY_METAL_BG_REFRESH=1`, [`background`]): the textures bound since
+/// stay listed for the next submission's own look ([`refresh_untried`]), which
+/// a thread syncing the heaps meanwhile adds to.
+fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<Staging> {
+    if !background && HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    // mac: its parts' times and counts, for the upload split's line (`super::upload_stats`).
+    let scanned = std::time::Instant::now();
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() {
@@ -544,6 +570,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     for t in to_detach {
         t.detach_tracked();
     }
+    super::upload_stats::since(Stat::ScanNs, scanned);
+    super::upload_stats::add(Stat::Looked, todo.len() as u64);
+    let taking = std::time::Instant::now();
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
@@ -566,6 +595,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             work.push(dw);
         }
     }
+    super::upload_stats::since(Stat::Phase1Ns, taking);
+    let first = work.iter().filter(|dw| !dw.tried).count() as u64;
+    super::upload_stats::add(Stat::Work, work.len() as u64);
+    super::upload_stats::add(Stat::First, first);
+    super::upload_stats::add(Stat::Again, work.len() as u64 - first);
+    let detiling = std::time::Instant::now();
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
     let stagings: Vec<Staging> = if work.is_empty() {
@@ -609,6 +644,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             .collect();
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
+            super::upload_stats::add(Stat::Commands, cmds.len() as u64);
             for c in cmds {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
             }
@@ -623,12 +659,168 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for dw in &work {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
+        super::upload_stats::add(Stat::Commands, cmds.len() as u64);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
         batch.finish().into_iter().collect()
     };
+    super::upload_stats::since(Stat::DetileNs, detiling);
     stagings
+}
+
+/// mac: `VICTORY_METAL_BG_REFRESH=1` (off by default): the frame's whole look
+/// through the viewed textures ([`refresh_viewed`]) is begun at the present
+/// before, on a thread of its own, and the next submission takes what it
+/// recorded instead of looking itself.
+///
+/// Why: the look runs on the thread that calls `ExecuteCommandLists`, before
+/// the frame's first submission, and costs 7.5-10 ms a frame with nothing
+/// streaming (the city run of 2026-12-08, 1080p): time the GPU has nothing
+/// new to run whenever the CPU side is the slower one. Between a present and
+/// the next submission the title simulates and records; the look fits there.
+///
+/// What stays as it was: a submission still never goes before the uploads of
+/// the textures it may read. Every submission first takes the background
+/// look ([`background::take`], waiting for one still running) and queues its
+/// uploads, then looks at the textures bound since on its own thread
+/// ([`refresh_untried`]): a texture never uploaded is never left to a look
+/// that has not finished. With no look to take (none asked, or one the
+/// thread had not begun: it is called off), the frame's first submission
+/// looks itself, as without the switch.
+///
+/// What changes: memory the title writes between the present and the next
+/// submission is seen by the next frame's look, not this one's (a texture
+/// the title fills with the CPU every frame shows a frame later). The
+/// second phase runs on a pool of the look's own, so a heap sync on the
+/// title's thread meanwhile keeps rayon's.
+pub(crate) mod background {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    use super::{Staging, Stat, Stream};
+
+    /// Whether the switch is on (read once, said once).
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_METAL_BG_REFRESH");
+            if on {
+                tracing::info!(
+                    "VICTORY_METAL_BG_REFRESH=1: the viewed textures are looked at from each present on, on a thread of \
+                     its own; the next submission takes the uploads (the frame line's \"metal upload split\")"
+                );
+            }
+            on
+        })
+    }
+
+    enum Look {
+        /// None asked for, or the last one taken.
+        Idle,
+        /// Asked for frame `.0`; the thread has not begun it.
+        Asked(u64),
+        Running,
+        Done(Stream, Vec<Staging>),
+    }
+
+    static LOOK: Mutex<Look> = Mutex::new(Look::Idle);
+    static CHANGED: Condvar = Condvar::new();
+    /// Whether [`LOOK`] is anything but idle: [`take`]'s check without the lock.
+    static PENDING: AtomicBool = AtomicBool::new(false);
+
+    fn look() -> std::sync::MutexGuard<'static, Look> {
+        LOOK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The second phase's threads: not rayon's own, which the heap sync on
+    /// the title's thread uses meanwhile.
+    fn pool() -> Option<&'static rayon::ThreadPool> {
+        static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .thread_name(|i| format!("victory metal refresh {i}"))
+                .build()
+                .ok()
+        })
+        .as_ref()
+    }
+
+    fn run() {
+        loop {
+            let frame = {
+                let mut state = look();
+                loop {
+                    if let Look::Asked(frame) = *state {
+                        *state = Look::Running;
+                        break frame;
+                    }
+                    state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let started = std::time::Instant::now();
+            let mut stream = Stream::default();
+            let stagings = match pool() {
+                Some(pool) => pool.install(|| super::refresh_viewed_as(frame, &mut stream, true)),
+                None => super::refresh_viewed_as(frame, &mut stream, true),
+            };
+            crate::metal::upload_stats::since(Stat::BgNs, started);
+            crate::metal::upload_stats::add(Stat::BgLooks, 1);
+            *look() = Look::Done(stream, stagings);
+            CHANGED.notify_all();
+        }
+    }
+
+    /// At a present: asks for the look of frame `frame` (the one to come),
+    /// unless one is still asked for, running or not yet taken.
+    pub(crate) fn start(frame: u64) {
+        if !on() {
+            return;
+        }
+        static THREAD: OnceLock<bool> = OnceLock::new();
+        let spawned = *THREAD.get_or_init(|| {
+            std::thread::Builder::new().name("victory metal refresh".into()).spawn(run).is_ok()
+        });
+        if !spawned {
+            return;
+        }
+        let mut state = look();
+        if matches!(*state, Look::Idle) {
+            *state = Look::Asked(frame);
+            PENDING.store(true, Ordering::Release);
+            CHANGED.notify_all();
+        }
+    }
+
+    /// Before a submission: the uploads a background look recorded, waiting
+    /// for one that is running; `None` with no look (one only asked for is
+    /// called off: the caller looks itself).
+    pub(crate) fn take() -> Option<(Stream, Vec<Staging>)> {
+        if !PENDING.load(Ordering::Acquire) {
+            return None;
+        }
+        let waited = std::time::Instant::now();
+        let mut state = look();
+        loop {
+            match std::mem::replace(&mut *state, Look::Idle) {
+                Look::Idle | Look::Asked(_) => {
+                    PENDING.store(false, Ordering::Release);
+                    return None;
+                }
+                Look::Running => {
+                    *state = Look::Running;
+                    state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                Look::Done(stream, stagings) => {
+                    PENDING.store(false, Ordering::Release);
+                    drop(state);
+                    crate::metal::upload_stats::since(Stat::BgWaitNs, waited);
+                    return Some((stream, stagings));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1734,7 +1926,12 @@ impl MetalTexture {
             }
             (copy, zero, 0)
         } else {
+            // mac: a whole copy of the memory each time (`super::upload_stats`, log only).
+            let summing = std::time::Instant::now();
             let sum = sampled_sum(memory, len);
+            super::upload_stats::since(Stat::SumNs, summing);
+            super::upload_stats::add(Stat::Sums, 1);
+            super::upload_stats::add(Stat::SumBytes, len as u64);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }

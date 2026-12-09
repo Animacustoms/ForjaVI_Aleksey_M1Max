@@ -948,6 +948,26 @@ pub struct Options {
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
     pub cross_page_reads: bool,
+    /// Title-memory accesses mark no missed page or region in the page
+    /// table's bitmap ("Title memory"): a read marks nothing (a program
+    /// that only reads title memory then has no [`HostShader::memory_writes`]),
+    /// a write only the pages it writes. For a host that makes no copies on
+    /// a miss (Metal: the bitmap's written pages are all it reads). The
+    /// shader cache keys on it. Mac.
+    pub memory_quiet: bool,
+    /// With [`Options::memory_quiet`]: a read of title memory whose address
+    /// is the one before it in its block plus offsets takes that read's
+    /// page-table entry where the two addresses lie in one 64 KiB page (a
+    /// compare of their page numbers), and makes its own two table loads
+    /// only in the lanes where they do not. The shader cache keys on it.
+    /// Mac.
+    pub memory_reuse: bool,
+    /// A title-memory access that misses goes to byte 0 of the null pair's
+    /// view, not to the address's low dword in it: on a host whose
+    /// converter checks no bounds the null pair names memory of the host's
+    /// (zeros to read, scratch to write) instead of faulting. The shader
+    /// cache keys on it. Mac.
+    pub memory_guard: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1627,6 +1647,9 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
+            memory_quiet: options.memory_quiet,
+            memory_reuse: options.memory_reuse && options.memory_quiet,
+            memory_guard: options.memory_guard,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

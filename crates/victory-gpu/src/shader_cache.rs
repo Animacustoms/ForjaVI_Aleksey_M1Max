@@ -522,6 +522,24 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And title-memory accesses without miss marks, with shared lookups,
+    // with guarded misses (`VICTORY_MEMORY_FAST`); off, nothing.
+    let key = if options.memory_quiet || options.memory_reuse || options.memory_guard {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        if options.memory_quiet {
+            h.update(b"memory quiet");
+        }
+        if options.memory_reuse {
+            h.update(b"memory reuse");
+        }
+        if options.memory_guard {
+            h.update(b"memory guard");
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -731,6 +749,10 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        // mac: `VICTORY_MEMORY_FAST`.
+        memory_quiet: crate::mac_switches::memory_fast()[0],
+        memory_reuse: crate::mac_switches::memory_fast()[1],
+        memory_guard: crate::mac_switches::memory_fast()[2],
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -1371,6 +1393,23 @@ mod tests {
         let on = victory_shader::emit::Options { cross_page_reads: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { cross_page_reads: false, ..off }));
+    }
+
+    /// mac: each part of `VICTORY_MEMORY_FAST` changes the translation, so the
+    /// cache keys on each; off, nothing changes.
+    #[test]
+    fn the_cache_keys_on_the_memory_fast_parts() {
+        let off = victory_shader::emit::Options::default();
+        let quiet = victory_shader::emit::Options { memory_quiet: true, ..off };
+        let reuse = victory_shader::emit::Options { memory_reuse: true, ..quiet };
+        let guard = victory_shader::emit::Options { memory_guard: true, ..off };
+        let all = victory_shader::emit::Options { memory_guard: true, ..reuse };
+        let keys = [off, quiet, reuse, guard, all].map(translation_build);
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     /// The frame time in place of a constant dword

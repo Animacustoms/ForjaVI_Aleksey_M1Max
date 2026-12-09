@@ -203,8 +203,10 @@ impl MetalHeap {
             // The null views shaders read where a slot holds no buffer view:
             // null raw views with a stand-in for typed accesses (a texture
             // buffer id 0 faults the GPU).
-            let null = Entry { gpu: 0, view: stand_in(0).unwrap_or(0), metadata: 0 };
-            for i in [victory_shader::emit::NULL_BUFFER_VIEW - 1, victory_shader::emit::NULL_BUFFER_VIEW] {
+            // (mac: with `pages::null_guard` over memory of ours, the
+            // unordered one's scratch: address 0 faults without bounds checks.)
+            for (i, unordered) in [(victory_shader::emit::NULL_BUFFER_VIEW - 1, true), (victory_shader::emit::NULL_BUFFER_VIEW, false)] {
+                let null = Entry { gpu: pages::null_gpu(unordered), view: stand_in(0).unwrap_or(0), metadata: 0 };
                 if (i as usize) < entries_count {
                     // SAFETY: inside the entries.
                     unsafe { entries.add(i as usize).write(null) };
@@ -392,6 +394,10 @@ impl MetalHeap {
     /// hoisting `BUILDING.read()`, `WrapCacheGuard`, per-stripe locks, `VIEWS.read()`,
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
+        // mac: the changed slots by what they become, and their writing's time
+        // (`crate::metal::upload_stats`, log only).
+        use crate::metal::upload_stats::{self as stats, C as Stat};
+        let mut cleared = 0u64;
         let mut changed = Vec::new();
         for &(first, last) in ranges {
             let end = last.min(self.count);
@@ -404,13 +410,19 @@ impl MetalHeap {
                 if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
                     continue;
                 }
+                cleared += u64::from(tag != VIEW_TAG || key == 0);
                 changed.push((idx, handle));
             }
         }
         if changed.is_empty() {
             return;
         }
+        stats::add(Stat::Changed, changed.len() as u64);
+        stats::add(Stat::Cleared, cleared);
+        stats::add(Stat::Written, changed.len() as u64 - cleared);
+        let writing = std::time::Instant::now();
         self.sync_changed(&changed);
+        stats::since(Stat::ChangedNs, writing);
     }
 
     fn sync_changed(&self, changed: &[(u32, u64)]) {
@@ -879,7 +891,7 @@ fn forget_uses(wrap_id: u64) {
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
                 // SAFETY: inside its entries.
-                unsafe { write_entry(h.entries.add(slot), Entry { view, ..Entry::default() }) };
+                unsafe { write_entry(h.entries.add(slot), Entry { gpu: pages::null_gpu(false), view, metadata: 0 }) };
                 added.push(slot as u32);
             }
         }
@@ -1096,7 +1108,10 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
 fn unwritten(sampler: bool) -> Entry {
     static ENTRIES: std::sync::OnceLock<[Entry; 2]> = std::sync::OnceLock::new();
     let e = ENTRIES.get_or_init(|| {
-        let view = Entry { gpu: 0, view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
+        // (mac: what kind of view a shader takes it for is not known, so
+        // with `pages::null_guard` it is the zeros, which a write through it
+        // as an unordered buffer view would change for every reader.)
+        let view = Entry { gpu: pages::null_gpu(false), view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
         // D3D12_SAMPLER_DESC: linear, clamp, no bias, anisotropy 1, never,
         // border 0, LOD 0 to max.
         let sampler = sampler_entry([0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()]);
@@ -1114,7 +1129,7 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
     let (dxgi, dimension) = desc.map_or((0, 4), |d| (d[0], d[1]));
     // A buffer: no range, and a texture buffer for typed accesses.
     if dimension == 1 {
-        return Entry { view: stand_in(dxgi).unwrap_or(0), ..Entry::default() };
+        return Entry { gpu: pages::null_gpu(unordered), view: stand_in(dxgi).unwrap_or(0), metadata: 0 };
     }
     // Metal texture types by D3D12 view dimension, as `texture_entry`, but
     // 1D as 2D: the title fills empty slots with null 1D views its shaders
@@ -1132,7 +1147,7 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
         10 => 6,
         _ => 2,
     };
-    Entry { view: null_texture(kind, dxgi, unordered).unwrap_or(0), ..Entry::default() }
+    Entry { gpu: pages::null_gpu(unordered), view: null_texture(kind, dxgi, unordered).unwrap_or(0), metadata: 0 }
 }
 
 /// A 1×1 texture of Metal type `kind` over zeros of ours, of DXGI format
@@ -1454,7 +1469,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             if at + offset != 0 {
                 meta.missed_va = at + offset;
             }
-            Entry::default()
+            Entry { gpu: pages::null_gpu(unordered), ..Entry::default() }
         }
     };
     // What the slot takes when its wrap goes: a stand-in, typed or not.
@@ -1750,7 +1765,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
             if address != 0 {
                 meta.missed_va = address;
             }
-            Entry { gpu: 0, view, metadata: 0 }
+            Entry { gpu: pages::null_gpu(false), view, metadata: 0 }
         }
     }
 }

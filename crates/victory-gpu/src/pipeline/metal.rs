@@ -418,6 +418,7 @@ impl MetalPipeline {
                 }
             }
         };
+        note_graphics(shaders, pipeline.handle, if geometry.is_some() { "geometry" } else if is_mesh { "mesh" } else { "vertex" }, merged);
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -456,6 +457,20 @@ fn note_compute(hash: &str, handle: Handle, container: &[u8], threads: [u64; 3])
         dxil_bytes = container.len(),
         "metal compute pipeline"
     );
+}
+
+/// mac: with `VICTORY_METAL_GPU_TIMES` set, a line per render pipeline made
+/// naming its shaders' console hashes and its handle, which the bridge's
+/// "gpu by render pipeline" lines give (a pass's time goes by the first
+/// pipeline it sets); `kind` is how it draws (vertex, mesh, the geometry
+/// emulation), `merged` a merged run's variant. Log only.
+fn note_graphics(shaders: &[Arc<Shader>], handle: Handle, kind: &str, merged: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some()) {
+        return;
+    }
+    let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+    tracing::info!(hashes = ?hashes, handle = format_args!("{handle:#x}"), kind, merged, "metal render pipeline");
 }
 
 /// The bridge's hash of a pipeline's container: FNV-1a's 64-bit prime, but

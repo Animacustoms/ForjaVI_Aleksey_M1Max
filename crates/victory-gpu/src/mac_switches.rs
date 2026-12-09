@@ -726,6 +726,67 @@ pub(crate) fn code_table_loads() -> bool {
     })
 }
 
+/// `VICTORY_MEMORY_FAST`: what title-memory accesses leave out or share on
+/// the Mac (`victory_shader::emit::Options::memory_quiet`, `memory_reuse`,
+/// `memory_guard`), as `[quiet, reuse, guard]`. A list of `quiet` (no marks
+/// for missed pages, which Metal's drain never reads: a program that only
+/// reads title memory then has no bitmap to write), `reuse` (a read made
+/// from the one before it takes its page-table entry where both lie in one
+/// page; needs and turns on `quiet`) and `guard` (a miss goes to byte 0 of
+/// the null pair's view, for `VICTORY_METAL_FAST_IR=1`); `1` or `all` is
+/// all three. Unset, empty or `0`: none, the translations as before. Each
+/// part gives its own shader cache entries.
+pub(crate) fn memory_fast() -> [bool; 3] {
+    static ON: OnceLock<[bool; 3]> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = memory_fast_rule(std::env::var("VICTORY_MEMORY_FAST").ok().as_deref());
+        if on != [false; 3] {
+            tracing::info!(
+                quiet = on[0],
+                reuse = on[1],
+                guard = on[2],
+                "VICTORY_MEMORY_FAST: title-memory accesses mark no miss (quiet), share page-table lookups (reuse), \
+                 take a miss at byte 0 of the null pair (guard)"
+            );
+        }
+        on
+    })
+}
+
+/// [`memory_fast`]'s rule for a value of the variable.
+fn memory_fast_rule(value: Option<&str>) -> [bool; 3] {
+    let mut on = [false; 3];
+    for part in value.unwrap_or("").split(',').map(str::trim) {
+        match part {
+            "1" | "all" => on = [true; 3],
+            "quiet" => on[0] = true,
+            "reuse" => on[..2].fill(true),
+            "guard" => on[2] = true,
+            "" | "0" => {}
+            other => tracing::warn!(part = other, "VICTORY_MEMORY_FAST: an unknown part (quiet, reuse, guard, all)"),
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+mod memory_fast_tests {
+    use super::memory_fast_rule as rule;
+
+    #[test]
+    fn the_parts_turn_on_what_they_name() {
+        assert_eq!(rule(None), [false; 3]);
+        assert_eq!(rule(Some("")), [false; 3]);
+        assert_eq!(rule(Some("0")), [false; 3]);
+        assert_eq!(rule(Some("1")), [true; 3]);
+        assert_eq!(rule(Some("all")), [true; 3]);
+        assert_eq!(rule(Some("quiet")), [true, false, false]);
+        assert_eq!(rule(Some("reuse")), [true, true, false], "reuse needs quiet");
+        assert_eq!(rule(Some("guard")), [false, false, true]);
+        assert_eq!(rule(Some("quiet, guard")), [true, false, true]);
+    }
+}
+
 /// Whether a read of title memory that crosses onto the next 64 KiB page
 /// reads that page's copy (`victory_shader::emit::Options::cross_page_reads`):
 /// `VICTORY_CROSS_PAGE_READS=1`, from VIctory-macOS PR #595 (5311f00c, open

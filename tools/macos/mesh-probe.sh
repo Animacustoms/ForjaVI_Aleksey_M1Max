@@ -9,9 +9,350 @@
 # WINE names the wine binary (one with D3DMetal, as for victory.sh) and
 # WINEPREFIX the prefix (default target/wineprefix-probe).
 # VICTORY_MESH_PROBE_DRAW=1 also draws with each line's pipeline.
+#
+# tools/macos/mesh-probe.sh cost [frames]
+# What a mesh draw costs this Mac's GPU against a vertex draw of the same
+# triangles, in Metal itself: no Wine, no game, no window (the program is
+# built here from the source below, into target/mesh-probe/mesh-cost). A
+# frame is 30 render passes of 1280x720, each after a small compute encoder
+# and ordered by one fence, as the native backend orders its encoders
+# (tools/macos/metal-bridge.sh). Each pass draws D draws of G thread groups
+# of 128 threads, 42 small triangles a group, as: vertex draws; mesh draws
+# whose program asks for its declared maxima (128 primitives, the ones past
+# 42 with all indices 0, as victory-shader's mesh_prologue does) or for the
+# 42 it writes; and both again through indirect arguments. Per pass, the
+# median over the frames (default 120): the GPU time from the compute
+# encoder's end to the pass's vertex stage start (the gap the backend's
+# VICTORY_METAL_GPU_TIMES lines show before mesh passes), the vertex stage,
+# the time between the stages, the fragment stage, and the command buffer's
+# GPU time divided by its passes (which needs no stage timestamps). The
+# table goes to standard output and target/mesh-probe/cost.txt.
+#
+# tools/macos/mesh-probe.sh gap [frames]
+# The same program, one thing changed at a time from 32 indirect mesh draws
+# of 16 groups a pass, to find what moves the gap before a mesh pass: the
+# indirect arguments written by a kernel in the encoder before the pass (in
+# a buffer Metal tracks, or one it does not, after a memory barrier, as the
+# backend's clamp writes its scratch); eight mesh pipelines taking turns;
+# more draws of fewer groups; draws with no group; five colour targets and
+# a depth target, loaded and stored; an object and mesh pipeline (as the
+# converter's geometry emulation); and 64 or 512 rounds of arithmetic a
+# thread, against vertex draws doing the same. The compute column is the
+# encoder before the pass. The table: target/mesh-probe/gap.txt.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+if [ "$1" = cost ] || [ "$1" = gap ]; then
+    OUT="$ROOT/target/mesh-probe"
+    mkdir -p "$OUT"
+    /usr/bin/clang -O2 -fobjc-arc -Wall -o "$OUT/mesh-cost" -x objective-c - -framework Metal -framework Foundation <<'OBJC'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+// One Metal library: a vertex program and mesh programs that draw the same small triangles (42 a group of 128
+// threads, each thread a vertex and a primitive, as victory-shader's mesh programs), with `work` rounds of
+// arithmetic a thread to stand for a title's vertex work; eight mesh programs that differ by a constant (so they
+// are eight pipelines); an object and mesh pair (the converter's geometry emulation runs both stages); a kernel
+// that writes indirect arguments as the backend's clamp does; a small kernel for the encoder before each pass.
+static NSString *const source = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct Params { uint real; uint tris; uint draw; uint work; };\n"
+"struct V { float4 pos [[position]]; };\n"
+"struct Prim { float4 shade; };\n"
+"struct Payload { uint group; };\n"
+"static float4 corner(uint group, uint draw, uint tri, uint k, uint work) {\n"
+"    uint cell = (group * 131u + draw * 977u + tri * 7u) & 0xffffu;\n"
+"    float x = float(cell & 255u) / 128.0 - 1.0, y = float(cell >> 8) / 128.0 - 1.0, a = 0.0;\n"
+"    for (uint i = 0; i < work; i++) a += sin(float(i + tri) * 0.37 + a);\n"
+"    return float4(x + (k == 1 ? 0.005 : 0.0), y + (k == 2 ? 0.008 : 0.0), 0.5 + a * 1e-9, 1.0);\n"
+"}\n"
+"[[vertex]] V vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Params &p [[buffer(0)]]) {\n"
+"    V v; v.pos = corner(iid, p.draw, vid / 3, vid % 3, p.work); return v;\n"
+"}\n"
+"using Mesh = metal::mesh<V, Prim, 128, 128, topology::triangle>;\n"
+"#define BODY(GROUP, SALT) \\\n"
+"    if (tid == 0) out.set_primitive_count(p.real ? p.tris : 128); \\\n"
+"    V v; v.pos = corner(GROUP, p.draw + SALT, tid / 3, tid % 3, p.work); \\\n"
+"    out.set_vertex(tid, v); \\\n"
+"    Prim pr; pr.shade = float4(1.0); \\\n"
+"    out.set_primitive(tid, pr); \\\n"
+"    bool live = tid < p.tris; \\\n"
+"    out.set_index(3 * tid, live ? 3 * tid : 0); \\\n"
+"    out.set_index(3 * tid + 1, live ? 3 * tid + 1 : 0); \\\n"
+"    out.set_index(3 * tid + 2, live ? 3 * tid + 2 : 0);\n"
+"#define MS(N) [[mesh]] void ms##N(Mesh out, uint tid [[thread_index_in_threadgroup]], \\\n"
+"    uint3 at [[threadgroup_position_in_grid]], constant Params &p [[buffer(0)]]) { BODY(at.x, N##u) }\n"
+"MS(0) MS(1) MS(2) MS(3) MS(4) MS(5) MS(6) MS(7)\n"
+"[[object]] void os(object_data Payload &pl [[payload]], mesh_grid_properties grid,\n"
+"                   uint3 at [[threadgroup_position_in_grid]]) {\n"
+"    pl.group = at.x; grid.set_threadgroups_per_grid(uint3(1, 1, 1));\n"
+"}\n"
+"[[mesh]] void ms_after_object(Mesh out, const object_data Payload &pl [[payload]], uint tid [[thread_index_in_threadgroup]],\n"
+"                              constant Params &p [[buffer(0)]]) { BODY(pl.group, 0u) }\n"
+"[[fragment]] float4 fs() { return float4(1.0); }\n"
+"[[kernel]] void tick(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i; }\n"
+"[[kernel]] void clamp_args(device const uint *asked [[buffer(0)]], device uint *args [[buffer(1)]],\n"
+"                           uint i [[thread_position_in_grid]]) {\n"
+"    args[5 * i] = min(asked[5 * i], 65535u); args[5 * i + 1] = 1; args[5 * i + 2] = 1;\n"
+"}\n";
+
+enum { PASSES = 30, TRIS = 42, THREADS = 128, MAX_DRAWS = 512 };
+
+// A case: how each pass's draws are drawn.
+struct probe {
+    const char *name;
+    int mesh;      // 0 vertex draws, 1 mesh draws
+    int indirect;  // the groups come from an indirect buffer
+    int written;   // the mesh program asks for the primitives it writes, not its maxima
+    int draws, groups;
+    int work;      // rounds of arithmetic a thread
+    int gpu_args;  // 0 arguments written once by the CPU; 1 by a kernel in the encoder before each pass (a buffer Metal
+                   // tracks); 2 the same in a buffer it does not track, after a memory barrier, as the backend's scratch
+    int pipelines; // mesh pipelines the draws take turns with (1 to 8)
+    int targets;   // colour targets (1, or 5 with a depth target), all loaded and stored
+    int object;    // the object and mesh pipeline
+    int empty;     // every n-th draw has no group (0: none)
+};
+
+static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static double median(double *v, int n) { if (n <= 0) return 0; qsort(v, (size_t)n, sizeof *v, by_value); return v[n / 2]; }
+
+static id<MTLDevice> device;
+static id<MTLLibrary> lib;
+static id<MTLCounterSet> stamps;
+static double ns_per_tick = 1.0;
+
+static void formats(MTLRenderPipelineColorAttachmentDescriptorArray *colors, int targets)
+{
+    for (int i = 0; i < targets; i++) colors[i].pixelFormat = MTLPixelFormatRGBA8Unorm;
+}
+
+static void run(const struct probe *q, int frames, int header)
+{
+    NSError *error = nil;
+    const int targets = q->targets > 1 ? q->targets : 1, depth = targets > 1;
+    id<MTLRenderPipelineState> pipes[8] = {nil};
+    const int npipes = !q->mesh || q->object ? 1 : q->pipelines > 1 ? (q->pipelines > 8 ? 8 : q->pipelines) : 1;
+    if (!q->mesh) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"vs"];
+        d.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        formats(d.colorAttachments, targets);
+        if (depth) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        pipes[0] = [device newRenderPipelineStateWithDescriptor:d error:&error];
+    } else for (int i = 0; i < npipes; i++) {
+        MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+        if (q->object) {
+            d.objectFunction = [lib newFunctionWithName:@"os"];
+            d.meshFunction = [lib newFunctionWithName:@"ms_after_object"];
+            d.payloadMemoryLength = 16;
+            d.maxTotalThreadsPerObjectThreadgroup = 1;
+        } else d.meshFunction = [lib newFunctionWithName:[NSString stringWithFormat:@"ms%d", i]];
+        d.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        formats(d.colorAttachments, targets);
+        if (depth) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        d.maxTotalThreadsPerMeshThreadgroup = THREADS;
+        pipes[i] = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+    }
+    for (int i = 0; i < npipes; i++) if (!pipes[i]) { printf("%-44s pipeline: %s\n", q->name, error.localizedDescription.UTF8String); return; }
+    id<MTLComputePipelineState> tick = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"tick"] error:&error];
+    id<MTLComputePipelineState> clamp = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"clamp_args"] error:&error];
+    id<MTLTexture> color[8] = {nil}, zbuf = nil;
+    for (int i = 0; i < targets; i++) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1280 height:720 mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
+        color[i] = [device newTextureWithDescriptor:td];
+    }
+    if (depth) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1280 height:720 mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
+        zbuf = [device newTextureWithDescriptor:td];
+    }
+    const int draws = q->draws > MAX_DRAWS ? MAX_DRAWS : q->draws;
+    id<MTLBuffer> scratch = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> asked = [device newBufferWithLength:20 * MAX_DRAWS options:MTLResourceStorageModeShared];
+    id<MTLBuffer> args = [device newBufferWithLength:20 * MAX_DRAWS
+                                             options:MTLResourceStorageModeShared | (q->gpu_args == 2 ? MTLResourceHazardTrackingModeUntracked : 0)];
+    for (int d = 0; d < MAX_DRAWS; d++) {
+        const uint32_t g = q->empty && d % q->empty == 0 ? 0 : (uint32_t)q->groups;
+        uint32_t *a = (uint32_t *)asked.contents + 5 * d, *b = (uint32_t *)args.contents + 5 * d;
+        a[0] = g; a[1] = 1; a[2] = 1; b[0] = g; b[1] = 1; b[2] = 1;
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLFence> fence = [device newFence];
+    const int total = frames * PASSES;
+    double *gap = calloc((size_t)total, sizeof(double)), *vtx = calloc((size_t)total, sizeof(double)), *mid = calloc((size_t)total, sizeof(double));
+    double *frag = calloc((size_t)total, sizeof(double)), *comp = calloc((size_t)total, sizeof(double)), *whole = calloc((size_t)frames, sizeof(double));
+    int n = 0, nw = 0;
+    for (int f = 0; f < frames + 10; f++) @autoreleasepool {
+        id<MTLCounterSampleBuffer> sb = nil;
+        if (stamps) {
+            MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
+            sd.counterSet = stamps; sd.storageMode = MTLStorageModeShared; sd.sampleCount = 6 * PASSES;
+            sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int p = 0; p < PASSES; p++) {
+            // The encoder before the pass: a small dispatch, and with `gpu_args` the kernel that writes the pass's
+            // indirect arguments (after a memory barrier where Metal does not track the buffer).
+            MTLComputePassDescriptor *cd = [MTLComputePassDescriptor computePassDescriptor];
+            cd.dispatchType = MTLDispatchTypeSerial;
+            if (sb) {
+                cd.sampleBufferAttachments[0].sampleBuffer = sb;
+                cd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 6 * p;
+                cd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 6 * p + 1;
+            }
+            id<MTLComputeCommandEncoder> c = [cb computeCommandEncoderWithDescriptor:cd];
+            [c waitForFence:fence];
+            [c setComputePipelineState:tick];
+            [c setBuffer:scratch offset:0 atIndex:0];
+            [c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (q->gpu_args) {
+                if (q->gpu_args == 2) [c memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                [c setComputePipelineState:clamp];
+                [c setBuffer:asked offset:0 atIndex:0];
+                [c setBuffer:args offset:0 atIndex:1];
+                [c dispatchThreadgroups:MTLSizeMake((NSUInteger)(draws + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            [c updateFence:fence];
+            [c endEncoding];
+            MTLRenderPassDescriptor *rd = [MTLRenderPassDescriptor renderPassDescriptor];
+            for (int i = 0; i < targets; i++) {
+                rd.colorAttachments[i].texture = color[i];
+                rd.colorAttachments[i].loadAction = p ? MTLLoadActionLoad : MTLLoadActionClear;
+                rd.colorAttachments[i].storeAction = MTLStoreActionStore;
+            }
+            if (depth) {
+                rd.depthAttachment.texture = zbuf;
+                rd.depthAttachment.loadAction = p ? MTLLoadActionLoad : MTLLoadActionClear;
+                rd.depthAttachment.storeAction = MTLStoreActionStore;
+                rd.depthAttachment.clearDepth = 1.0;
+            }
+            if (sb) {
+                rd.sampleBufferAttachments[0].sampleBuffer = sb;
+                rd.sampleBufferAttachments[0].startOfVertexSampleIndex = 6 * p + 2;
+                rd.sampleBufferAttachments[0].endOfVertexSampleIndex = 6 * p + 3;
+                rd.sampleBufferAttachments[0].startOfFragmentSampleIndex = 6 * p + 4;
+                rd.sampleBufferAttachments[0].endOfFragmentSampleIndex = 6 * p + 5;
+            }
+            id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rd];
+            const MTLRenderStages all = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
+            [r waitForFence:fence beforeStages:all];
+            if (q->gpu_args == 2) [r useResource:args usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+            int bound = -1;
+            for (int d = 0; d < draws; d++) {
+                const int pi = d % npipes;
+                if (pi != bound) { [r setRenderPipelineState:pipes[pi]]; bound = pi; }
+                uint32_t prm[4] = {(uint32_t)q->written, TRIS, (uint32_t)(p * 64 + d), (uint32_t)q->work};
+                const NSUInteger groups = q->empty && d % q->empty == 0 ? 0 : (NSUInteger)q->groups;
+                if (!q->mesh) {
+                    if (!groups) continue;
+                    [r setVertexBytes:prm length:sizeof prm atIndex:0];
+                    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 * TRIS instanceCount:groups];
+                } else {
+                    [r setMeshBytes:prm length:sizeof prm atIndex:0];
+                    if (q->indirect)
+                        [r drawMeshThreadgroupsWithIndirectBuffer:args indirectBufferOffset:20 * (NSUInteger)d
+                                      threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(THREADS, 1, 1)];
+                    else if (groups)
+                        [r drawMeshThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                          threadsPerMeshThreadgroup:MTLSizeMake(THREADS, 1, 1)];
+                }
+            }
+            [r updateFence:fence afterStages:all];
+            [r endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { printf("%-44s a command buffer failed: %s\n", q->name, cb.error.localizedDescription.UTF8String); return; }
+        if (f < 10) continue; // warm-up
+        whole[nw++] = (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / PASSES;
+        if (!sb) continue;
+        NSData *data = [sb resolveCounterRange:NSMakeRange(0, 6 * PASSES)];
+        if (!data || data.length < 8 * 6 * PASSES) continue;
+        const uint64_t *t = data.bytes;
+        for (int p = 0; p < PASSES; p++) {
+            const uint64_t cs = t[6 * p], ce = t[6 * p + 1], vs = t[6 * p + 2], ve = t[6 * p + 3], fs = t[6 * p + 4], fe = t[6 * p + 5];
+            if (!cs || !ce || !vs || !ve || !fs || !fe || ce == ~0ull || vs == ~0ull || ve == ~0ull || fs == ~0ull || fe == ~0ull) continue;
+            comp[n] = ce > cs ? (double)(ce - cs) * ns_per_tick / 1e3 : 0;
+            gap[n] = vs > ce ? (double)(vs - ce) * ns_per_tick / 1e3 : 0;
+            vtx[n] = ve > vs ? (double)(ve - vs) * ns_per_tick / 1e3 : 0;
+            mid[n] = fs > ve ? (double)(fs - ve) * ns_per_tick / 1e3 : 0;
+            frag[n] = fe > fs ? (double)(fe - fs) * ns_per_tick / 1e3 : 0;
+            n++;
+        }
+    }
+    if (header) printf("%-44s %5s %6s %8s %8s %8s %8s %8s %11s\n", "case", "draws", "groups", "compute", "gap", "vertex", "between", "fragment", "buffer/pass");
+    printf("%-44s %5d %6d %8.1f %8.1f %8.1f %8.1f %8.1f %11.1f\n", q->name, draws, q->groups, median(comp, n), median(gap, n), median(vtx, n),
+           median(mid, n), median(frag, n), median(whole, nw));
+    fflush(stdout);
+    free(gap); free(vtx); free(mid); free(frag); free(comp); free(whole);
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        const int gap_cases = argc > 1 && !strcmp(argv[1], "gap");
+        int frames = argc > 2 ? atoi(argv[2]) : 120;
+        if (frames < 20) frames = 20;
+        device = MTLCreateSystemDefaultDevice();
+        if (!device) { fprintf(stderr, "no Metal device\n"); return 1; }
+        if ([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+            for (id<MTLCounterSet> cs in device.counterSets) if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) stamps = cs;
+        NSError *error = nil;
+        lib = [device newLibraryWithSource:source options:nil error:&error];
+        if (!lib) { fprintf(stderr, "library: %s\n", error.localizedDescription.UTF8String); return 1; }
+        // GPU timestamps to nanoseconds, from two samples of both clocks.
+        MTLTimestamp cpu0 = 0, gpu0 = 0, cpu1 = 0, gpu1 = 0;
+        [device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+        usleep(300000);
+        [device sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+        if (gpu1 > gpu0) ns_per_tick = (double)(cpu1 - cpu0) / (double)(gpu1 - gpu0);
+        printf("%s; %d frames of %d passes of 1280x720; %d triangles a group of %d threads; microseconds a pass (medians): the encoder before the "
+               "pass, from its end to the pass's vertex stage start, the vertex stage, between the stages, the fragment stage, and the command "
+               "buffer's GPU time by its passes\n", device.name.UTF8String, frames, PASSES, TRIS, THREADS);
+        if (!stamps) printf("no stage timestamps on this device: only the command buffers' GPU time\n");
+        int header = 1;
+        if (!gap_cases) {
+            static const char *const names[5] = {"vertex", "mesh, maxima", "mesh, written", "mesh indirect, maxima", "mesh indirect, written"};
+            static const int draws_of[] = {1, 4, 32}, groups_of[] = {1, 16, 128};
+            for (int mode = 0; mode < 5; mode++) for (int di = 0; di < 3; di++) for (int gi = 0; gi < 3; gi++) {
+                struct probe q = { names[mode], mode != 0, mode >= 3, mode == 2 || mode == 4, draws_of[di], groups_of[gi], 0, 0, 1, 1, 0, 0 };
+                run(&q, frames, header); header = 0;
+            }
+            return 0;
+        }
+        // One thing changed at a time from "mesh indirect, maxima, 32 draws of 16 groups" (name, mesh, indirect, written,
+        // draws, groups, work, gpu_args, pipelines, targets, object, empty).
+        static const struct probe cases[] = {
+            {"vertex",                                      0, 0, 0,  32, 16,   0, 0, 1, 1, 0, 0},
+            {"mesh indirect (the base)",                    1, 1, 0,  32, 16,   0, 0, 1, 1, 0, 0},
+            {"base, arguments by a kernel, tracked",        1, 1, 0,  32, 16,   0, 1, 1, 1, 0, 0},
+            {"base, arguments by a kernel, untracked",      1, 1, 0,  32, 16,   0, 2, 1, 1, 0, 0},
+            {"base, 8 pipelines in turn",                   1, 1, 0,  32, 16,   0, 0, 8, 1, 0, 0},
+            {"base, 128 draws of 4 groups",                 1, 1, 0, 128,  4,   0, 0, 1, 1, 0, 0},
+            {"base, 512 draws of 1 group",                  1, 1, 0, 512,  1,   0, 0, 1, 1, 0, 0},
+            {"base, 512 draws, 8 pipelines, kernel args",   1, 1, 0, 512,  1,   0, 2, 8, 1, 0, 0},
+            {"base, every 3rd draw empty",                  1, 1, 0,  32, 16,   0, 0, 1, 1, 0, 3},
+            {"base, 5 colour targets and depth",            1, 1, 0,  32, 16,   0, 0, 1, 5, 0, 0},
+            {"vertex, 5 colour targets and depth",          0, 0, 0,  32, 16,   0, 0, 1, 5, 0, 0},
+            {"object and mesh pipeline, direct",            1, 0, 0,  32, 16,   0, 0, 1, 1, 1, 0},
+            {"vertex, 64 rounds of work",                   0, 0, 0,  32, 16,  64, 0, 1, 1, 0, 0},
+            {"base, 64 rounds of work",                     1, 1, 0,  32, 16,  64, 0, 1, 1, 0, 0},
+            {"vertex, 512 rounds of work",                  0, 0, 0,  32, 16, 512, 0, 1, 1, 0, 0},
+            {"base, 512 rounds of work",                    1, 1, 0,  32, 16, 512, 0, 1, 1, 0, 0},
+            {"base, 512 rounds, written counts",            1, 1, 1,  32, 16, 512, 0, 1, 1, 0, 0},
+            {"all: 128 draws, 8 pipes, kernel, 5 targets, work 64", 1, 1, 0, 128, 4, 64, 2, 8, 5, 0, 3},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) { run(&cases[i], frames, header); header = 0; }
+    }
+    return 0;
+}
+OBJC
+    "$OUT/mesh-cost" "$1" ${2:+"$2"} | tee "$OUT/$1.txt"
+    exit 0
+fi
 # Homebrew's rustup is keg-only (see test-wine.sh).
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 WINE="${WINE:-$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine}"

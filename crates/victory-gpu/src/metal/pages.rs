@@ -7,8 +7,11 @@
 //! On Metal the memory holding a page is title memory itself, through its
 //! wrap (`super::memory`): the GPU reads and writes it with no copy, so
 //! nothing is brought up to date before a submission or copied back after
-//! one, and the written-pages bitmap shaders mark is scratch nobody reads
-//! ([`bitmap`]). Each wrap has an id; each view heap's twin keeps a pair of
+//! one. The written-pages bitmap shaders mark ([`bitmap`]) is read for one
+//! thing: before each submission [`drain_bitmap`] tells `crate::watch` the
+//! pages written, so tracked textures and view heaps over them refresh; its
+//! bits for missed pages and regions (block 0) are read by nothing, which is
+//! what `VICTORY_MEMORY_FAST=quiet` leaves out. Each wrap has an id; each view heap's twin keeps a pair of
 //! entries per id after the title's slots (`first + 2 id`, both the wrap's
 //! GPU address and length) and the null pair after them, and has a table
 //! ([`Table`]) naming them. Which wrap holds each page changes as wraps
@@ -158,15 +161,27 @@ impl Table {
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
     fn pair(&self, id: u32, gpu: u64, len: u64) {
         let view = crate::descriptor::metal::stand_in_default();
-        let e = if gpu == 0 {
-            Entry { gpu: 0, view, metadata: 0 }
+        // No memory: the raw SRV, then the raw UAV ([`null_gpu`]).
+        let [e, u] = if gpu == 0 {
+            [false, true].map(|unordered| Entry { gpu: null_gpu(unordered), view, metadata: 0 })
         } else {
-            Entry { gpu, view, metadata: len.min(u64::from(u32::MAX)) }
+            [Entry { gpu, view, metadata: len.min(u64::from(u32::MAX)) }; 2]
         };
         // SAFETY: the twin keeps PAIR_ENTRIES entries from `first`.
         unsafe {
             crate::descriptor::metal::write_entry(self.entries.add((self.first + 2 * id) as usize), e);
-            crate::descriptor::metal::write_entry(self.entries.add((self.first + 2 * id + 1) as usize), e);
+            crate::descriptor::metal::write_entry(self.entries.add((self.first + 2 * id + 1) as usize), u);
+        }
+    }
+
+    /// The null pair, which every entry no wrap holds names: with
+    /// [`null_guard`] raw views of memory of ours (length 0), so that a
+    /// miss the shader takes at byte 0 (`VICTORY_MEMORY_FAST=guard`) reads
+    /// zeros and loses its writes without bounds checks too. Without it the
+    /// pair stays the twin's unwritten slots, as before.
+    fn null_pair(&self) {
+        if null_guard() {
+            self.pair(IDS, 0, 0);
         }
     }
 }
@@ -504,6 +519,7 @@ pub(crate) fn free_ids(ids: &[u32]) {
 pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
     let dwords = Ours::new((TABLE_DWORDS * 4).next_multiple_of(1 << 16))?;
     let t = Arc::new(Table { dwords, entries, first });
+    t.null_pair();
     let mut o = owners();
     for entry in 0..(CAPACITY + 1) * BLOCK {
         t.name(entry, None);
@@ -626,6 +642,35 @@ pub(crate) fn no_memory(unordered: bool) -> Option<u64> {
     static SCRATCH: OnceLock<Option<Ours>> = OnceLock::new();
     let at = if unordered { &SCRATCH } else { &ZEROS };
     at.get_or_init(|| Ours::new(1 << 20)).as_ref().map(|z| z.gpu)
+}
+
+/// mac: whether entries that name no memory carry the GPU address of memory
+/// of ours instead of 0 (`VICTORY_METAL_NULL_GUARD`; unset, it follows
+/// `VICTORY_METAL_FAST_IR=1`, the converter without bounds checks, where a
+/// buffer access through address 0 faults the GPU and the system stops the
+/// queue). Their length stays 0, so with bounds checks they read 0 and drop
+/// writes as before.
+pub(crate) fn null_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |name: &str| std::env::var(name).ok().map(|v| v.trim() == "1");
+        let on = set("VICTORY_METAL_NULL_GUARD").unwrap_or_else(|| set("VICTORY_METAL_FAST_IR") == Some(true));
+        if on {
+            tracing::info!(
+                "metal null guard: view entries with no memory (unwritten slots, null views, buffers no wrap holds, \
+                 the page table's null pair) name 1 MiB of ours, zeros to read and scratch to write, not address 0"
+            );
+        }
+        on
+    })
+}
+
+/// The GPU address an entry that names no memory carries: 0, or with
+/// [`null_guard`] that of [`no_memory`] (zeros, or for an unordered view
+/// the scratch its writes are lost in). Only the first 1 MiB is there: an
+/// access further in still leaves it.
+pub(crate) fn null_gpu(unordered: bool) -> u64 {
+    if null_guard() { no_memory(unordered).unwrap_or(0) } else { 0 }
 }
 
 /// What a recorded command naming title memory no longer mapped is given
