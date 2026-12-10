@@ -139,6 +139,11 @@ pub(crate) struct MetalTexture {
     /// The frame the GPU last wrote it in, as a target or a copy's
     /// destination (`u64::MAX`: never).
     pub(crate) written: AtomicU64,
+    /// mac (`VICTORY_METAL_MESH_PULL`, [`MetalTexture::depth_alone`]): how
+    /// passes have used it as their depth attachment: 0 never, `u64::MAX`
+    /// in a pass with a colour target, else one more than the frame of the
+    /// first pass without.
+    depth_use: AtomicU64,
     /// mac: its bits in the census of render targets that could go without
     /// shader write and pixel format views (`super::rt_usage`).
     pub(crate) census: AtomicU8,
@@ -186,6 +191,36 @@ struct RefreshState {
 unsafe impl Send for MetalTexture {}
 // SAFETY: as above.
 unsafe impl Sync for MetalTexture {}
+
+impl MetalTexture {
+    /// mac (`VICTORY_METAL_MESH_PULL`): notes a pass with this texture as its
+    /// depth attachment, with colour targets (`colours`) or without, and
+    /// says whether the pass's mesh draws may be pulled: only where the
+    /// texture has never been the depth of a pass with a colour target, and
+    /// was first a depth attachment two frames ago or more (a frame's
+    /// depth-only pass comes before its colour passes).
+    ///
+    /// A pulled draw's positions are computed by a compute program, a mesh
+    /// draw's by a mesh program converted with position invariance
+    /// (`metal-bridge.sh` `msc_compat_flags`, 16), which on an M1 Max fuses
+    /// a multiply and its add where the compute program rounds both: the
+    /// depths differ by a unit in the last place (measured: 25,183 of
+    /// 65,536 pixels of one triangle). A depth pre-pass drawn one way and
+    /// its colour passes the other fail their depth tests in stripes. A
+    /// depth target that only depth-only passes draw to (a shadow map) is
+    /// read with a bias and takes either.
+    pub(crate) fn depth_alone(&self, colours: bool) -> bool {
+        if colours {
+            self.depth_use.store(u64::MAX, Ordering::Relaxed);
+            return false;
+        }
+        let now = crate::frame::current() + 1;
+        match self.depth_use.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) | Err(u64::MAX) => false,
+            Err(first) => now >= first + 2,
+        }
+    }
+}
 
 impl Drop for MetalTexture {
     fn drop(&mut self) {
@@ -1107,6 +1142,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         drop,
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
+        depth_use: AtomicU64::new(0),
         census: AtomicU8::new(census),
         lazy,
         successor: OnceLock::new(),
@@ -1728,6 +1764,7 @@ impl MetalTexture {
                         drop: 0,
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
+                        depth_use: AtomicU64::new(0),
                         census: AtomicU8::new(0),
                         lazy: None,
                         successor: OnceLock::new(),

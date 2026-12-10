@@ -19,6 +19,7 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
     merged_draws: false,
+    mesh_pull: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,

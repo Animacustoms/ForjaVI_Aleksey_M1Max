@@ -39,7 +39,7 @@ mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
-mod mesh;
+pub(crate) mod mesh;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -420,6 +420,11 @@ struct Lower<'a> {
     merged: Option<(V, V)>,
     /// And the first table dword of its user data ([`Lower::merged_user`]).
     merged_row: Option<V>,
+    /// Mac (`Mac::mesh_pull`): the scratch ring's handle, the bytes there of
+    /// this thread's vertex and of its primitive's indices, and the group's
+    /// first vertex in the draw; made in the entry block on first use
+    /// ([`Lower::pull_base`]).
+    pull: Option<(V, V, V, V)>,
     user_reads: BTreeMap<u32, UserData>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
@@ -1123,6 +1128,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             merged: None,
             merged_row: None,
+            pull: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
@@ -2094,7 +2100,24 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.inputs, keep);
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
-                self.s.finish()
+                // Mac (`Mac::mesh_pull`): a compute program of the mesh
+                // program's thread group, which declares no outputs (its
+                // stores went to the scratch ring).
+                // Its container carries the vertex program that reads the
+                // ring (`emit::pull_parts`).
+                let pulled = (self.x.mac.mesh_pull && self.s.mesh.is_some())
+                    .then(|| (mesh::pull_layout(&self.s.outputs).1, mesh::pull_vertex(&self.s.outputs)));
+                if pulled.is_some() {
+                    self.s.mesh = None;
+                    self.s.inputs.clear();
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                }
+                let dxil = self.s.finish();
+                match pulled {
+                    Some((stride, vertex)) => mesh::with_pull_part(&dxil, stride, &vertex),
+                    None => dxil,
+                }
             },
             user_data,
             samplers: self.samplers,
@@ -10981,6 +11004,11 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // Mac (`Mac::mesh_pull`): the lane's vertex goes to the scratch ring.
+        let pull = mesh && self.x.mac.mesh_pull;
+        if pull && primitive {
+            return Err("mesh pull: a per-primitive output");
+        }
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
@@ -11009,6 +11037,8 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
+                // The ring takes the bits.
+                _ if pull => (".i32", x),
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -11024,6 +11054,11 @@ impl<'a> Lower<'a> {
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
+        if pull {
+            let stores: Vec<(usize, u8, V)> = ready.iter().map(|&(id, col, _, x)| (id, col, x)).collect();
+            self.pull_vertex(&stores);
+            ready.clear();
+        }
         for (id, col, suffix, x) in ready {
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -11066,6 +11101,20 @@ impl<'a> Lower<'a> {
             args.push(self.s.m.select(c, culled, z, i));
         }
         let void = self.s.t.void;
+        if self.x.mac.mesh_pull {
+            // The primitive's indices to the scratch ring, counted from the
+            // ring's start (a culled one's stay the group's first vertex
+            // thrice: `args` holds 0 for its).
+            let (_, _, _, first) = self.pull_base();
+            let c = self.cur;
+            let mut indices = [first; 3];
+            for (k, slot) in indices.iter_mut().enumerate() {
+                *slot = self.s.m.bin(c, Bin::Add, first, args[1 + k]);
+            }
+            self.pull_indices(indices);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         if self.x.mac.merged_draws {

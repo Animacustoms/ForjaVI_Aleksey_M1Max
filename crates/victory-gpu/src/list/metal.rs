@@ -882,7 +882,10 @@ impl Recording {
                         _ => None,
                     });
                     // A merged draw's table (VICTORY_MERGE_DRAWS): the bridge writes its address.
-                    let draw_table = matches!(param.kind, ParamKind::Srv) && title_slot == Some(victory_shader::emit::DRAW_TABLE);
+                    // And a pull variant's record and scratch ring (VICTORY_METAL_MESH_PULL).
+                    let draw_table = (matches!(param.kind, ParamKind::Srv)
+                        && matches!(title_slot, Some(victory_shader::emit::DRAW_TABLE | victory_shader::emit::PULL_RECORD)))
+                        || (matches!(param.kind, ParamKind::Uav) && title_slot == Some(victory_shader::emit::PULL_RING));
                     let gpu = match slot_addr {
                         _ if strides => self.view_twin().and_then(|t| t.strides()).unwrap_or(0),
                         _ if draw_table => 0,
@@ -1166,6 +1169,14 @@ impl Recording {
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
+        // mac (VICTORY_METAL_MESH_PULL with position invariance): every
+        // pass's use of its depth target is noted (`Recording::pull_variant`).
+        if crate::pipeline::mesh_pull()
+            && crate::pipeline::pull_invariant()
+            && let Some((_, t, ..)) = depth.as_ref()
+        {
+            let _ = t.depth_alone(color_meta.iter().any(Option::is_some));
+        }
         let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
@@ -1279,11 +1290,56 @@ impl Recording {
         self.bind_draw_rects(None)
     }
 
+    /// [`Recording::bind_draw`] for a mesh draw; `pullable`: the draw has a
+    /// shape the pull path takes (direct with groups in x alone, indirect
+    /// with one record and no count). Also whether it is recorded as a
+    /// pulled draw (`VICTORY_METAL_MESH_PULL`): then the pull variant's
+    /// render pipeline is the one set, and the draw has the compute form's
+    /// arguments (`Stream::pull_args`) in place of the mesh stage's.
+    fn bind_mesh(&mut self, pullable: bool) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
+        self.bind_draw_with(None, pullable)
+    }
+
+    /// `VICTORY_METAL_MESH_PULL`: the bound mesh pipeline's pull variant, if
+    /// a draw to the bound targets may be pulled: any targets where mesh
+    /// and compute programs give the same positions, else only a depth
+    /// target no pass with a colour target draws to
+    /// (`crate::pipeline::pull_invariant`, `MetalTexture::depth_alone`).
+    fn pull_variant(&mut self) -> Option<&'static crate::pipeline::metal::PullPipeline> {
+        if !crate::pipeline::mesh_pull() {
+            return None;
+        }
+        let pull = crate::pipeline::metal_pull(self.pipeline as This)?;
+        let colours = self.colors.iter().any(Option::is_some);
+        // VICTORY_METAL_MESH_PULL_SCOPE (a diagnostic): depth-only passes, or passes with a colour target.
+        match crate::pipeline::pull_scope() {
+            1 if colours => return None,
+            2 if !colours => return None,
+            _ => {}
+        }
+        if crate::pipeline::pull_invariant() {
+            let (_, t, ..) = attachment(&self.depth?, true)?;
+            if !t.depth_alone(colours) {
+                return None;
+            }
+        }
+        Some(pull)
+    }
+
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        self.bind_draw_with(expand, false).map(|(p, _)| p)
+    }
+
+    fn bind_draw_with(
+        &mut self,
+        expand: Option<(u32, u32)>,
+        pullable: bool,
+    ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let pull = if pullable && p.mesh { self.pull_variant() } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1303,7 +1359,13 @@ impl Recording {
             };
             let entry = &mut stages[i];
             entry.0 = stage;
-            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2) {
+            // A pulled draw: the compute form's arguments for the mesh
+            // stage's (the same resources, from the graphics roots).
+            let made = match pull {
+                Some(q) if stage == RenderStage::Mesh => self.arguments_into(&q.compute, 0, false, &mut entry.1, &mut entry.2),
+                _ => self.arguments_into(p, i, false, &mut entry.1, &mut entry.2),
+            };
+            if !made {
                 ok_stages = false;
                 break;
             }
@@ -1362,9 +1424,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        let handle = pull.map_or(p.handle, |q| q.render);
+        if self.pass_rpipe != Some((handle, p.depth)) {
+            s.render_pipeline(handle, p.depth);
+            self.pass_rpipe = Some((handle, p.depth));
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -1436,7 +1499,12 @@ impl Recording {
         }
         let s = &mut self.current.stream;
         for (stage, args, fixes) in &stages[..n_stages] {
-            s.args(*stage, heaps, args);
+            match pull {
+                Some(q) if *stage == RenderStage::Mesh => {
+                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads)
+                }
+                _ => s.args(*stage, heaps, args),
+            }
             s.fix_bytes(fixes);
         }
         self.stage_args = stages;
@@ -1446,7 +1514,7 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
-        Some(p)
+        Some((p, pull.is_some()))
     }
 
     /// Runs `VICTORY_AMBIENT=estimate` passes on Metal right after matching
@@ -1951,11 +2019,13 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
-        if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
+        if let Some((p, pulled)) = r.bind_mesh(y == 1 && z == 1 && x <= 65535).filter(|(p, _)| p.mesh) {
             // mac: a direct draw gets its merged arguments too, so the bridge
             // can run a run of them as one draw (`merge_direct`). Groups in x
             // alone: the merged grid is one-dimensional.
-            if y == 1 && z == 1 && merge_direct() {
+            // (A pulled draw runs through its compute form instead:
+            // VICTORY_METAL_MESH_PULL.)
+            if y == 1 && z == 1 && !pulled && merge_direct() {
                 r.merge_args();
             }
             r.current.stream.draw_mesh([x, y, z], p.threads);
@@ -2550,8 +2620,8 @@ impl Recording {
             },
             _ => None,
         };
-        let Some(p) = self.bind_draw() else { return true };
-        if kind == 3 && p.mesh && count.is_null() && max == 1 && crate::pipeline::merge_draws() {
+        let Some((p, pulled)) = self.bind_mesh(kind == 3 && count.is_null() && max == 1) else { return true };
+        if kind == 3 && p.mesh && count.is_null() && max == 1 && !pulled && crate::pipeline::merge_draws() {
             self.merge_args();
         }
         let what = match (kind, geometry, primitive, index) {

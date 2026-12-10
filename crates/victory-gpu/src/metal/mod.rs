@@ -534,6 +534,23 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            if crate::pipeline::mesh_pull() {
+                // (made, compute pipeline refused, render pipeline refused), and the
+                // mesh pipelines without a variant by reason.
+                let [geometry_emulation, linked_pair, primitive_outputs, no_position, clip_distance, other_system_value, other] =
+                    crate::pipeline::metal::pull_none();
+                tracing::info!(
+                    pull_pipelines = ?crate::pipeline::metal::pull_made(),
+                    geometry_emulation,
+                    linked_pair,
+                    primitive_outputs,
+                    no_position,
+                    clip_distance,
+                    other_system_value,
+                    other,
+                    "metal mesh pull variants (VICTORY_METAL_MESH_PULL); then pipelines without one, by reason"
+                );
+            }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.worst_ns, p.under5, p.under8) = (0, 0, 0);
         }

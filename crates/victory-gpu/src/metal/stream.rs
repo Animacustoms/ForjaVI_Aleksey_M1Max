@@ -66,6 +66,9 @@ pub(crate) enum Kind {
     /// A merged draw's arguments for the indirect mesh draw that follows
     /// (`VICTORY_MERGE_DRAWS`, [`Stream::merge_args`]).
     MergeArgs = 27,
+    /// The pull variant's arguments for the mesh draw that follows
+    /// (`VICTORY_METAL_MESH_PULL`, [`Stream::pull_args`]).
+    PullArgs = 28,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -440,6 +443,33 @@ impl Stream {
         self.push(
             Kind::MergeArgs,
             &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1, user_at, user_dwords, table_at, merged],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_PULL`: the mesh draw that follows (direct with
+    /// groups in x alone, or indirect with one record and no count) runs as
+    /// compute pipeline `compute` (thread group `threads`) before the pass
+    /// and as an indexed draw in it of the render pipeline set (the pull
+    /// variant's, not a mesh pipeline). `arguments` are the compute
+    /// program's root arguments, where the bridge writes the address of the
+    /// draw's record (`record_at` bytes in) and of its scratch ring
+    /// (`ring_at`); `stride` is the bytes of a vertex there.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pull_args(
+        &mut self,
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        record_at: u64,
+        ring_at: u64,
+        compute: Handle,
+        stride: u64,
+        threads: [u64; 3],
+    ) {
+        let at = self.keep(arguments);
+        self.patches.push((self.words.len() + 1, at));
+        self.push(
+            Kind::PullArgs,
+            &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, threads[0], threads[1], threads[2]],
         );
     }
 

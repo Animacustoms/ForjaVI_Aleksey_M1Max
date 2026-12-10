@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 15
+#define ABI 17
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -86,6 +86,18 @@ static id<MTLFence> fence;
 // VICTORY_METAL_RR_FRAG_WAIT=3: a second fence that only compute and blit encoders update (never a render pass), so
 // a pass prep encoder after a render pass can wait for the compute and blit work before that pass, not for the pass.
 static id<MTLFence> gfence;
+// VICTORY_METAL_MESH_PULL: a third fence, which a render pass with pulled draws updates after its vertex stage and the
+// next pulled draws' kernels wait for: what they write to the scratch ring may take the place of what that pass's
+// vertex stage read (its fragment stage reads none of it, so that still overlaps). Made with the ring.
+// Two of them, for VICTORY_METAL_MESH_PULL_AHEAD=1: pulled pass i (counted by `pull_seq`) has fence i & 1, so its
+// kernels wait for the vertex stage of pulled pass i - 2 and run beside that of pass i - 1, whose place in the ring
+// the prep keeps theirs out of: two passes' places are live at most, however many command buffers are in flight.
+// Without the switch every pass has fence 0 (the kernels wait for the pass before, as they did).
+// `pfence_armed`: a pass updated the fence since a kernels' encoder last waited for it (or since it was made); an
+// encoder waits only for an armed one. All of it under the submit lock.
+static id<MTLFence> pfence[2];
+static int pfence_armed[2];
+static u64 pull_seq;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
@@ -380,6 +392,7 @@ static unsigned bpx_between;
 enum { MQ_INDIRECT, MQ_MERGED, MQ_GEOMETRY, MQ_DIRECT, MQ_KINDS };
 static const char *const mq_name[MQ_KINDS] = {"indirect", "merged runs", "geometry emulation", "direct"};
 static _Atomic u64 mq_cmds[MQ_KINDS], mq_groups[MQ_KINDS], mq_none[MQ_KINDS], mq_threads[MQ_KINDS], mq_most, mq_presents, mq_said_ns;
+static _Atomic u64 pull_presents; // VICTORY_METAL_MESH_PULL: presents since its last line (`pull_say`)
 struct mq_job { u64 off; uint32_t kind, threads; };
 static int mesh_count_on(void)
 {
@@ -454,7 +467,7 @@ static const char *const k_name[32] = {
     "?", "dispatch", "barrier", "copy", "fill", "pass", "end pass", "render pipeline", "raster", "viewports",
     "scissors", "blend color", "stencil ref", "args", "draw", "draw indexed", "draw mesh", "upload", "download",
     "draw geometry", "copy texture", "indirect", "vertex buffers", "sync depth", "ambient", "clear uav",
-    "expand rects indirect", "margs", "?", "?", "?", "other"};
+    "expand rects indirect", "margs", "pargs", "?", "?", "other"};
 // At most 128 draws a run (the merged program's search takes seven steps), 512 runs a pass.
 #define MERGE_MAX_RUN 128
 struct merge_run {
@@ -579,7 +592,7 @@ static void merge_bind(id<MTLRenderCommandEncoder> render, int stage, id<MTLBuff
 static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_copytex, cmd_download, cmd_clearuav;
 // VICTORY_METAL_CPU_TIMES=1: compute encoders by why they were opened (ENC_*), and depth twin syncs by mode
 // (K_SYNC_DEPTH: 0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8) with the texels' bytes they move.
-enum { ENC_TITLE, ENC_PASS_PREP, ENC_INDIRECT_SPLIT, ENC_DEPTH_SYNC, ENC_CLEAR_UAV, ENC_CAUSES };
+enum { ENC_TITLE, ENC_PASS_PREP, ENC_INDIRECT_SPLIT, ENC_DEPTH_SYNC, ENC_CLEAR_UAV, ENC_MESH_PULL, ENC_CAUSES };
 static _Atomic u64 enc_cause[ENC_CAUSES], sync_depth_n[6], sync_depth_bytes;
 // VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
@@ -1486,6 +1499,7 @@ static NTSTATUS present(void *p)
         recover_queue_locked();
         bpx_have = 0; bpx_have2 = 0; bpx_between = 0; bpx_open = 0; // the pass census: a frame's passes against its own
         atomic_fetch_add(&mq_presents, 1);
+        atomic_fetch_add(&pull_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
         struct shot_item shots[40]; int nshots = 0; BOOL shooting = NO;
@@ -2684,6 +2698,10 @@ enum {
     K_MARGS = 27,    // a draw merge's arguments for the next indirect mesh draw (VICTORY_MERGE_DRAWS): stage, address,
                      // bytes, resource heap, sampler heap, user-data byte offset, user-data dwords, draw-table byte
                      // offset (~0: none), the merged pipeline
+    K_PARGS = 28,    // the next mesh draw is a pulled one (VICTORY_METAL_MESH_PULL; the render pipeline set is its pull
+                     // variant's, not a mesh pipeline): the compute form's arguments' address, bytes, resource heap,
+                     // sampler heap, the byte offsets of the record's and of the scratch ring's address, the compute
+                     // pipeline, the bytes of a vertex in the ring, threads x y z
 };
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -3285,6 +3303,258 @@ static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuf
     [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
+// VICTORY_METAL_MESH_PULL (victory-gpu `pipeline::mesh_pull`, victory-shader `Options::mesh_pull`). An M1 or M2 runs a
+// mesh program in a hidden compute pass of the driver's before the rasteriser (about 120 us a pass and 4 us a draw,
+// tools/macos/mesh-probe.sh). A mesh draw recorded with K_PARGS (direct with groups in x alone, or indirect with one
+// record and no count) runs instead as the mesh program's compute form before its pass, which writes each thread's
+// vertex (its output elements, `stride` bytes) and its primitive's three indices to the scratch ring, and as an
+// indexed indirect draw in the pass of the pull variant's render pipeline, whose vertex program (converted like any
+// other; its one root argument is the ring's address) reads the vertex at SV_VertexID. The indices count vertices from
+// the ring's start and the base vertex is 0: the converter's SV_VertexID leaves a base vertex out.
+// Before the pass: `pull_prep` (one thread a draw, in the pass's prep encoder) reads the draw's groups, takes its
+// place in the ring and writes, into 64 bytes of the command buffer's scratch, the record the compute form reads
+// (the byte of its first vertex, of its first index, its first vertex's number), its groups (the kernel's indirect
+// dispatch, at 16) and its indexed draw's arguments (at 32). Then a concurrent compute encoder runs the kernels, a
+// dispatch a draw (an encoder of its own: an indirect dispatch's groups are fetched in fence order, not barrier
+// order, as for the clamp).
+// The ring is 512 MiB of private memory, taken round and round. A pass's draws take one contiguous place together
+// (`pull_prep` sums them: one thread group, a prefix sum a tile of 64 draws, no atomics to wait on), which starts
+// again at 0 where it would run past the end. What a pass's kernels wrote is read by that pass's vertex stage alone,
+// and the next kernels wait for that stage's end (`pfence`), so the ring must hold one pass. Draws past the ring's
+// size in their pass draw nothing and are counted (overflows); `pull_say` gives the most a pass took.
+//
+// VICTORY_METAL_MESH_PULL_AHEAD=1 (off until measured): the ring is 1 GiB, and a pass's kernels wait for the vertex
+// stage of the pulled pass before the last one (`pfence`), not of the last, so they run beside that one. `pull_prep`
+// then keeps the place of the pass before (the header's `prev_start`, `prev_end`; with the switch every prep writes them, an empty
+// place for a pass of empty draws) out of the new one: at the cursor if the pass fits there, else after the place
+// before, else at the ring's start, else in the larger of the two free parts with the draws past its end left out
+// (overflows), so what that pass's vertex stage may still read is never written. The prep itself reads and writes
+// only the header and the command buffer's scratch, never the ring, and waits for no `pfence`.
+// VICTORY_METAL_MESH_PULL_SORT=1 (off until measured): a pass's kernels run by compute pipeline, in the order the
+// pipelines first come: each dispatch reads its own record and arguments by address and writes its own place, which
+// the prep gave by the draw's place among the jobs, not by the order of the dispatches.
+static int pull_ahead(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_AHEAD"); on = v && strcmp(v, "1") == 0; }
+    return on;
+}
+static int pull_sort(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
+    return on;
+}
+static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
+#define PULL_RING_BYTES pull_ring_bytes()
+enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_WORDS = 16 };
+static id<MTLBuffer> pull_ring_buf, pull_head_buf;
+static _Atomic u64 pull_passes, pull_cmds, pull_encs, pull_unplaced, pull_said_ns, pull_none, pull_waits, pull_psets;
+// Log only: runs of pulled passes one after another in a command buffer with no compute encoder of the title's
+// (dispatches, depth syncs, clears) and no blit encoder opened between two of them: what one prep and one kernels'
+// encoder could serve. By length (1, 2, 3, 4-7, 8-15, 16 or more): the runs and their passes. A run is counted when
+// it ends (`pull_run_len`, `pull_run_broken` under the submit lock).
+#define PR_BUCKETS 6
+static const char *const pr_name[PR_BUCKETS] = {"1", "2", "3", "4-7", "8-15", "16+"};
+static _Atomic u64 pull_run_hist[PR_BUCKETS], pull_run_passes[PR_BUCKETS];
+static u64 pull_run_len;
+static int pull_run_broken;
+static void pull_run_close(void)
+{
+    if (!pull_run_len) return;
+    const int b = pull_run_len == 1 ? 0 : pull_run_len == 2 ? 1 : pull_run_len == 3 ? 2 : pull_run_len < 8 ? 3 : pull_run_len < 16 ? 4 : 5;
+    atomic_fetch_add(&pull_run_hist[b], 1);
+    atomic_fetch_add(&pull_run_passes[b], pull_run_len);
+    pull_run_len = 0;
+}
+static os_unfair_lock pull_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t pull_seen[PH_WORDS];
+// With VICTORY_METAL_GPU_TIMES: the kernels' encoders, and the render passes with pull draws (whole, and their
+// vertex and fragment stages), under `pull_lock`.
+static double pull_kernel_ms, pull_pass_ms, pull_pass_vms, pull_pass_fms;
+static u64 pull_kernel_n, pull_pass_n;
+struct pull_job { u64 args_gpu; uint32_t groups, threads, vertex_bytes, out_off; };
+_Static_assert(sizeof(struct pull_job) == 24, "pull_job must match MSL PullJob (24 bytes)");
+struct pull_params { uint32_t jobs, ring_bytes, ahead, _pad; };
+_Static_assert(sizeof(struct pull_params) == 16, "pull_params must match MSL PullParams (16 bytes)");
+// A pulled draw of the command buffer: its K_PARGS operands, its 64 bytes in the scratch, its arguments in the
+// argument ring, and its groups (an indirect draw's at `args_gpu`).
+struct pull_draw { const u64 *pa; u64 out_off, toff, args_gpu, groups; };
+static const char *PULL_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct PullJob { ulong args_gpu; uint groups, threads, vertex_bytes, out_off; };\n"
+    "struct PullParams { uint jobs, ring_bytes, ahead, pad; };\n"
+    // The place to take next (bytes) and counters: 64-byte units taken, wraps, overflows, draws, groups, empty draws,
+    // the most bytes a pass took. One prep runs at a time (encoders are in fence order): the first four and the last
+    // are its first thread's alone, and so are the last two: the place of the pass before
+    // (VICTORY_METAL_MESH_PULL_AHEAD).
+    "struct PullHead { atomic_uint cursor, units, wraps, overflows, draws, groups, empty, pass_most, prev_start, prev_end; };\n"
+    "static uint groups_of(PullJob j) {\n"
+    "    if (j.args_gpu == 0ul) return j.groups;\n"
+    "    device const uint *a = (device const uint *)j.args_gpu;\n"
+    "    return min(a[0], 65535u) * min(a[1], 1u) * min(a[2], 1u);\n"
+    "}\n"
+    // The vertices, the indices, and a vertex of slack: the first vertex is a whole number of vertices from the ring's start.
+    "static ulong need_of(PullJob j, uint groups) {\n"
+    "    uint stride = max(j.vertex_bytes & ~3u, 4u);\n"
+    "    return groups == 0u ? 0ul : ulong(groups) * ulong(j.threads) * ulong(stride + 12u) + ulong(stride);\n"
+    "}\n"
+    "kernel void pull_prep(device const PullJob *jobs [[buffer(0)]], device uchar *base [[buffer(1)]],\n"
+    "                      device PullHead &head [[buffer(2)]], constant PullParams &p [[buffer(3)]],\n"
+    "                      uint lane [[thread_index_in_threadgroup]]) {\n"
+    "    threadgroup ulong sums[64];\n"
+    "    threadgroup ulong run[3];\n"
+    "    const uint tiles = (p.jobs + 63u) / 64u;\n"
+    "    const ulong limit = ulong(p.ring_bytes);\n"
+    // 1: the pass's bytes, and its place.
+    "    ulong mine = 0ul;\n"
+    "    for (uint t = 0u; t < tiles; t++) {\n"
+    "        uint i = t * 64u + lane;\n"
+    "        if (i < p.jobs) { PullJob j = jobs[i]; mine += need_of(j, groups_of(j)); }\n"
+    "    }\n"
+    "    sums[lane] = mine;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (lane == 0u) {\n"
+    "        ulong total = 0ul;\n"
+    "        for (uint k = 0u; k < 64u; k++) total += sums[k];\n"
+    "        uint cur = atomic_load_explicit(&head.cursor, memory_order_relaxed);\n"
+    "        uint take, from, cap;\n"
+    "        if (p.ahead == 0u) {\n"
+    "            take = uint(min(total, limit));\n"
+    "            from = cur > p.ring_bytes - take ? 0u : cur;\n"
+    "            cap = p.ring_bytes;\n"
+    "            if (from == 0u && cur != 0u && take != 0u) atomic_fetch_add_explicit(&head.wraps, 1u, memory_order_relaxed);\n"
+    "        } else {\n"
+    // The place of the pass before, [ps, pe), may still be read: the new place is outside it. An empty one (no
+    // pass yet, or one of empty draws) leaves the whole ring: ps = pe = 0. The free parts are [pe, ring) and
+    // [0, ps); `c` is the cursor, moved past the place before if it lies inside (it is that place's end otherwise),
+    // and `room_c` what is free from it on. The first of these that holds the pass takes it: at the cursor, after
+    // the place before, at the ring's start; if none does, the larger free part, and `cap` leaves the draws past
+    // its end out (overflows): nothing is written outside [from, from + cap).
+    "            uint ring = p.ring_bytes;\n"
+    "            uint pe = min(atomic_load_explicit(&head.prev_end, memory_order_relaxed), ring);\n"
+    "            uint ps = min(atomic_load_explicit(&head.prev_start, memory_order_relaxed), pe);\n"
+    "            if (ps >= pe) { ps = 0u; pe = 0u; }\n"
+    "            uint want = uint(min(total, limit));\n"
+    "            uint c = min(cur, ring);\n"
+    "            if (c >= ps && c < pe) c = pe;\n"
+    "            uint room_c = c >= pe ? ring - c : ps - c;\n"
+    "            uint room_hi = ring - pe;\n"
+    "            uint room_lo = ps;\n"
+    "            if (want <= room_c) { from = c; cap = room_c; }\n"
+    "            else if (want <= room_hi) { from = pe; cap = room_hi; }\n"
+    "            else if (want <= room_lo) { from = 0u; cap = room_lo; }\n"
+    "            else if (room_hi >= room_lo) { from = pe; cap = room_hi; }\n"
+    "            else { from = 0u; cap = room_lo; }\n"
+    "            take = min(want, cap);\n"
+    "            if (from < cur && take != 0u) atomic_fetch_add_explicit(&head.wraps, 1u, memory_order_relaxed);\n"
+    "            atomic_store_explicit(&head.prev_start, from, memory_order_relaxed);\n"
+    "            atomic_store_explicit(&head.prev_end, from + take, memory_order_relaxed);\n"
+    "        }\n"
+    "        atomic_store_explicit(&head.cursor, from + take, memory_order_relaxed);\n"
+    "        atomic_fetch_add_explicit(&head.units, (take + 63u) / 64u, memory_order_relaxed);\n"
+    "        if (take > atomic_load_explicit(&head.pass_most, memory_order_relaxed)) atomic_store_explicit(&head.pass_most, take, memory_order_relaxed);\n"
+    "        run[0] = 0ul;\n"
+    "        run[1] = ulong(from);\n"
+    "        run[2] = ulong(cap);\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    // 2: each draw's place: the pass's, plus the bytes of the draws before it.
+    "    for (uint t = 0u; t < tiles; t++) {\n"
+    "        uint i = t * 64u + lane;\n"
+    "        bool has = i < p.jobs;\n"
+    "        PullJob j = jobs[has ? i : 0u];\n"
+    "        uint groups = has ? groups_of(j) : 0u;\n"
+    "        ulong need = has ? need_of(j, groups) : 0ul;\n"
+    "        sums[lane] = need;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint step = 1u; step < 64u; step <<= 1u) {\n"
+    "            ulong add = lane >= step ? sums[lane - step] : 0ul;\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            sums[lane] += add;\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "        ulong end = run[0] + sums[lane];\n"
+    "        ulong tile_end = run[0] + sums[63];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (lane == 0u) run[0] = tile_end;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (!has) continue;\n"
+    "        bool placed = groups != 0u && end <= run[2];\n"
+    "        if (groups == 0u) atomic_fetch_add_explicit(&head.empty, 1u, memory_order_relaxed);\n"
+    "        else if (!placed) {\n"
+    "            atomic_fetch_add_explicit(&head.overflows, 1u, memory_order_relaxed);\n"
+    "            groups = 0u;\n"
+    "        } else {\n"
+    "            atomic_fetch_add_explicit(&head.draws, 1u, memory_order_relaxed);\n"
+    "            atomic_fetch_add_explicit(&head.groups, groups, memory_order_relaxed);\n"
+    "        }\n"
+    "        uint slots = groups * j.threads;\n"
+    "        uint stride = max(j.vertex_bytes & ~3u, 4u);\n"
+    "        uint start = placed ? uint(run[1] + end - need) : 0u;\n"
+    "        uint first = (start + stride - 1u) / stride;\n"
+    "        uint vertices_at = first * stride;\n"
+    "        uint indices_at = vertices_at + slots * stride;\n"
+    "        device uint *out = (device uint *)(base + j.out_off);\n"
+    "        out[0] = vertices_at; out[1] = indices_at; out[2] = first; out[3] = 0u;\n"
+    "        out[4] = groups; out[5] = groups != 0u ? 1u : 0u; out[6] = out[5]; out[7] = 0u;\n"
+    "        out[8] = slots * 3u; out[9] = out[5]; out[10] = indices_at / 4u; out[11] = 0u; out[12] = 0u;\n"
+    "    }\n"
+    "}\n";
+static id<MTLComputePipelineState> pull_prep_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"pull_prep"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "victory_metal: mesh pull: the prep compute did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+// The scratch ring and its header (the place to take next and the counters, which the GPU keeps), made at the first
+// pulled draw; nil where that fails (pulled draws then draw nothing, and are counted).
+static id<MTLBuffer> pull_ring(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!pull_prep_pipeline()) return;
+        id<MTLBuffer> ring = [device newBufferWithLength:PULL_RING_BYTES options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        id<MTLBuffer> head = [device newBufferWithLength:4 * PH_WORDS options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!ring || !head) {
+            fprintf(stderr, "victory_metal: mesh pull: NO %llu MiB SCRATCH RING: pulled draws draw nothing (run without VICTORY_METAL_MESH_PULL)\n", PULL_RING_BYTES >> 20);
+            return;
+        }
+        memset(head.contents, 0, 4 * PH_WORDS);
+        ring.label = @"mesh pull scratch ring";
+        make_resident_now(ring);
+        make_resident_now(head);
+        pfence[0] = [device newFence];
+        pfence[1] = [device newFence];
+        pfence_armed[0] = pfence_armed[1] = 0;
+        pull_head_buf = head;
+        pull_ring_buf = ring;
+        fprintf(stderr, "victory_metal: mesh pull (VICTORY_METAL_MESH_PULL): a %llu MiB scratch ring; kernels %s; their dispatches %s\n",
+                PULL_RING_BYTES >> 20,
+                pull_ahead() ? "wait for the vertex stage of the pulled pass before the last (VICTORY_METAL_MESH_PULL_AHEAD=1)"
+                             : "wait for the vertex stage of the last pulled pass",
+                pull_sort() ? "by compute pipeline (VICTORY_METAL_MESH_PULL_SORT=1)" : "in the draws' order");
+    });
+    return pull_ring_buf;
+}
+// VICTORY_METAL_GPU_TIMES: an encoder with pulled draws (`gt_rec.pull`): the kernels' compute encoder (kind 0), or a
+// render pass (kind 1) with its vertex and fragment stages (`vms` below 0: no stage timestamps).
+static void pull_gpu_note(int kind, double ms, double vms, double fms)
+{
+    os_unfair_lock_lock(&pull_lock);
+    if (kind == 0) { pull_kernel_ms += ms; pull_kernel_n++; }
+    else if (kind == 1) { pull_pass_ms += ms; pull_pass_n++; if (vms >= 0) { pull_pass_vms += vms; pull_pass_fms += fms; } }
+    os_unfair_lock_unlock(&pull_lock);
+}
+
 // What the converter's emulated stages read at buffer 5 (object and mesh).
 struct __attribute__((packed)) draw_info {
     uint16_t index_type;
@@ -3349,6 +3619,11 @@ static void recover_queue_locked(void)
         queue = nq;
         fence = nf;
         gfence = ng;
+        // (The dead queue runs nothing more: no vertex stage of its passes is left to wait for.)
+        for (int s = 0; s < 2; s++) {
+            if (pfence[s]) { [dead_queues addObject:pfence[s]]; pfence[s] = [device newFence]; }
+            pfence_armed[s] = 0;
+        }
         atomic_store(&queue_raw, (__bridge void *)nq);
         atomic_store(&queue_dead, 0);
         const int n = made;
@@ -3448,7 +3723,7 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds; u64 pipe, ipipe, groups, root; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull; u64 pipe, ipipe, groups, root; };
 // `dcmds`: a render pass's draw commands of every kind (`calls` leaves the indirect ones out; a merged run is one).
 // `root`: the listed pipeline that began the VICTORY_METAL_SPLIT_FNV chain a compute encoder is a place of (several
 // may be listed: each one's chain is summed and printed apart).
@@ -3460,8 +3735,8 @@ struct gq_job { int rec; uint32_t records; u64 off; };
 // Draw commands as the GPU timestamps see them: a render pass's vertex stage start is sampled at the boundary of
 // its vertex stage, and draws through the converter's mesh path (mesh pipelines, the geometry emulation,
 // merged runs) run object and mesh stages instead.
-enum { DK_NONE, DK_VERTEX, DK_VERTEX_INDIRECT, DK_MESH, DK_MESH_INDIRECT, DK_KINDS };
-static const char *const dk_name[DK_KINDS] = {"no draw", "vertex", "vertex indirect", "mesh", "mesh indirect"};
+enum { DK_NONE, DK_VERTEX, DK_VERTEX_INDIRECT, DK_MESH, DK_MESH_INDIRECT, DK_PULL, DK_KINDS };
+static const char *const dk_name[DK_KINDS] = {"no draw", "vertex", "vertex indirect", "mesh", "mesh indirect", "mesh pull"};
 // Mesh draw commands before the first vertex one: none (a vertex draw first), 1-3, 4-15, 16 or more, all of the
 // pass's (no vertex draw); passes with no draw go by DK_NONE.
 #define MF_CLASSES 5
@@ -3607,6 +3882,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     gt.st_dc_ms[dc][0] += vms; gt.st_dc_ms[dc][1] += wms; gt.st_dc_ms[dc][2] += fms; gt.st_dc_n[dc]++;
                 } else gt.st_none++;
             }
+            if (rec[i].pull) pull_gpu_note(k, ms, vms, fms);
             if (k == 1 && rec[i].pipe) {
                 int g = -1;
                 for (int j = 0; j < gr_n; j++) if (gr_h[j] == rec[i].pipe) { g = j; break; }
@@ -3735,6 +4011,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     gt.rg_prev_n[ENC_INDIRECT_SPLIT], gt.rg_prev_ms[ENC_DEPTH_SYNC], gt.rg_prev_n[ENC_DEPTH_SYNC],
                     gt.rg_prev_ms[ENC_CLEAR_UAV], gt.rg_prev_n[ENC_CLEAR_UAV], gt.rg_prev_ms[ENC_CAUSES + 1],
                     gt.rg_prev_n[ENC_CAUSES + 1], gt.rg_prev_ms[ENC_CAUSES + 2], gt.rg_prev_n[ENC_CAUSES + 2]);
+            if (gt.gap_n[ENC_MESH_PULL] || gt.rg_prev_n[ENC_MESH_PULL])
+                fprintf(stderr, "victory_metal: gpu gaps (5 s) before mesh pull compute %.0f ms/%llu; before render passes after mesh pull "
+                        "compute %.0f ms/%llu\n", gt.gap_ms[ENC_MESH_PULL], gt.gap_n[ENC_MESH_PULL], gt.rg_prev_ms[ENC_MESH_PULL],
+                        gt.rg_prev_n[ENC_MESH_PULL]);
             {
                 // Attachments x pass area in pixels: loaded (load action Load) by this pass; after a render
                 // pass, stored (store action Store) by it, against this pass's loaded, nonzero cells only.
@@ -3954,6 +4234,51 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+// VICTORY_METAL_MESH_PULL: every 5 s, from a completed handler: what the GPU counted in the ring's header since the
+// last line (read as it stands), what the encoding counted, and with VICTORY_METAL_GPU_TIMES the GPU time of the
+// kernels' encoders and of the passes with pulled draws.
+static void pull_say(void)
+{
+    u64 now = now_ns(), last = atomic_load(&pull_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&pull_said_ns, &last, now)) return;
+    if (!last || !pull_head_buf) return; // the first window starts here
+    uint32_t cur[PH_WORDS], d[PH_WORDS];
+    memcpy(cur, pull_head_buf.contents, sizeof cur);
+    os_unfair_lock_lock(&pull_lock);
+    // (The most a pass took is the GPU's running maximum: taken and started again here.)
+    ((uint32_t *)pull_head_buf.contents)[PH_PASS_MOST] = 0;
+    for (int i = 0; i < PH_WORDS; i++) { d[i] = cur[i] - pull_seen[i]; pull_seen[i] = i == PH_PASS_MOST ? 0 : cur[i]; }
+    double kms = pull_kernel_ms, pms = pull_pass_ms, vms = pull_pass_vms, fms = pull_pass_fms;
+    u64 kn = pull_kernel_n, pn = pull_pass_n;
+    pull_kernel_ms = pull_pass_ms = pull_pass_vms = pull_pass_fms = 0;
+    pull_kernel_n = pull_pass_n = 0;
+    os_unfair_lock_unlock(&pull_lock);
+    u64 presents = atomic_exchange(&pull_presents, 0);
+    double mib = (double)d[PH_UNITS] * 64.0 / 1048576.0;
+    char line[1500];
+    int n = snprintf(line, sizeof line, "victory_metal: mesh pull (5 s, %llu presents): pull draws %u, groups %u, overflows %u (draws left out: "
+                     "their pass past the room of the %llu MiB scratch ring), draws with no group %u (and %llu direct ones left out when encoding); "
+                     "scratch taken %.0f MiB (%.1f MiB a present), max MiB a pass %.1f, ring wraps %u; encoded: draw commands %llu in "
+                     "%llu passes, %llu kernel encoders (%llu waited for an earlier pass's vertex stage; %llu compute pipelines set), "
+                     "draws left out for want of the ring, argument or scratch room %llu",
+                     presents, d[PH_DRAWS], d[PH_GROUPS], d[PH_OVERFLOWS], PULL_RING_BYTES >> 20, d[PH_EMPTY], atomic_exchange(&pull_none, 0), mib,
+                     presents ? mib / (double)presents : 0.0, (double)cur[PH_PASS_MOST] / 1048576.0, d[PH_WRAPS],
+                     atomic_exchange(&pull_cmds, 0), atomic_exchange(&pull_passes, 0), atomic_exchange(&pull_encs, 0),
+                     atomic_exchange(&pull_waits, 0), atomic_exchange(&pull_psets, 0), atomic_exchange(&pull_unplaced, 0));
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (gt_enabled())
+        n += snprintf(line + n, sizeof line - n, "; gpu: kernels %.1f ms in %llu encoders, passes with pull draws %.1f ms in %llu (vertex stage %.1f "
+                      "ms, fragment stage %.1f ms)", kms, kn, pms, pn, vms, fms);
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    // The runs ended in the window (one still open is counted when it ends).
+    n += snprintf(line + n, sizeof line - n, "; runs of pulled passes in a command buffer with no compute or copy of the title's between, by length (runs/passes):");
+    for (int b = 0; b < PR_BUCKETS; b++) {
+        if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+        n += snprintf(line + n, sizeof line - n, " %s %llu/%llu%s", pr_name[b], atomic_exchange(&pull_run_hist[b], 0),
+                      atomic_exchange(&pull_run_passes[b], 0), b + 1 < PR_BUCKETS ? "," : "");
+    }
+    fprintf(stderr, "%s\n", line);
+}
 static void release_held(void);
 static NTSTATUS submit(void *p)
 {
@@ -4020,6 +4345,13 @@ static NTSTATUS submit(void *p)
         // fragment stage); `g3` whether compute and blit encoders update `gfence` too.
         const int rr_frag_wait = rr_frag_level(), g3 = rr_frag_wait >= 3;
         int prep_gonly = 0, after_gonly = 0;
+        int pull_pass = 0; // VICTORY_METAL_MESH_PULL: the open render pass has pulled draws (END_RENDER updates `pfence`)
+        int pull_slot = 0; // and which of the two fences is that pass's (set with its kernels' encoder)
+        // A command buffer that is not committed (a bad stream) leaves these as it found them.
+        const u64 pull_seq_0 = pull_seq;
+        const int pfence_armed_0[2] = { pfence_armed[0], pfence_armed[1] };
+        // (Log only: a run of pulled passes ends with its command buffer.)
+        pull_run_broken = 1;
         int last_enc = 0, bar_since_render = 1;
         int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
         int sw_chain = 0; // VICTORY_METAL_SPLIT_FNV: the place of the next compute encoder in a chain, 0 in none
@@ -4043,7 +4375,7 @@ static NTSTATUS submit(void *p)
         u64 pass_w = 0, pass_h = 0;
         // VICTORY_METAL_ERROR_DETAIL=1: a compute encoder's label names why it was opened; ED_POST leaves a signpost
         // for a pipeline an encoder sets (a compute pipeline's FNV when it is known, as VICTORY_METAL_GPU_TIMES logs it).
-        static const char *const ED_CAUSE[ENC_CAUSES] = { "title", "pass prep", "indirect split", "depth sync", "clear uav" };
+        static const char *const ED_CAUSE[ENC_CAUSES] = { "title", "pass prep", "indirect split", "depth sync", "clear uav", "mesh pull" };
 #define ED_POST(enc, what, handle) do { if (ed) { u64 ed_f = pf_find(handle); \
             [(enc) insertDebugSignpost:ed_f ? [NSString stringWithFormat:@"%s %#llx fnv %016llx", (what), (unsigned long long)(handle), (unsigned long long)ed_f] \
                                             : [NSString stringWithFormat:@"%s %#llx", (what), (unsigned long long)(handle)]]; } } while (0)
@@ -4054,10 +4386,11 @@ static NTSTATUS submit(void *p)
             else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
             prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { last_enc = 3; after_gonly = 0; [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
             atomic_fetch_add(&enc_cause[compute_cause], 1); \
+            if (compute_cause != ENC_PASS_PREP && compute_cause != ENC_MESH_PULL) pull_run_broken = 1; \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -4071,10 +4404,10 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             if (ed) compute.label = [NSString stringWithFormat:@"compute %u (%s%s)", ed_n++, ED_CAUSE[compute_cause < ENC_CAUSES ? compute_cause : 0], want_conc ? ", concurrent" : ""]; \
-            if (g3 && compute_cause == ENC_PASS_PREP && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
+            if (g3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
             else [compute waitForFence:fence]; } \
         compute_cause = ENC_TITLE;
-#define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; \
+#define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; pull_run_broken = 1; \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
@@ -4092,7 +4425,7 @@ static NTSTATUS submit(void *p)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
-        u64 indirect = 0, dmesh = 0, scratch_bytes = 16, tlab_bytes = 0;
+        u64 indirect = 0, dmesh = 0, pargs = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
@@ -4117,6 +4450,11 @@ static NTSTATUS submit(void *p)
                 // The merged draw's arguments and the restored ones after it; its table rows.
                 tlab_bytes += 2 * ((w[i + 3] + 15) & ~15ull);
                 scratch_bytes += 4 * w[i + 7] + 16;
+            } else if (k == K_PARGS && l == 12) {
+                // A pulled draw's arguments; its record, groups and indexed draw (64 bytes) and its prep job.
+                pargs++;
+                tlab_bytes += (w[i + 2] + 15) & ~15ull;
+                scratch_bytes += 112;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
@@ -4133,6 +4471,15 @@ static NTSTATUS submit(void *p)
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0, dmesh_seen = 0;
         int32_t *dm_role = NULL; // per direct mesh draw: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
+        // VICTORY_METAL_MESH_PULL: the command buffer's pulled draws, and per indirect and per direct mesh draw
+        // 0 (not pulled) or its place there + 1; whether the open pass has the ring's address as its vertex stage's
+        // arguments; whether a K_PARGS came since the last mesh draw. (A direct draw of no group has place -1:
+        // nothing to run or draw.)
+        struct pull_draw *pull_draws = NULL;
+        int32_t *pull_ind = NULL, *pull_dir = NULL;
+        uint32_t *pull_next = NULL; // VICTORY_METAL_MESH_PULL_SORT: per pulled draw, the next one of its compute pipeline in its pass
+        u64 pull_n = 0;
+        int pull_vb = 0, pargs_pending = 0;
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on();
         struct mq_job *mq = NULL;
@@ -4140,6 +4487,22 @@ static NTSTATUS submit(void *p)
 #define MQ_ADD(at_off, what, thr) do { if (mq_on) { \
             if (mq_n == mq_cap) { int cap = mq_cap ? 2 * mq_cap : 256; struct mq_job *more = realloc(mq, (size_t)cap * sizeof *mq); if (more) { mq = more; mq_cap = cap; } } \
             if (mq_n < mq_cap) mq[mq_n++] = (struct mq_job){ (at_off), (uint32_t)(what), (uint32_t)(thr) }; } } while (0)
+        // VICTORY_METAL_MESH_PULL: a pulled draw `pd` in the open pass, whose pipeline is its pull variant's: the
+        // vertex stage's arguments are the ring's address (until a vertex pipeline's K_ARGS binds its own).
+#define PULL_DRAW(pd) do { \
+            if (!pull_vb) { \
+                uint64_t ring_ = pull_ring_buf.gpuAddress; \
+                [render setVertexBytes:&ring_ length:sizeof ring_ atIndex:2]; cur_rtlab[0] = 0; \
+                [render useResource:pull_ring_buf usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
+                [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
+                pull_vb = 1; \
+            } \
+            if (!pull_pass) { pull_pass = 1; atomic_fetch_add(&pull_passes, 1); } \
+            [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 indexBuffer:pull_ring_buf indexBufferOffset:0 \
+                           indirectBuffer:scratch indirectBufferOffset:(pd)->out_off + 32]; \
+            render_dirty = 1; atomic_fetch_add(&pull_cmds, 1); \
+            if (gt_cur && gt_cur->kind == 1) gt_cur->pull++; \
+        } while (0)
         struct gq_job *gq = NULL; // VICTORY_METAL_SPLIT_FNV: indirect dispatches whose groups are read back
         int gq_n = 0, gq_cap = 0;
         int32_t *merge_role = NULL; // per indirect: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
@@ -4148,7 +4511,7 @@ static NTSTATUS submit(void *p)
         const u64 *last_args[4] = {NULL, NULL, NULL, NULL}; // the last K_ARGS operands by stage, to restore after a merged draw
         const int direct_runs = dmesh >= 2 && merge_draws_on();
         u64 done_serial = (indirect || direct_runs || tlab_bytes) ? event.signaledValue : 0;
-        if (indirect || direct_runs) {
+        if (indirect || direct_runs || pargs) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
@@ -4173,6 +4536,12 @@ static NTSTATUS submit(void *p)
             if (indirect) clamped_at = calloc(indirect, sizeof(u64));
             if (indirect && merge_draws_on()) merge_role = calloc(indirect, sizeof(int32_t));
             if (direct_runs && scratch) dm_role = calloc(dmesh, sizeof(int32_t));
+            if (pargs && scratch && pull_ring()) {
+                pull_draws = calloc(pargs, sizeof *pull_draws);
+                if (pull_draws && pull_sort() && pargs < 0xffffffffull) pull_next = calloc(pargs, sizeof(uint32_t));
+                if (pull_draws && indirect) pull_ind = calloc(indirect, sizeof(int32_t));
+                if (pull_draws && dmesh) pull_dir = calloc(dmesh, sizeof(int32_t));
+            }
         }
         static u64 tlab_serial[32];
         static __strong id<MTLBuffer> tlab_buf[32];
@@ -4276,6 +4645,8 @@ static NTSTATUS submit(void *p)
                 // the geometry emulation; a merged run's head draws mesh, the draws after it nothing).
                 int dk = DK_NONE;
                 if (kind == K_DRAW || kind == K_DRAW_INDEXED) dk = DK_VERTEX;
+                else if (kind == K_DRAW_MESH && pull_dir && dmesh_seen < dmesh && pull_dir[dmesh_seen] > 0) dk = DK_PULL;
+                else if (kind == K_INDIRECT && len == 17 && pull_ind && indirect_seen < indirect && pull_ind[indirect_seen] > 0) dk = DK_PULL;
                 else if (kind == K_DRAW_MESH && dm_role && dmesh_seen < dmesh && dm_role[dmesh_seen] < 0) dk = DK_NONE;
                 else if (kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY) dk = DK_MESH;
                 else if (kind == K_INDIRECT && len == 17 && o[0] != 2 && o[4]) {
@@ -4285,7 +4656,7 @@ static NTSTATUS submit(void *p)
                 if (dk != DK_NONE) {
                     gt_cur->dcmds++;
                     if (gt_cur->first == DK_NONE) gt_cur->first = (uint32_t)dk;
-                    if (dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT) gt_cur->vtx = 1;
+                    if (dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT || dk == DK_PULL) gt_cur->vtx = 1;
                     else if (!gt_cur->vtx) gt_cur->mesh_first++;
                 }
             }
@@ -4449,6 +4820,19 @@ static NTSTATUS submit(void *p)
                     break;
                 }
                 if (!render) { ok = 0; break; }
+                {
+                    // VICTORY_METAL_MESH_PULL: a pulled draw's kernel ran before the pass. One recorded as pulled but
+                    // not taken (no ring, no room) draws nothing: the pipeline set is no mesh pipeline.
+                    const int was_pulled = pargs_pending;
+                    pargs_pending = 0;
+                    if (pull_ind && pull_ind[k]) {
+                        PULL_DRAW(&pull_draws[pull_ind[k] - 1]);
+                        if (o[0] == 3 && merge_role) atomic_fetch_add(&merge_n[MERGE_OUT], 1);
+                        rect_expanded_next = 0;
+                        break;
+                    }
+                    if (was_pulled) { atomic_fetch_add(&pull_unplaced, 1); rect_expanded_next = 0; break; }
+                }
                 if (merge_role && merge_role[k] < 0) break; // drawn by its run's merged draw
                 if (merge_role && merge_role[k] > 0) {
                     struct merge_run *mr = &merge_runs[merge_role[k] - 1];
@@ -4849,15 +5233,96 @@ static NTSTATUS submit(void *p)
                     DIRECT_CLOSE();
                     #undef DIRECT_CLOSE
                 }
+                // VICTORY_METAL_MESH_PULL: the pass's mesh draws recorded with K_PARGS (direct with groups in x alone,
+                // indirect with one record and no count; not in a merged run): each one's 64 bytes of scratch, its
+                // arguments with the addresses of its record and of the ring, and its prep job.
+                const u64 pull_first = pull_n;
+                if (pull_draws && scratch) {
+                    const u64 *pp = NULL; // the K_PARGS since the last mesh draw
+                    #define PULL_TAKE(role, gpu, n_groups) do { \
+                        u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
+                        if (pull_n < pargs && tlab_ptr && plen && tlab_used + plen <= tlab_cap && pp[4] + 8 <= plen && pp[5] + 8 <= plen \
+                            && pp[6] && pp[7] >= 4 && pp[7] <= 4096 && !(pp[7] & 3) && o_off + 64 <= scratch.length && o_off + 64 <= 0xffffffffull) { \
+                            u64 t_off = tlab_used, rec = scratch.gpuAddress + o_off, ring = pull_ring_buf.gpuAddress; \
+                            memcpy(tlab_ptr + t_off, (const void *)(uintptr_t)pp[0], plen); \
+                            memcpy(tlab_ptr + t_off + pp[4], &rec, 8); \
+                            memcpy(tlab_ptr + t_off + pp[5], &ring, 8); \
+                            tlab_used += (plen + 15) & ~15ull; \
+                            scratch_used = o_off + 64; \
+                            pull_draws[pull_n] = (struct pull_draw){ pp, o_off, t_off, (gpu), (n_groups) }; \
+                            (role) = (int32_t)++pull_n; \
+                        } \
+                    } while (0)
+                    for (u64 i = at + len, k = indirect_seen, dk = dmesh_seen; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
+                        if (l == 0 || hk == K_END_PASS || hk == K_PASS) break;
+                        const u64 *c = w + i + 1;
+                        if (hk == K_PARGS && l == 12) pp = c;
+                        else if (hk == K_INDIRECT && l == 17) {
+                            if (pp && c[0] == 3 && c[4] == 1 && !c[5] && c[1] && pull_ind && !(merge_role && merge_role[k])) {
+                                __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
+                                PULL_TAKE(pull_ind[k], ib.gpuAddress + c[2], 0);
+                            }
+                            pp = NULL;
+                            k++;
+                        } else if (hk == K_DRAW_MESH && l == 7) {
+                            if (pp && c[1] == 1 && c[2] == 1 && c[0] == 0 && pull_dir && dk < dmesh) {
+                                pull_dir[dk] = -1; // a direct draw of no group: no kernel, no draw
+                                atomic_fetch_add(&pull_none, 1);
+                            } else if (pp && c[1] == 1 && c[2] == 1 && c[0] <= 65535 && pull_dir && dk < dmesh && !(dm_role && dm_role[dk]))
+                                PULL_TAKE(pull_dir[dk], 0, c[0]);
+                            pp = NULL;
+                            dk++;
+                        }
+                        i += l;
+                    }
+                    #undef PULL_TAKE
+                    u64 pulled = pull_n - pull_first, jobs_off = (scratch_used + 15) & ~15ull;
+                    if (pulled && jobs_off + pulled * sizeof(struct pull_job) > scratch.length) {
+                        // No room for the jobs: none of these draws is pulled after all.
+                        for (u64 q = 0; q < indirect && pull_ind; q++) if (pull_ind[q] > (int32_t)pull_first) pull_ind[q] = 0;
+                        for (u64 q = 0; q < dmesh && pull_dir; q++) if (pull_dir[q] > (int32_t)pull_first) pull_dir[q] = 0;
+                        atomic_fetch_add(&pull_unplaced, pulled);
+                        pull_n = pull_first;
+                        pulled = 0;
+                    }
+                    if (pulled) {
+                        struct pull_job *jobs = (struct pull_job *)((uint8_t *)scratch.contents + jobs_off);
+                        scratch_used = jobs_off + pulled * sizeof(struct pull_job);
+                        for (u64 q = 0; q < pulled; q++) {
+                            const struct pull_draw *pd = &pull_draws[pull_first + q];
+                            jobs[q] = (struct pull_job){ pd->args_gpu, (uint32_t)pd->groups, (uint32_t)(pd->pa[8] * pd->pa[9] * pd->pa[10]), (uint32_t)pd->pa[7],
+                                                         (uint32_t)pd->out_off };
+                        }
+                        struct pull_params prm = { (uint32_t)pulled, (uint32_t)PULL_RING_BYTES, (uint32_t)pull_ahead(), 0 };
+                        compute_cause = ENC_PASS_PREP;
+                        COMPUTE
+                        if (compute_dirty) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                            compute_dirty = 0;
+                        }
+                        if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"mesh pull prep of ours, %llu draws", (unsigned long long)pulled]];
+                        [compute setComputePipelineState:pull_prep_pipeline()];
+                        [compute setBuffer:scratch offset:jobs_off atIndex:0];
+                        [compute setBuffer:scratch offset:0 atIndex:1];
+                        [compute setBuffer:pull_head_buf offset:0 atIndex:2];
+                        [compute setBytes:&prm length:sizeof prm atIndex:3];
+                        // One thread group: it takes the pass's place in the ring, then each draw's by prefix sums.
+                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        compute_dirty = 1;
+                        RESET_COMPUTE_CACHE();
+                        prep_jobs += pulled;
+                    }
+                }
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts (not the
-                // merged ones: `merge_runs` reads their arguments).
+                // merged ones: `merge_runs` reads their arguments; nor the pulled ones, whose prep reads theirs).
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
                     for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff;
                         if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
                         if ((h & 0xffff) == K_INDIRECT && l == 17) {
-                            if (w[i + 1] != 2 && w[i + 5] && w[i + 2] && !(merge_role && merge_role[k])) n_jobs++;
+                            if (w[i + 1] != 2 && w[i + 5] && w[i + 2] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k])) n_jobs++;
                             k++;
                         }
                         i += l;
@@ -4872,7 +5337,7 @@ static NTSTATUS submit(void *p)
                             if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
                             if ((h & 0xffff) == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
-                                if (c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k])) {
+                                if (c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k])) {
                                     u64 rec_bytes = c[0] >= 4 ? 32 : 20;
                                     u64 out_off = scratch_used;
                                     scratch_used += (c[4] * rec_bytes + 15) & ~15ull;
@@ -5010,6 +5475,96 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+                // VICTORY_METAL_MESH_PULL: the pulled draws' kernels, a dispatch a draw in a concurrent encoder of
+                // their own after the prep's (their groups and records are read in fence order). After a prep encoder
+                // that waited for `gfence` alone (level 3), this one does too.
+                if (pull_n > pull_first) {
+                    const int was_gonly = prep_gonly;
+                    END_COMPUTE
+                    if (was_gonly) last_enc = 3;
+                    compute_cause = ENC_MESH_PULL;
+                    want_conc = 1;
+                    COMPUTE
+                    want_conc = 0;
+                    atomic_fetch_add(&pull_encs, 1);
+                    // (Log only: this pass goes on the run of pulled passes, or begins one.)
+                    if (pull_run_broken) pull_run_close();
+                    pull_run_broken = 0;
+                    pull_run_len++;
+                    // What these write may take the place of what an earlier pulled pass's vertex stage reads: the
+                    // last pass's (fence 0 always), or with VICTORY_METAL_MESH_PULL_AHEAD the one before the last
+                    // (the fence of this pass's parity, which that pass updated; the prep kept this pass's place out
+                    // of the last one's). A fence no pass updated since it was last waited for is not waited for.
+                    pull_slot = pull_ahead() ? (int)(pull_seq & 1) : 0;
+                    pull_seq++;
+                    if (pfence_armed[pull_slot]) {
+                        [compute waitForFence:pfence[pull_slot]];
+                        pfence_armed[pull_slot] = 0;
+                        atomic_fetch_add(&pull_waits, 1);
+                    }
+                    [compute useResource:pull_ring_buf usage:MTLResourceUsageWrite];
+                    [compute useResource:scratch usage:MTLResourceUsageRead];
+                    // One signpost an encoder (VICTORY_METAL_ERROR_DETAIL), not one a pipeline set.
+                    if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"mesh pull kernels of ours, %llu draws", (unsigned long long)(pull_n - pull_first)]];
+                    ED_POST(compute, "mesh pull kernel (the first)", pull_draws[pull_first].pa[6]);
+                    u64 psets = 0;
+                    #define PULL_KERNEL(q_) do { \
+                        const struct pull_draw *pd = &pull_draws[(q_)]; \
+                        const u64 *pa = pd->pa; \
+                        if (cur_cpipe != pa[6]) { [compute setComputePipelineState:OBJ(pa[6])]; cur_cpipe = pa[6]; psets++; } \
+                        if (pa[2] && cur_ch0 != pa[2]) { [compute setBuffer:OBJ(pa[2]) offset:0 atIndex:0]; cur_ch0 = pa[2]; } \
+                        if (pa[3] && cur_ch1 != pa[3]) { [compute setBuffer:OBJ(pa[3]) offset:0 atIndex:1]; cur_ch1 = pa[3]; } \
+                        if (!cur_ctlab) { [compute setBuffer:tlab offset:pd->toff atIndex:2]; cur_ctlab = 1; } \
+                        else [compute setBufferOffset:pd->toff atIndex:2]; \
+                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:pd->out_off + 16 \
+                                                 threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])]; \
+                    } while (0)
+                    // VICTORY_METAL_MESH_PULL_SORT: the draws by compute pipeline, the pipelines in the order they
+                    // first come and a pipeline's draws in theirs (`pull_next` chains them). A dispatch's record,
+                    // groups and arguments are its own draw's (`out_off`, `toff`), and its place in the ring is the
+                    // prep's, by the draw's place among the jobs: the order of the dispatches changes neither.
+                    // Past PG_MAX pipelines in a pass the draws run in their own order.
+                    enum { PG_MAX = 256, PG_HASH = 1024 };
+                    int grouped = pull_next != NULL, pg_n = 0;
+                    u64 pg_pipe[PG_MAX];
+                    uint32_t pg_head[PG_MAX], pg_tail[PG_MAX];
+                    if (grouped) {
+                        int16_t pg_at[PG_HASH];
+                        memset(pg_at, 0xff, sizeof pg_at);
+                        for (u64 q = pull_first; q < pull_n; q++) {
+                            const u64 pipe = pull_draws[q].pa[6];
+                            uint32_t h = (uint32_t)((pipe * 0x9e3779b97f4a7c15ull) >> 54);
+                            int g;
+                            while ((g = pg_at[h]) >= 0 && pg_pipe[g] != pipe) h = (h + 1) & (PG_HASH - 1);
+                            pull_next[q] = ~0u;
+                            if (g < 0) {
+                                if (pg_n == PG_MAX) { grouped = 0; break; }
+                                g = pg_n++;
+                                pg_at[h] = (int16_t)g;
+                                pg_pipe[g] = pipe;
+                                pg_head[g] = (uint32_t)q;
+                            } else pull_next[pg_tail[g]] = (uint32_t)q;
+                            pg_tail[g] = (uint32_t)q;
+                        }
+                    }
+                    if (grouped) {
+                        for (int g = 0; g < pg_n; g++)
+                            for (uint32_t q = pg_head[g]; q != ~0u; q = pull_next[q]) PULL_KERNEL(q);
+                    } else {
+                        for (u64 q = pull_first; q < pull_n; q++) PULL_KERNEL(q);
+                    }
+                    #undef PULL_KERNEL
+                    atomic_fetch_add(&pull_psets, psets);
+                    if (gt_cur && gt_cur->kind == 0) {
+                        // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
+                        gt_cur->pull = (uint32_t)(pull_n - pull_first);
+                        gt_cur->calls = gt_cur->pull;
+                        gt_cur->pipe = pull_draws[pull_first].pa[6];
+                        gt_cur->tx = (uint32_t)pull_draws[pull_first].pa[8]; gt_cur->ty = (uint32_t)pull_draws[pull_first].pa[9];
+                        gt_cur->tz = (uint32_t)pull_draws[pull_first].pa[10];
+                    }
+                    compute_dirty = 1;
+                }
                 END_COMPUTE
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
@@ -5086,6 +5641,7 @@ static NTSTATUS submit(void *p)
                 if (ed) render.label = [NSString stringWithFormat:@"render %u (%llux%llu)", ed_n++, (unsigned long long)o[48], (unsigned long long)o[49]];
                 if (shot_dir()) shot_note_pass(pass);
                 RESET_RENDER_CACHE();
+                pull_vb = 0; pull_pass = 0;
                 if (after_gonly) {
                     // Level 3: the geometry after this pass's prep (which waited for the compute and blit work
                     // before the pass before), the fragment stage after the pass before.
@@ -5172,6 +5728,10 @@ static NTSTATUS submit(void *p)
             case K_MARGS:
                 if (len != 10) ok = 0;
                 break;
+            case K_PARGS:
+                if (len != 12) ok = 0;
+                pargs_pending = 1;
+                break;
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
                 if (o[0] < 4) last_args[o[0]] = o;
@@ -5185,6 +5745,7 @@ static NTSTATUS submit(void *p)
                 }
                 switch (o[0]) {
                 case 0:
+                    pull_vb = 0; // (the pulled draws' ring address was at buffer 2)
                     if (o[3] && cur_rh[0][0] != o[3]) { [render setVertexBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[0][0] = o[3]; }
                     if (o[4] && cur_rh[0][1] != o[4]) { [render setVertexBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[0][1] = o[4]; }
                     if (use_tlab) {
@@ -5293,6 +5854,17 @@ static NTSTATUS submit(void *p)
             case K_DRAW_MESH: {
                 if (len != 7 || !render) { ok = 0; break; }
                 const u64 dk = dmesh_seen++;
+                {
+                    // VICTORY_METAL_MESH_PULL: as for an indirect draw (K_INDIRECT).
+                    const int was_pulled = pargs_pending;
+                    pargs_pending = 0;
+                    if (pull_dir && dk < dmesh && pull_dir[dk] > 0) {
+                        PULL_DRAW(&pull_draws[pull_dir[dk] - 1]);
+                        break;
+                    }
+                    if (pull_dir && dk < dmesh && pull_dir[dk] < 0) break; // no group: nothing to draw
+                    if (was_pulled) { atomic_fetch_add(&pull_unplaced, 1); break; }
+                }
                 if (dm_role && dk < dmesh && dm_role[dk] < 0) break; // drawn by its run's merged draw
                 if (dm_role && dk < dmesh && dm_role[dk] > 0) {
                     struct merge_run *mr = &merge_runs[dm_role[dk] - 1];
@@ -5535,6 +6107,10 @@ static NTSTATUS submit(void *p)
         free(clamped_at);
         free(merge_role);
         free(dm_role);
+        free(pull_draws);
+        free(pull_ind);
+        free(pull_dir);
+        free(pull_next);
         free(merge_runs);
         free(rect_offs);
 #undef ED_POST
@@ -5548,6 +6124,8 @@ static NTSTATUS submit(void *p)
         if (!ok) {
             free(gq);
             free(mq);
+            pull_seq = pull_seq_0;
+            pfence_armed[0] = pfence_armed_0[0]; pfence_armed[1] = pfence_armed_0[1];
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -5614,6 +6192,7 @@ static NTSTATUS submit(void *p)
                 free(mq);
             }
             if (mq_on) mq_say();
+            if (pull_ring_buf) pull_say();
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q);
                 free(gt_copy);
@@ -6134,10 +6713,10 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));
-    n += snprintf(line + n, sizeof line - n, " | compute encoders by cause: title %llu pass prep %llu indirect split %llu depth sync %llu clear uav %llu",
+    n += snprintf(line + n, sizeof line - n, " | compute encoders by cause: title %llu pass prep %llu indirect split %llu depth sync %llu clear uav %llu mesh pull %llu",
                   atomic_exchange(&enc_cause[ENC_TITLE], 0), atomic_exchange(&enc_cause[ENC_PASS_PREP], 0),
                   atomic_exchange(&enc_cause[ENC_INDIRECT_SPLIT], 0), atomic_exchange(&enc_cause[ENC_DEPTH_SYNC], 0),
-                  atomic_exchange(&enc_cause[ENC_CLEAR_UAV], 0));
+                  atomic_exchange(&enc_cause[ENC_CLEAR_UAV], 0), atomic_exchange(&enc_cause[ENC_MESH_PULL], 0));
     n += snprintf(line + n, sizeof line - n, " | depth twin syncs u16->d %llu d->u16 %llu u32->d %llu d->u32 %llu u8->s %llu s->u8 %llu (%llu MB)",
                   atomic_exchange(&sync_depth_n[0], 0), atomic_exchange(&sync_depth_n[1], 0), atomic_exchange(&sync_depth_n[2], 0),
                   atomic_exchange(&sync_depth_n[3], 0), atomic_exchange(&sync_depth_n[4], 0), atomic_exchange(&sync_depth_n[5], 0),

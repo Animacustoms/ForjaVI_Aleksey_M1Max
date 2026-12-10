@@ -271,6 +271,9 @@ pub(crate) struct Mac {
     pub fast_flush: bool,
     /// A run of indirect draws runs as one (`emit::Options::merged_draws`).
     pub merged_draws: bool,
+    /// A mesh program as a compute program writing a scratch ring
+    /// (`emit::Options::mesh_pull`).
+    pub mesh_pull: bool,
     /// A legacy multiply is the plain product (`emit::Options::plain_legacy_mul`,
     /// a measurement: not exact for zero times infinity or NaN).
     pub plain_legacy_mul: bool,

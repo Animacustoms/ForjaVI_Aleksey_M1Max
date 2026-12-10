@@ -369,7 +369,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -1050,6 +1050,28 @@ pub struct Options {
     /// program in a per-primitive element of its own ([`DRAW_SEMANTIC`]).
     /// The merged grid is one-dimensional, as every draw's is.
     pub merged_draws: bool,
+    /// Mac (`VICTORY_METAL_MESH_PULL`, the Metal path alone): a mesh program
+    /// as a compute program of the same thread group, for hosts whose GPU
+    /// runs mesh programs in a hidden compute pass of its own (Apple's M1
+    /// and M2). It declares no outputs: each thread writes its vertex and
+    /// its primitive's indices to a scratch ring, root UAV `u`[`PULL_RING`]
+    /// in [`ROOT_CBV_SPACE`], from where an indexed draw of a pass-through
+    /// vertex program reads them. The draw's place in the ring is in its
+    /// record, root SRV `t`[`PULL_RECORD`] (dword 0 the byte of its first
+    /// vertex, dword 1 that of its first primitive's indices, dword 2 its
+    /// first vertex counted in vertices from the ring's start); group `g`
+    /// of `n` threads has vertices and primitives `g * n` to `g * n + n -
+    /// 1` there. A vertex is its output elements one after another, four
+    /// bytes a component (floats and integers as their bits), a primitive's
+    /// indices [`PULL_INDEX_BYTES`] (three dwords, counted in vertices from
+    /// the ring's start, so the draw's base vertex is 0; a culled
+    /// primitive's are the same vertex thrice). The container carries the
+    /// vertex program in a part of its own ([`pull_parts`]): the mesh
+    /// program's output signature, each element loaded from the ring (root
+    /// SRV `t`[`PULL_RING`]) at `SV_VertexID`. Programs with per-primitive
+    /// outputs or system values besides the position (clip distances and
+    /// the like) are refused, so far. The shader cache keys on it.
+    pub mesh_pull: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1214,6 +1236,32 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
         }
     };
     Some(MeshOutputs::of(&elements(FourCC::OSG1)?, &elements(FourCC::PSG1)?, half(12), half(14)))
+}
+
+/// Mac ([`Options::mesh_pull`]): what a compute form's container holds: the
+/// bytes of a vertex in the scratch ring, the vertex program's container
+/// (without a root signature; it binds the ring alone, root SRV
+/// `t`[`PULL_RING`] in [`ROOT_CBV_SPACE`]), and the compute program's
+/// container without that part. `None` for other containers.
+pub fn pull_parts(dxil: &[u8]) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let (data, rest) = lower::mesh::take_part(dxil, &PULL_PART)?;
+    let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    Some((stride, data[4..].to_vec(), rest))
+}
+
+/// Mac ([`Options::mesh_pull`]): whether translated mesh program `dxil` has
+/// outputs a compute form takes: a position, elements without a system
+/// value, nothing per primitive.
+pub fn mesh_pullable(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else { return false };
+    let elements = |fourcc| -> Option<Vec<container::SigElement>> {
+        match c.part(fourcc) {
+            Some(part) => signature(part.data).ok(),
+            None => Some(Vec::new()),
+        }
+    };
+    mesh_outputs(dxil).is_some()
+        && matches!((elements(FourCC::OSG1), elements(FourCC::PSG1)), (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p).is_none())
 }
 
 struct Prepared<'a> {
@@ -1660,6 +1708,7 @@ fn emit_form_with(
             fast_first: options.halves_fast_first,
             fast_flush: options.fast_flush,
             merged_draws: options.merged_draws,
+            mesh_pull: options.mesh_pull,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,
@@ -2451,6 +2500,15 @@ mod tests {
         prim: u32,
         threads: u32,
     ) -> Result<HostShader, ShaderError> {
+        triangle_mesh_with(prim, threads, Options::default())
+    }
+
+    /// [`triangle_mesh_threads`] translated with `options`.
+    pub(super) fn triangle_mesh_with(
+        prim: u32,
+        threads: u32,
+        options: Options,
+    ) -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
@@ -2508,13 +2566,88 @@ mod tests {
         let st = structure::structure(&p)?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        emit_with(&c, &native, &p, &st, &io, &res, options)
+    }
+
+    /// `Options::mesh_pull`: the mesh program becomes a compute program of
+    /// the same thread group that declares no outputs and binds the draw's
+    /// record and the scratch ring, and its container carries the vertex
+    /// program with the mesh program's outputs; off, the translation is as
+    /// before.
+    #[test]
+    fn a_pulled_mesh_program_is_a_compute_program_with_its_vertex_program() {
+        let kind = |dxil: &[u8]| {
+            let c = Container::parse(dxil).unwrap();
+            let program = c.part(FourCC::DXIL).unwrap().data;
+            (u32::from_le_bytes(program[..4].try_into().unwrap()) >> 16, c.part(FourCC::PSG1).is_some())
+        };
+        let outputs = |dxil: &[u8]| signature(Container::parse(dxil).unwrap().part(FourCC::OSG1).unwrap().data).unwrap();
+        let on = Options { mesh_pull: true, ..Default::default() };
+        let mesh = triangle_mesh_threads(TRIANGLE, 128).unwrap();
+        assert_eq!(kind(&mesh.dxil), (13, true));
+        assert!(mesh_pullable(&mesh.dxil) && pull_parts(&mesh.dxil).is_none());
+        assert!(mesh.root_srvs.is_empty() && mesh.root_uavs.is_empty());
+        let pull = triangle_mesh_with(TRIANGLE, 128, on).unwrap();
+        assert!(mesh_outputs(&pull.dxil).is_none());
+        assert_eq!((pull.root_srvs.clone(), pull.root_uavs.clone()), (vec![PULL_RECORD], vec![PULL_RING]));
+        assert_eq!(pull.stage, HwStage::Ms);
+        // A position alone: 16 bytes a vertex.
+        let (stride, vertex, compute) = pull_parts(&pull.dxil).unwrap();
+        assert_eq!((stride, kind(&compute), kind(&vertex)), (16, (5, false), (1, false)));
+        assert!(pull_parts(&compute).is_none());
+        let names = |dxil: &[u8]| outputs(dxil).iter().map(|e| (e.name.clone(), e.row, e.cols)).collect::<Vec<_>>();
+        assert_eq!(names(&vertex), names(&mesh.dxil));
+        // A culled primitive and one with edge flags translate too.
+        for prim in [CULL, TRIANGLE | EDGE_FLAGS] {
+            triangle_mesh_with(prim, 32, on).unwrap();
+        }
+        // With a (16-bit) attribute of four channels: 32 bytes, and the
+        // vertex program's outputs are the mesh program's.
+        let mesh = half_output_mesh_with(Options::default()).unwrap();
+        let pull = half_output_mesh_with(on).unwrap();
+        let (stride, vertex, _) = pull_parts(&pull.dxil).unwrap();
+        assert!(mesh_pullable(&mesh.dxil));
+        assert_eq!(stride, 32);
+        assert_eq!(names(&vertex), names(&mesh.dxil));
+    }
+
+    /// The scratch ring's vertex: the elements with a register one after
+    /// another; per-primitive outputs and system values besides the
+    /// position have no compute form yet.
+    #[test]
+    fn the_pulled_vertex_is_its_elements_in_order() {
+        use lower::mesh::{pull_layout, pull_refused};
+        let el = |kind: u8, row: Option<u32>, cols: u8| SigElement {
+            name: "E".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        let outs = [el(3, Some(0), 4), el(0, Some(1), 3), el(0, None, 4), el(0, Some(2), 2)];
+        assert_eq!(pull_layout(&outs), (vec![Some(0), Some(16), None, Some(28)], 36));
+        assert!(pull_refused(&outs, &[]).is_none());
+        assert!(pull_refused(&outs, &[el(0, Some(0), 1)]).is_some());
+        assert!(pull_refused(&outs[1..], &[]).is_some());
+        for system in [4, 5, 6, 7] {
+            assert!(pull_refused(&[el(3, Some(0), 4), el(system, Some(1), 1)], &[]).is_some(), "{system}");
+        }
     }
 
     /// [`triangle_mesh`] exporting one 16-bit `TEXCOORD` of four channels,
     /// one per dword's low half: the corner's x and y bits (0 or 1, 0 or 2)
     /// converted to f16 there, then f16 0.5 and 4.0.
     fn half_output_mesh() -> Result<HostShader, ShaderError> {
+        half_output_mesh_with(Options::default())
+    }
+
+    /// [`half_output_mesh`] translated with `options`.
+    pub(super) fn half_output_mesh_with(options: Options) -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
@@ -2590,7 +2723,7 @@ mod tests {
         let st = structure::structure(&p)?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        emit_with(&c, &native, &p, &st, &io, &res, options)
     }
 
     /// A mesh program's 16-bit output reaches the pixel shader, converted,
