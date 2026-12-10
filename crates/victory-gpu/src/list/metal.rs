@@ -1469,6 +1469,17 @@ impl Recording {
             1,
             layers,
         );
+        // mac (VICTORY_METAL_MERGE_PASSES, read by the bridge): a depth view
+        // with D3D12_DSV_FLAG_READ_ONLY_DEPTH, whose pass may sample the
+        // depth it is bound to.
+        if depth.is_some()
+            && self.depth.is_some_and(|r| {
+                let (_, words) = r.key();
+                words[0] != 0 && words[3] & 1 != 0
+            })
+        {
+            self.current.stream.pass_reads_depth();
+        }
         self.pass = Some(key);
         self.reset_pass_state();
         true

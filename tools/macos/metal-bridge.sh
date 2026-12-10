@@ -2742,7 +2742,8 @@ enum {
                      // (texture, level | slice << 16, load | store << 8, clear depth bits), stencil
                      // (texture, level | slice << 16, load | store << 8, clear value), width,
                      // height, samples, layers. Load: 0 load, 1 clear, 2 don't care. Store: 0
-                     // store, 1 don't care.
+                     // store, 1 don't care. Bit 16 of the depth's actions (K_PASS_DEPTH_READ_ONLY): the
+                     // title's depth view is read-only (read by VICTORY_METAL_MERGE_PASSES alone).
     K_END_PASS = 6,  // (nothing)
     K_RENDER_PIPELINE = 7, // pipeline, depth-stencil state (0: none)
     K_RASTER = 8,    // cull, winding, fill, depth bias, slope, clamp (float bits), depth clip mode
@@ -2788,6 +2789,98 @@ enum {
 // in a render pass; in a render pass, before the fragment stage alone.
 static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34, K_BARRIER_NO_COMPUTE = 1ull << 35,
                  K_BARRIER_NO_RENDER = 1ull << 36, K_BARRIER_FRAGMENT = 1ull << 37;
+
+// VICTORY_METAL_MERGE_PASSES=1 (from macbox-gdk c6b97b8, MACBOX_METAL_MERGE_PASSES there; off unless it is 1 or 2): a
+// render pass that continues the one before it in its command buffer stays in that pass's encoder, in place of a
+// store, a fence and a load of every target between the two. A pass continues the one before when nothing or only
+// barriers lie between them, it has the same targets (textures, levels, slices, size, samples, layers), clears none
+// of them and stores what the open one stores (`mp_continues`). The barriers between run in the open pass, as
+// barriers recorded inside a pass do. Unlike the other fork's, these are not merged:
+// - a pass that needs work of ours before it (indirect draws: their clamps, merged runs and rectangle expansions;
+//   pulled mesh draws: their prep and kernels): that work needs a compute encoder, which ends the pass;
+// - a pass whose first draw would inherit a viewport or scissor set in the open encoder (a new encoder starts with
+//   the whole target; the recording sets both anew in every pass when the title has set any);
+// - a pass whose depth view is read-only (K_PASS_DEPTH_READ_ONLY) after one that may write depth: such a pass may
+//   sample the depth the pass before wrote, which is in the texture only once that pass's encoder has ended (a
+//   memory barrier in a render pass is not one for its targets on Apple GPUs). 2 merges these too, as the other
+//   fork does (a measurement: wrong where the pass does sample that depth).
+// Counted per 5 s on the VICTORY_METAL_CPU_TIMES line, or on a line of its own without it (`mp_say`).
+static const u64 K_PASS_DEPTH_READ_ONLY = 1ull << 16; // in a K_PASS's depth actions (victory-gpu `Stream::pass_reads_depth`)
+static _Atomic u64 mp_merged, mp_prep, mp_store, mp_state, mp_depth, mp_said_ns;
+static int merge_passes_level(void)
+{
+    static int level = -1;
+    if (level < 0) {
+        const char *e = getenv("VICTORY_METAL_MERGE_PASSES");
+        level = e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "2") ? 2 : 0;
+        if (level)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_MERGE_PASSES=%d: a render pass continuing the one before (same targets, no "
+                    "clear, only barriers between, no pass prep of ours) stays in its encoder%s\n", level,
+                    level == 2 ? "; also one whose depth view turns read-only (a measurement)" : "");
+    }
+    return level;
+}
+static int bpx_same_targets(const u64 *o, const u64 *p, int *clear);
+// Whether the pass after the K_END_PASS that ends before word `at` continues the open one (`cur`: its K_PASS
+// operands; `vp_set`, `sc_set`: whether the open encoder has a viewport, a scissor set).
+static int mp_continues(const u64 *w, u64 words, u64 at, const u64 *cur, int vp_set, int sc_set, int level)
+{
+    while (at < words) {
+        const u64 h = w[at], l = (h >> 16) & 0xffff;
+        if ((h & 0xffff) != K_BARRIER || !l || at + l > words) break;
+        at += l;
+    }
+    if (at >= words) return 0;
+    const u64 len = (w[at] >> 16) & 0xffff;
+    if ((w[at] & 0xffff) != K_PASS || len != 53 || at + len > words) return 0;
+    const u64 *o = w + at + 1;
+    int clear = 0;
+    if (!bpx_same_targets(o, cur, &clear) || clear) return 0;
+    for (int q = 0; q < 10; q++) {
+        const int i = q < 8 ? 5 * q : q == 8 ? 40 : 44;
+        if (o[i] && ((o[i + 2] >> 8) & 0xff) % 2 != ((cur[i + 2] >> 8) & 0xff) % 2) { atomic_fetch_add(&mp_store, 1); return 0; }
+    }
+    if (level < 2 && o[40] && (o[42] & K_PASS_DEPTH_READ_ONLY) && !(cur[42] & K_PASS_DEPTH_READ_ONLY)) {
+        atomic_fetch_add(&mp_depth, 1);
+        return 0;
+    }
+    int vp = 0, sc = 0, drawn = 0;
+    for (u64 i = at + len; i < words;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || i + l > words || k == K_END_PASS || k == K_PASS) break;
+        if (k == K_INDIRECT || k == K_PARGS || k == K_EXPAND_RECTS_INDIRECT) { atomic_fetch_add(&mp_prep, 1); return 0; }
+        if (k == K_VIEWPORTS) vp = 1;
+        else if (k == K_SCISSORS) sc = 1;
+        else if (!drawn && (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY)) {
+            drawn = 1;
+            if ((vp_set && !vp) || (sc_set && !sc)) { atomic_fetch_add(&mp_state, 1); return 0; }
+        }
+        i += l;
+    }
+    return 1;
+}
+// The counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
+static int mp_text(char *line, size_t size, const char *lead)
+{
+    return snprintf(line, size, "%spasses merged into the one before %llu (not merged: pass prep of ours %llu, depth turning read-only %llu, "
+                    "another store action %llu, a viewport or scissor kept %llu)", lead,
+                    atomic_exchange(&mp_merged, 0), atomic_exchange(&mp_prep, 0), atomic_exchange(&mp_depth, 0),
+                    atomic_exchange(&mp_store, 0), atomic_exchange(&mp_state, 0));
+}
+static u64 now_ns(void);
+// Every 5 s, from a completed handler, without VICTORY_METAL_CPU_TIMES (with it the counters are on its line).
+static void mp_say(void)
+{
+    static int own = -1;
+    if (own < 0) own = merge_passes_level() && !getenv("VICTORY_METAL_CPU_TIMES");
+    if (!own) return;
+    u64 now = now_ns(), last = atomic_load(&mp_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&mp_said_ns, &last, now)) return;
+    if (!last) return; // the first window starts here
+    char line[320];
+    mp_text(line, sizeof line, "");
+    fprintf(stderr, "victory_metal: VICTORY_METAL_MERGE_PASSES (5 s): %s\n", line);
+}
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -4665,6 +4758,10 @@ static NTSTATUS submit(void *p)
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0;
+        // VICTORY_METAL_MERGE_PASSES: its level; whether the K_END_PASS before left its pass open for the next
+        // K_PASS to continue; whether the open encoder has a viewport, a scissor set.
+        const int mp_level = merge_passes_level();
+        int mp_next = 0, mp_vp = 0, mp_sc = 0;
         // The open pass's run of direct mesh draws and its pipelines (`dm_*`, `pp_*`; past 64 different pipelines
         // every further one counts as new).
         int dmr_prev = 0, dmr_args_only = 0, dmr_len = 0, pp_n = 0, pp_sets_here = 0, pp_returns_here = 0;
@@ -5154,8 +5251,15 @@ static NTSTATUS submit(void *p)
                     bpx_between = 0; bpx_open = 1;
                 }
                 if (len != 53) { ok = 0; break; }
+                // VICTORY_METAL_MERGE_PASSES: the pass continues the open one (`mp_continues` at its K_END_PASS):
+                // the encoder stays. Nothing below opens a compute encoder for such a pass (it has no indirect
+                // draw, no pulled draw and no rectangle expansion); its runs of direct mesh draws are still found.
+                const int mp_join = mp_next && render != nil;
+                mp_next = 0;
+                if (!mp_join) {
                 END_BLIT
                 END_RENDER
+                }
                 // VICTORY_MERGE_DRAWS: the pass's runs of indirect mesh draws to merge, their tables and jobs.
                 u64 merge_jobs_off = 0, merge_jobs = 0;
                 u64 prep_jobs = 0; // the pass's clamp, merge and rectangle jobs, for VICTORY_METAL_GPU_TIMES
@@ -5683,6 +5787,16 @@ static NTSTATUS submit(void *p)
                     compute_dirty = 3;
                 }
                 END_COMPUTE
+                if (mp_join && render) {
+                    // (Were a compute encoder opened above after all, the pass before is ended and this one
+                    // begins as any other.)
+                    atomic_fetch_add(&mp_merged, 1);
+                    if (bpx_cont) {
+                        atomic_fetch_add(&bpx_one, 1);
+                        if (o[48] * o[49] >= 300000) atomic_fetch_add(&bpx_one_big, 1);
+                    }
+                    break;
+                }
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
@@ -5759,6 +5873,7 @@ static NTSTATUS submit(void *p)
                 if (shot_dir()) shot_note_pass(pass);
                 RESET_RENDER_CACHE();
                 pull_vb = 0; pull_pass = 0;
+                mp_vp = 0; mp_sc = 0;
                 if (after_gonly) {
                     // Level 3: the geometry after this pass's prep (which waited for the compute and blit work
                     // before the pass before), the fragment stage after the pass before.
@@ -5781,6 +5896,11 @@ static NTSTATUS submit(void *p)
             case K_END_PASS:
                 if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
                 bpx_open = 0;
+                if (mp_level && render && have_cur && mp_continues(w, a->words, at + len, cur_begin, mp_vp, mp_sc, mp_level)) {
+                    mp_next = 1; // the next K_PASS goes on in this encoder
+                    rect_expanded_next = 0;
+                    break;
+                }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -5810,6 +5930,7 @@ static NTSTATUS submit(void *p)
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
                 [render setViewports:v count:o[0]];
+                mp_vp = 1;
                 break;
             }
             case K_SCISSORS: {
@@ -5826,6 +5947,7 @@ static NTSTATUS submit(void *p)
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
                 [render setScissorRects:r count:o[0]];
+                mp_sc = 1;
                 break;
             }
             case K_BLEND_COLOR:
@@ -6310,6 +6432,7 @@ static NTSTATUS submit(void *p)
             }
             if (mq_on) mq_say();
             if (pull_ring_buf) pull_say();
+            mp_say();
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q);
                 free(gt_copy);
@@ -6850,6 +6973,7 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, "; passes continuing the one before %llu (with pass prep jobs %llu, 0.3 MP or more %llu), "
                   "targets of the pass before the last %llu",
                   atomic_exchange(&bpx_one, 0), atomic_exchange(&bpx_one_prep, 0), atomic_exchange(&bpx_one_big, 0), atomic_exchange(&bpx_aba, 0));
+    if (merge_passes_level()) n += mp_text(line + n, sizeof line - n, " | ");
     u64 idle_ns = atomic_exchange(&gap_idle_ns, 0), commit_ns = atomic_exchange(&res_commit_ns, 0);
     u64 pgpu_ns = atomic_exchange(&present_gpu_ns, 0);
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
