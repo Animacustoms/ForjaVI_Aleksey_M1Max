@@ -630,6 +630,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a mesh program as a compute program writing the scratch ring
+    // (`VICTORY_METAL_MESH_PULL`); off, nothing.
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And legacy multiplies as plain products (`VICTORY_LEGACY_MUL=plain`);
     // off, nothing.
     let key = if options.plain_legacy_mul {
@@ -766,6 +776,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         fast_flush: crate::mac_switches::fast_flush(),
         // Only for a merged run's variant, which asks for it.
         merged_draws: false,
+        // Only for a mesh pipeline's pull variant, which asks for it.
+        mesh_pull: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
         min_legacy_mul: crate::mac_switches::min_legacy_mul(),
         plain_float: crate::mac_switches::plain_float(),

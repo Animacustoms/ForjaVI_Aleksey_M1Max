@@ -45,6 +45,8 @@ pub(crate) struct Pending {
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// `VICTORY_MERGE_DRAWS`: a mesh pipeline's merged-draw variant.
     merged: OnceLock<Option<super::metal::MetalPipeline>>,
+    /// `VICTORY_METAL_MESH_PULL`: a mesh pipeline's pull variant.
+    pull: OnceLock<Option<super::metal::PullPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
@@ -92,6 +94,7 @@ impl Pending {
             made,
             metal: OnceLock::new(),
             merged: OnceLock::new(),
+            pull: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
         }
@@ -130,6 +133,18 @@ impl Pending {
                     .flatten();
                     tracing::debug!(shaders = ?self.shaders, made = merged.is_some(), "metal merged-draw pipeline made");
                     let _ = self.merged.set(merged);
+                }
+                if super::mesh_pull()
+                    && let Some(Some(base)) = self.metal.get()
+                    && base.mesh
+                {
+                    let pull = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        super::metal::PullPipeline::new(&self.shaders, self.graphics.as_deref(), base)
+                    }))
+                    .ok()
+                    .flatten();
+                    tracing::debug!(shaders = ?self.shaders, made = pull.is_some(), "metal mesh-pull pipeline made");
+                    let _ = self.pull.set(pull);
                 }
                 return None;
             }
@@ -281,6 +296,11 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
 /// `p`'s merged-draw variant (`VICTORY_MERGE_DRAWS`), once made.
 pub(crate) fn ready_merged(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     p.merged.get()?.as_ref()
+}
+
+/// `p`'s pull variant (`VICTORY_METAL_MESH_PULL`), once made.
+pub(crate) fn ready_pull(p: &Arc<Pending>) -> Option<&super::metal::PullPipeline> {
+    p.pull.get()?.as_ref()
 }
 
 /// Starts making `p` now, without waiting for it.

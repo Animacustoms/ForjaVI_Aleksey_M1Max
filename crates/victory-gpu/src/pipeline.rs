@@ -264,7 +264,10 @@ impl Shader {
                             || (self.stage == "mesh"
                                 && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
-                    })) || (merge_draws() && done.0.is_ok() && matches!(self.stage, "mesh" | "pixel"));
+                    })) || (merge_draws() && done.0.is_ok() && matches!(self.stage, "mesh" | "pixel"))
+                        // mac: and, with the mesh pull, a mesh shader's whose
+                        // compute form is translated from it (`translate_pull`).
+                        || (mesh_pull() && self.stage == "mesh" && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable(&t.host.dxil)));
                     if !keep {
                         *container = Vec::new();
                     }
@@ -820,6 +823,157 @@ pub(crate) fn translate_merged(
         .get_or_insert_with(HashMap::new)
         .insert(key, result);
     out
+}
+
+/// `VICTORY_METAL_MESH_PULL=1` (Mac, `VICTORY_GPU=metal`; a measurement while
+/// it is new, off by default): a mesh pipeline whose mesh program writes a
+/// position and elements without a system value (floats, integers) also
+/// gets a pull variant (`metal::PullPipeline`): the mesh program as a
+/// compute program that writes its vertices and indices to a scratch ring
+/// before the pass (`victory_shader::emit::Options::mesh_pull`), and an
+/// indexed draw in it of a vertex program that reads them back, with the
+/// title's pixel program. An M1 or M2 has no mesh shading in its GPU: Metal
+/// runs the mesh stage as a hidden compute pass before the rasteriser, at
+/// about 120 us a pass and 4 us a draw besides the work
+/// (`tools/macos/mesh-probe.sh pull`, `payload`). Draws without a variant
+/// (clip distances, linked pairs, refused pipelines) are mesh draws as
+/// before; with the converter's position invariance on ([`pull_invariant`])
+/// so are draws to depth targets that passes with colour targets draw to.
+#[cfg(windows)]
+pub(crate) fn mesh_pull() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::metal::on() && std::env::var("VICTORY_METAL_MESH_PULL").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                invariant = pull_invariant(),
+                "VICTORY_METAL_MESH_PULL=1: mesh draws run as compute before the pass and an indexed draw in it (invariant: only into depth targets no colour pass draws to; VICTORY_METAL_MSC_FLAGS without 16 lifts that)"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color` (a diagnostic, default
+/// `all`): which passes' mesh draws are pulled: every pass's, only those of
+/// passes without a colour target (depth pre-passes, shadow maps), or only
+/// those of passes with one. For telling a wrong depth from wrong
+/// attributes where a picture is wrong with the pull on. 0 all, 1 depth, 2
+/// colour.
+#[cfg(windows)]
+pub(crate) fn pull_scope() -> u8 {
+    static SCOPE: OnceLock<u8> = OnceLock::new();
+    *SCOPE.get_or_init(|| {
+        let scope = match std::env::var("VICTORY_METAL_MESH_PULL_SCOPE").ok().as_deref().map(str::trim) {
+            Some("depth") => 1,
+            Some("color" | "colour") => 2,
+            _ => 0,
+        };
+        if scope != 0 && mesh_pull() {
+            tracing::info!(scope = ["all", "depth", "color"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
+        }
+        scope
+    })
+}
+
+/// `VICTORY_METAL_MESH_PULL`: whether the bridge converts mesh and vertex
+/// programs with position invariance (its compatibility flag 16, set unless
+/// `VICTORY_METAL_MSC_FLAGS` gives a mask without it; `metal-bridge.sh`
+/// `msc_compat_flags`). With it a mesh program fuses a multiply and its add
+/// on an M1 Max where a compute form rounds both, and their depths differ
+/// by a unit in the last place (`MetalTexture::depth_alone`): pulled draws
+/// and mesh draws then must not share a depth target that is tested for
+/// equality. Without it both round each operation, as the console does
+/// (measured bit for bit on two program shapes, and clean in the title on 9
+/// December with 0x487), and any pass's mesh draws may be pulled.
+#[cfg(windows)]
+pub(crate) fn pull_invariant() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mask = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            match v.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None if v.len() > 1 && v.starts_with('0') => u64::from_str_radix(&v[1..], 8).ok(),
+                None => v.parse().ok(),
+            }
+        });
+        mask.is_none_or(|m| m & 16 != 0)
+    })
+}
+
+/// `VICTORY_METAL_MESH_PULL`: the pull variant of a mesh pipeline, once made
+/// (by the worker that makes the pipeline); `None` before that, for other
+/// pipelines and where it is refused.
+#[cfg(windows)]
+pub(crate) fn metal_pull<'a>(this: This) -> Option<&'a metal::PullPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_pull(&pipeline(this).host)
+}
+
+/// `VICTORY_METAL_MESH_PULL`: a mesh shader's compute form
+/// (`victory_shader::emit::Options::mesh_pull`) and the vertex program that
+/// reads what it writes.
+#[cfg(windows)]
+pub(crate) struct Pulled {
+    pub(crate) compute: Arc<Shader>,
+    /// The vertex program's container (no root signature yet) and the bytes
+    /// of a vertex in the scratch ring.
+    pub(crate) vertex: Vec<u8>,
+    pub(crate) stride: u32,
+}
+
+/// `VICTORY_METAL_MESH_PULL`: mesh shader `ms` translated as a compute
+/// program with its vertex program; `None` where its outputs have no such
+/// form yet, its container is gone or that fails.
+#[cfg(windows)]
+pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
+    static PULL: Mutex<Option<HashMap<[u8; 32], Option<Arc<Pulled>>>>> = Mutex::new(None);
+    if let Some(hit) = PULL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&ms.full_hash)) {
+        return hit.clone();
+    }
+    let base = ms.translated()?;
+    let result = if !victory_shader::emit::mesh_pullable(&base.host.dxil) {
+        None
+    } else {
+        let container = {
+            let mut c = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if c.is_empty()
+                && let (Some(full), Some(dir)) = (ms.spilled.get(), SPILL_DIR.get())
+            {
+                c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+            }
+            c
+        };
+        let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        options.mesh_pull = true;
+        if container.is_empty() {
+            tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
+            None
+        } else {
+            let (host, from_cache) = crate::shader_cache::host_shader_with(&container, options);
+            let made = host.and_then(|mut host| {
+                let (stride, vertex, compute) =
+                    victory_shader::emit::pull_parts(&host.dxil).ok_or_else(|| "no vertex program in the compute form".to_string())?;
+                host.dxil = compute;
+                Ok((with_resources(&container, host)?, vertex, stride))
+            });
+            match made {
+                Ok((t, vertex, stride)) => {
+                    tracing::debug!(mesh = %ms.hash, from_cache, stride, "mesh pull: compute form translated");
+                    Some(Arc::new(Pulled { compute: ms.with_translation(t), vertex, stride }))
+                }
+                Err(e) => {
+                    tracing::info!(mesh = %ms.hash, error = %e, "mesh pull: compute form not translated; no pull variant");
+                    None
+                }
+            }
+        }
+    };
+    PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(ms.full_hash, result.clone());
+    result
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs

@@ -66,6 +66,9 @@ pub(crate) enum Kind {
     /// A merged draw's arguments for the indirect mesh draw that follows
     /// (`VICTORY_MERGE_DRAWS`, [`Stream::merge_args`]).
     MergeArgs = 27,
+    /// The pull variant's arguments for the mesh draw that follows
+    /// (`VICTORY_METAL_MESH_PULL`, [`Stream::pull_args`]).
+    PullArgs = 28,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -186,13 +189,59 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// Log only (`super::barrier_stats`): whether a compute dispatch was
+    /// recorded with nothing but barriers since, and those barriers.
+    dry_prev: bool,
+    dry_barriers: u32,
 }
 
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    // Hints in a `Kind::Barrier` header's high half (`VICTORY_METAL_ENHANCED_BARRIERS`,
+    // `crate::list::metal::barrier_groups`; tools/macos/metal-bridge.sh has the
+    // same). A header without them is the barrier it always was: every
+    // earlier write, of buffers and textures, visible to every later command.
+    /// Only textures were written or are read: a compute encoder's barrier
+    /// is of that scope.
+    pub(crate) const BARRIER_TEXTURES_BIT: u64 = 1 << 33;
+    /// Only buffers.
+    pub(crate) const BARRIER_BUFFERS_BIT: u64 = 1 << 34;
+    /// Nothing a compute dispatch wrote is read after it and nothing one
+    /// reads was written before: no barrier in a compute encoder.
+    pub(crate) const BARRIER_NO_COMPUTE_BIT: u64 = 1 << 35;
+    /// The same of draws: none in a render pass.
+    pub(crate) const BARRIER_NO_RENDER_BIT: u64 = 1 << 36;
+    /// In a render pass, what comes after reads it in its fragment stage alone.
+    pub(crate) const BARRIER_FRAGMENT_BIT: u64 = 1 << 37;
+    const BARRIER_SCOPE_BITS: u64 = Self::BARRIER_TEXTURES_BIT | Self::BARRIER_BUFFERS_BIT;
+
+    /// The hints of two barriers recorded one after another, as one barrier:
+    /// only what holds for both.
+    fn merged_barrier(old: u64, new: u64) -> u64 {
+        let both = old & new;
+        let scope = if old & Self::BARRIER_SCOPE_BITS == new & Self::BARRIER_SCOPE_BITS { old & Self::BARRIER_SCOPE_BITS } else { 0 };
+        // No render barrier only if neither wants one; the fragment stage
+        // alone if each wants none or that.
+        let lenient = Self::BARRIER_NO_RENDER_BIT | Self::BARRIER_FRAGMENT_BIT;
+        let render = if both & Self::BARRIER_NO_RENDER_BIT != 0 {
+            Self::BARRIER_NO_RENDER_BIT
+        } else if old & lenient != 0 && new & lenient != 0 {
+            Self::BARRIER_FRAGMENT_BIT
+        } else {
+            0
+        };
+        Self::BARRIER_WORD | scope | (both & Self::BARRIER_NO_COMPUTE_BIT) | render
+    }
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
+        match kind {
+            Kind::Barrier => self.dry_barriers += u32::from(self.dry_prev),
+            // A compute dispatch (an indirect one: kind 2).
+            Kind::Dispatch => (self.dry_prev, self.dry_barriers) = (true, 0),
+            Kind::Indirect if operands.first() == Some(&2) => (self.dry_prev, self.dry_barriers) = (true, 0),
+            _ => (self.dry_prev, self.dry_barriers) = (false, 0),
+        }
         self.last_barrier = matches!(kind, Kind::Barrier);
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
@@ -246,9 +295,44 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
+        self.barrier_scoped(0);
+    }
+
+    /// A barrier with hints (`BARRIER_*_BIT`; none: [`Stream::barrier`]).
+    /// Right after another barrier the two are one, with the hints that hold
+    /// for both (so a plain barrier after a hinted one is a plain one).
+    pub(crate) fn barrier_scoped(&mut self, hints: u64) {
+        super::barrier_stats::stream(!self.last_barrier);
         if !self.last_barrier {
+            let at = self.words.len();
             self.push(Kind::Barrier, &[]);
+            self.words[at] |= hints;
+        } else if let Some(last) = self.words.last_mut() {
+            // (A barrier that coalesces is one word, the last.)
+            *last = Self::merged_barrier(*last, hints);
         }
+    }
+
+    /// A barrier for one to eight Metal resources alone (`handles`), with
+    /// hints; for none or more, [`Stream::barrier_scoped`]. It never joins
+    /// a barrier before or after it.
+    pub(crate) fn barrier_resources(&mut self, hints: u64, handles: &[Handle]) {
+        if handles.is_empty() || handles.len() > 8 {
+            return self.barrier_scoped(hints);
+        }
+        super::barrier_stats::stream(true);
+        let at = self.words.len();
+        self.push(Kind::Barrier, handles);
+        self.words[at] |= hints;
+        self.last_barrier = false;
+    }
+
+    /// Log only (`super::barrier_stats`, the dry run of compute waves): the
+    /// barriers recorded since the last compute dispatch, if nothing but
+    /// barriers was recorded since; none where the next compute dispatch
+    /// begins a run (the stream's first, or after any other command).
+    pub(crate) fn dry_gap(&self) -> Option<u32> {
+        self.dry_prev.then_some(self.dry_barriers)
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
@@ -440,6 +524,33 @@ impl Stream {
         self.push(
             Kind::MergeArgs,
             &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1, user_at, user_dwords, table_at, merged],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_PULL`: the mesh draw that follows (direct with
+    /// groups in x alone, or indirect with one record and no count) runs as
+    /// compute pipeline `compute` (thread group `threads`) before the pass
+    /// and as an indexed draw in it of the render pipeline set (the pull
+    /// variant's, not a mesh pipeline). `arguments` are the compute
+    /// program's root arguments, where the bridge writes the address of the
+    /// draw's record (`record_at` bytes in) and of its scratch ring
+    /// (`ring_at`); `stride` is the bytes of a vertex there.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pull_args(
+        &mut self,
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        record_at: u64,
+        ring_at: u64,
+        compute: Handle,
+        stride: u64,
+        threads: [u64; 3],
+    ) {
+        let at = self.keep(arguments);
+        self.patches.push((self.words.len() + 1, at));
+        self.push(
+            Kind::PullArgs,
+            &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, threads[0], threads[1], threads[2]],
         );
     }
 
@@ -787,6 +898,39 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn barriers_one_after_another_keep_the_hints_of_both() {
+        let (tex, buf) = (Stream::BARRIER_TEXTURES_BIT, Stream::BARRIER_BUFFERS_BIT);
+        let (no_compute, no_render, fragment) = (Stream::BARRIER_NO_COMPUTE_BIT, Stream::BARRIER_NO_RENDER_BIT, Stream::BARRIER_FRAGMENT_BIT);
+        let two = |a: u64, b: u64| {
+            let mut s = Stream::default();
+            s.barrier_scoped(a);
+            s.barrier_scoped(b);
+            assert_eq!(s.commands(), 1);
+            s.words()[0]
+        };
+        let plain = Stream::BARRIER_WORD;
+        assert_eq!(two(0, 0), plain);
+        // A plain barrier after or before a hinted one is a plain one.
+        assert_eq!(two(tex | no_compute | no_render, 0), plain);
+        assert_eq!(two(0, buf | fragment), plain);
+        assert_eq!(two(tex | no_render, tex | no_render | no_compute), plain | tex | no_render);
+        assert_eq!(two(tex, buf), plain);
+        assert_eq!(two(no_render | no_compute, fragment | no_compute), plain | fragment | no_compute);
+        // A barrier for resources joins nothing, and its header carries its length.
+        let mut s = Stream::default();
+        s.barrier();
+        s.barrier_resources(tex, &[5, 6]);
+        s.barrier();
+        s.barrier();
+        assert_eq!(s.words(), &[plain, 2 | 3 << 16 | tex, 5, 6, plain]);
+        // None or more than eight: a barrier of that scope.
+        let mut s = Stream::default();
+        s.barrier_resources(tex, &[]);
+        s.barrier_resources(tex, &[1; 9]);
+        assert_eq!(s.words(), &[plain | tex]);
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {

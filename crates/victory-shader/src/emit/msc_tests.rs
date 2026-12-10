@@ -129,6 +129,55 @@ fn the_converter_takes_the_typed_gap_programs() {
     }
 }
 
+/// The converter takes a mesh program's compute form (`Options::mesh_pull`,
+/// `VICTORY_METAL_MESH_PULL`) with the draw's record as a root SRV and the
+/// scratch ring as a root UAV, reflecting the mesh program's thread group,
+/// and its vertex program with the ring as a root SRV. With
+/// `VICTORY_DXIL_OUT=<folder>` the metallibs are written there
+/// (`pull_cs.metallib` and `pull_vs.metallib` of the triangle,
+/// `pull_attr_cs.metallib` and `pull_attr_vs.metallib` of the one with an
+/// attribute), for a run of them on the GPU with the bridge's own prep
+/// kernel.
+#[test]
+fn the_converter_takes_a_pulled_mesh_program_and_its_vertex_program() {
+    use super::tests::{TRIANGLE, half_output_mesh_with, triangle_mesh_with};
+    use victory_metal_proto::STAGE_VERTEX;
+    let options = super::Options { mesh_pull: true, ..Default::default() };
+    let param = |kind, slot: u8| RootParam {
+        kind,
+        register: u32::from(slot),
+        space: super::ROOT_CBV_SPACE,
+        value: 2, // D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        visibility: 0,
+    };
+    let programs = [
+        ("pull", triangle_mesh_with(TRIANGLE, 128, options).unwrap(), 128, 16),
+        ("pull_attr", half_output_mesh_with(options).unwrap(), 32, 32),
+    ];
+    for (name, pulled, threads, bytes) in programs {
+        let (stride, vertex, compute) = super::pull_parts(&pulled.dxil).unwrap();
+        assert_eq!(stride, bytes, "{name}");
+        if !installed() {
+            return;
+        }
+        let params = [param(RootParam::SRV, super::PULL_RECORD), param(RootParam::UAV, super::PULL_RING)];
+        let cs = msc::convert(&compute, STAGE_COMPUTE, 0xc00, params.into_iter(), &[], &[], false)
+            .unwrap_or_else(|e| panic!("{name}: the compute form: {e}"));
+        assert_eq!(cs.threads, Some([threads, 1, 1]), "{name}");
+        assert!(!cs.metallib.is_empty(), "{name}: no metallib");
+        let params = [param(RootParam::SRV, super::PULL_RING)];
+        let vs = msc::convert(&vertex, STAGE_VERTEX, GRAPHICS_FLAGS, params.into_iter(), &[], &[], false)
+            .unwrap_or_else(|e| panic!("{name}: the vertex program: {e}"));
+        assert!(!vs.metallib.is_empty(), "{name}: no vertex metallib");
+        if let Some(dir) = std::env::var_os("VICTORY_DXIL_OUT") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}_cs.metallib")), &cs.metallib).unwrap();
+            std::fs::write(dir.join(format!("{name}_vs.metallib")), &vs.metallib).unwrap();
+        }
+    }
+}
+
 /// With `VICTORY_DXIL_OUT=<folder>`: writes the emitter's one-triangle mesh
 /// program (32 threads) as `emitted_ms.dxil`, for
 /// `tools/metal/msc-smoke/run-mesh.sh`, which draws it through the native
