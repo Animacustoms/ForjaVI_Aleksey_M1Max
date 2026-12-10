@@ -307,6 +307,12 @@ pub(crate) struct Mac {
     /// zeros"; `emit::Options::host_daz`; from macbox-gdk 97e8ef7). Exact
     /// only on such a host.
     pub host_daz: bool,
+    /// With [`Mac::host_daz`]: a minimum, maximum or median whose result
+    /// only float arithmetic and float compares read is the host's own
+    /// operation ([`super::float_readers`], `emit::Options::fast_minmax`;
+    /// from macbox-gdk a7b3583). Not exact: a zero's sign, and a median with
+    /// a NaN among its operands.
+    pub fast_minmax: bool,
 }
 
 thread_local! {

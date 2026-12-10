@@ -586,3 +586,176 @@ fn without_the_host_switch_translations_are_as_before() {
     assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
     assert_ne!(lowered(&body, daz()).dxil, lowered(&body, Mac::default()).dxil);
 }
+
+// ---- a minimum, maximum or median as the host's own (`Mac::fast_minmax`) ----
+
+const V_ADD_F32: u32 = 0x03;
+/// `v_mov_b32 v<dst>, v<src>`.
+const fn mov(dst: u32, src: u32) -> u32 {
+    0x7E00_0200 | dst << 17 | vg(src)
+}
+/// VOP3 `op v5, v1, v2, v3` (`clamp`: the output modifier).
+const fn vop3_v5(op: u32, clamp: bool) -> [u32; 2] {
+    [0xD400_0005 | op << 16 | (clamp as u32) << 15, 0x101 | 0x102 << 9 | 0x103 << 18]
+}
+const V_MIN3_F32: u32 = 0x151;
+const V_MAX3_F32: u32 = 0x154;
+const V_MED3_F32: u32 = 0x157;
+const V_FMA_F32: u32 = 0x14B;
+/// `v_max_f32 v5, v1, v1 clamp` (VOP3): the title's saturate.
+const SATURATE_V5: [u32; 2] = [0xD510_8005, 0x101 | 0x101 << 9];
+/// `v_add_f32 v0, v5, v4`: a float reader of v5 whose result is stored.
+const ADD_V0_V5_V4: u32 = vop2(V_ADD_F32, 0, vg(5), 4);
+/// `v_cmpx_lt_f32 v1, v2` (VOPC): EXEC narrowed in the middle of a block.
+const CMPX_LT_V1_V2: u32 = 0x7C00_0000 | 0x11 << 17 | 2 << 9 | vg(1);
+
+/// The switch on a host that reads denormals as zeros, which it needs.
+fn own() -> Mac {
+    Mac { fast_minmax: true, ..daz() }
+}
+
+/// Programs whose minimum, maximum or median (into v5) only a float add
+/// reads, and the least instructions the switch must save in each.
+fn float_read() -> Vec<(&'static str, Vec<u32>, usize)> {
+    let then_add = |words: &[u32]| words.iter().copied().chain([ADD_V0_V5_V4]).collect::<Vec<u32>>();
+    vec![
+        ("max", then_add(&[vop2(V_MAX_F32, 5, vg(1), 2)]), 6),
+        ("min", then_add(&[vop2(V_MIN_F32, 5, vg(1), 2)]), 6),
+        ("max3", then_add(&vop3_v5(V_MAX3_F32, false)), 12),
+        ("min3", then_add(&vop3_v5(V_MIN3_F32, false)), 12),
+        ("med3", then_add(&vop3_v5(V_MED3_F32, false)), 20),
+        ("saturate", then_add(&SATURATE_V5), 4),
+    ]
+}
+
+#[test]
+fn the_minimum_and_maximum_test_programs_are_what_their_comments_say() {
+    let text = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = gfx10::decode(&code).expect("decodes");
+        let n = insts.len() - 1;
+        insts[..n].iter().map(|i| i.text(true)).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(text(&[vop2(V_MAX_F32, 5, vg(1), 2)]), "v_max_f32 v5, v1, v2");
+    assert_eq!(text(&[ADD_V0_V5_V4]), "v_add_f32 v0, v5, v4");
+    assert_eq!(text(&[mov(6, 5)]), "v_mov_b32 v6, v5");
+    assert_eq!(text(&vop3_v5(V_MAX3_F32, false)), "v_max3_f32 v5, v1, v2, v3");
+    assert_eq!(text(&vop3_v5(V_MIN3_F32, false)), "v_min3_f32 v5, v1, v2, v3");
+    assert_eq!(text(&vop3_v5(V_MED3_F32, false)), "v_med3_f32 v5, v1, v2, v3");
+    assert_eq!(text(&vop3_v5(V_FMA_F32, false)), "v_fma_f32 v5, v1, v2, v3");
+    assert_eq!(text(&SATURATE_V5), "v_max_f32 v5, v1, v1 clamp");
+    assert_eq!(text(&[CMPX_LT_V1_V2]), "v_cmpx_lt_f32 exec, v1, v2");
+}
+
+/// Off, every translation is the one it was, byte for byte: by itself the
+/// switch changes nothing either (it rests on `host_daz`), nor with the
+/// shortcuts of `fast_math` alone.
+#[test]
+fn without_a_host_reading_denormals_as_zeros_the_minimum_and_maximum_switch_changes_nothing() {
+    for (what, body, _) in float_read() {
+        let alone = Mac { fast_minmax: true, ..Mac::default() };
+        assert_eq!(lowered(&body, alone).dxil, lowered(&body, Mac::default()).dxil, "{what}");
+        let with_shortcuts = Mac { fast_minmax: true, ..fast() };
+        assert_eq!(lowered(&body, with_shortcuts).dxil, lowered(&body, fast()).dxil, "{what}");
+    }
+}
+
+/// On, a result only float arithmetic reads is the host's operation alone,
+/// with or without `fast_math`.
+#[test]
+fn a_minimum_maximum_or_median_only_floats_read_takes_fewer_instructions() {
+    for (what, body, least) in float_read() {
+        let (off, on) = (lowered(&body, daz()).shape.instructions, lowered(&body, own()).shape.instructions);
+        assert!(on + least <= off, "{what}: {off} -> {on}");
+        let shortcuts = Mac { fast_math: true, ..daz() };
+        let (off, on) = (
+            lowered(&body, shortcuts).shape.instructions,
+            lowered(&body, Mac { fast_minmax: true, ..shortcuts }).shape.instructions,
+        );
+        assert!(on < off, "{what} with the shortcuts: {off} -> {on}");
+    }
+    // The operation itself is all that is left: a median is four of them,
+    // a maximum of three two, a maximum one, a value with itself none.
+    // Counted against programs that read the same registers: a maximum is
+    // as long as a sum, one of three one instruction more than a
+    // multiply-add, a median three more, a saturate the clamp alone.
+    let count = |words: &[u32]| {
+        let body: Vec<u32> = words.iter().copied().chain([ADD_V0_V5_V4]).collect();
+        lowered(&body, own()).shape.instructions
+    };
+    assert_eq!(count(&[vop2(V_MAX_F32, 5, vg(1), 2)]), count(&[vop2(V_ADD_F32, 5, vg(1), 2)]));
+    assert_eq!(count(&[vop2(V_MIN_F32, 5, vg(1), 2)]), count(&[vop2(V_ADD_F32, 5, vg(1), 2)]));
+    let fma = count(&vop3_v5(V_FMA_F32, false));
+    assert_eq!(count(&vop3_v5(V_MAX3_F32, false)), fma + 1);
+    assert_eq!(count(&vop3_v5(V_MIN3_F32, false)), fma + 1);
+    assert_eq!(count(&vop3_v5(V_MED3_F32, false)), fma + 3);
+    assert_eq!(count(&SATURATE_V5), count(&[mov(5, 1)]) + 1);
+}
+
+/// A result whose bits something reads keeps the exact form: stored as it
+/// is, or moved as well as added.
+#[test]
+fn a_minimum_or_maximum_whose_bits_are_read_translates_as_without_the_switch() {
+    for (what, body) in [
+        ("stored", vec![vop2(V_MAX_F32, 0, vg(1), 2)]),
+        ("max3 stored", V_MAX3_V1_V2_V3.to_vec()),
+        ("added and moved", vec![vop2(V_MAX_F32, 5, vg(1), 2), ADD_V0_V5_V4, mov(0, 5)]),
+        ("moved, then added", vec![vop2(V_MIN_F32, 5, vg(1), 2), mov(6, 5), ADD_V0_V5_V4]),
+    ] {
+        assert_eq!(lowered(&body, own()).dxil, lowered(&body, daz()).dxil, "{what}");
+    }
+}
+
+/// An instruction that overwrites the register under a narrowed EXEC keeps
+/// the old value in the lanes left out: it gets the exact form's bits, made
+/// where it reads them, next to the host's operation the add reads.
+#[test]
+fn a_lane_that_keeps_a_minimum_or_maximum_under_exec_gets_the_exact_bits() {
+    // v5 = max(v1, v2); v0 = v5 + v4; EXEC narrowed; v5 = v3 (the lanes left
+    // out keep the maximum); v0 = v5.
+    let body = [vop2(V_MAX_F32, 5, vg(1), 2), ADD_V0_V5_V4, CMPX_LT_V1_V2, mov(5, 3), mov(0, 5)];
+    let (off, on) = (lowered(&body, daz()), lowered(&body, own()));
+    // The exact form is still there, and the host's maximum for the add.
+    assert_eq!(on.shape.instructions, off.shape.instructions + 1);
+    // Without the narrowing nothing keeps it (v0 = v0 + v5 after the
+    // move): the host's maximum alone.
+    let body = [vop2(V_MAX_F32, 5, vg(1), 2), ADD_V0_V5_V4, mov(5, 3), vop2(V_ADD_F32, 0, vg(0), 5)];
+    let (off, on) = (lowered(&body, daz()), lowered(&body, own()));
+    assert!(on.shape.instructions + 6 <= off.shape.instructions, "{} -> {}", off.shape.instructions, on.shape.instructions);
+}
+
+/// How instructions read a register: as a float operand, as what it held
+/// before they wrote it, or by its bits.
+#[test]
+fn readers_are_told_apart_by_how_they_take_the_value() {
+    use crate::ir::Reg;
+    use lower::{FloatRead as Read, float_op, read_kind};
+    let words = [
+        vop2(V_MAX_F32, 5, vg(1), 2),
+        ADD_V0_V5_V4,
+        mov(6, 5),
+        vop2(V_ADD_F32, 5, vg(1), 2),
+        vop2(V_MUL_LEGACY_F32, 5, vg(5), 5),
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).expect("builds");
+    let insts = &p.blocks[0].insts;
+    let names: Vec<&str> = insts.iter().map(|i| i.name()).collect();
+    assert_eq!(names[..5], ["v_max_f32", "v_add_f32", "v_mov_b32", "v_add_f32", "v_mul_legacy_f32"]);
+    // The add takes v5 as a float and v0 only as what it overwrites.
+    assert_eq!(read_kind(&insts[1], Reg::V(5)), Read::Float);
+    assert_eq!(read_kind(&insts[1], Reg::V(0)), Read::Kept);
+    // A move takes the bits.
+    assert_eq!(read_kind(&insts[2], Reg::V(5)), Read::Bits);
+    // An add into v5 from other registers only overwrites it.
+    assert_eq!(read_kind(&insts[3], Reg::V(5)), Read::Kept);
+    // A legacy multiply of v5 with itself into v5 reads it as a float.
+    assert_eq!(read_kind(&insts[4], Reg::V(5)), Read::Float);
+    for name in ["v_add_f32", "v_fmac_f32", "v_mul_legacy_f32", "v_med3_f32", "v_cmp_lt_f32", "v_cmpx_nge_f32", "v_cvt_i32_f32", "v_rcp_f32"] {
+        assert!(float_op(name), "{name}");
+    }
+    for name in ["v_mov_b32", "v_cndmask_b32", "v_cmp_class_f32", "v_cmp_lt_f16", "v_cmp_lt_i32", "v_cvt_f16_f32", "v_and_b32", "v_fma_mix_f32"] {
+        assert!(!float_op(name), "{name}");
+    }
+}

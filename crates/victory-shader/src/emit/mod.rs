@@ -1135,6 +1135,21 @@ pub struct Options {
     /// default, and then every translation is the one without it. The
     /// shader cache keys on it.
     pub host_daz: bool,
+    /// `VICTORY_FAST_MINMAX=1` (mac; from the macbox-gdk fork, a7b3583,
+    /// where it is part of its fast math): with [`Options::host_daz`], and
+    /// only with it, a minimum, maximum or median (`v_max_f32`, `v_min_f32`,
+    /// `v_max3_f32`, `v_min3_f32`, `v_med3_f32`) whose result only float
+    /// arithmetic and float compares read is the host's own minimum and
+    /// maximum: one instruction, two for one of three, four for a median,
+    /// with no flush and no fix-up of a zero's sign. [`Options::fast_math`]
+    /// is not needed. Anything else that reads the result's bits (a lane
+    /// that keeps it under EXEC, a store) gets the exact form. Not exact
+    /// for its float readers: a zero result may have the other sign (which
+    /// a reciprocal turns into the other infinity), and a median with a NaN
+    /// among its operands gives one of the others, not always the least.
+    /// Off by default, and then every translation is the one without it.
+    /// The shader cache keys on it.
+    pub fast_minmax: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1731,6 +1746,7 @@ fn emit_form_with(
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
+            fast_minmax: options.fast_minmax,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

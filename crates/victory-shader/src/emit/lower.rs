@@ -33,6 +33,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
+mod float_readers;
 mod halves;
 mod host16;
 mod known;
@@ -51,6 +52,8 @@ pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
 #[cfg(test)]
 pub(crate) use f64_sum::count_f64_high;
+#[cfg(test)]
+pub(crate) use float_readers::{Read as FloatRead, float_op, read_kind};
 #[cfg(test)]
 pub(crate) use mac::early_depth as early_depth_rule;
 pub(crate) use mac::take_uav_size_queries;
@@ -2396,6 +2399,11 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+        }
+        // Mac (`Mac::fast_minmax`): the bits of a minimum or maximum made
+        // as the host's own are the exact form's, made where they are read.
+        if let Some(x) = self.exact_bits(v) {
+            return Ok(Val::I32(x));
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they
@@ -7468,8 +7476,9 @@ impl<'a> Lower<'a> {
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
+                    // Mac (`Mac::fast_minmax`): the host's own where only
+                    // float arithmetic reads the result.
+                    _ => self.max_min_for(inst, guard, &[a, bb]),
                 };
                 float(self, r)
             }
@@ -7520,17 +7529,8 @@ impl<'a> Lower<'a> {
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
-                    _ => self.med3(a, bb, cc),
-                };
+                // Mac (`Mac::fast_minmax`): as for two operands.
+                let r = self.max_min_for(inst, guard, &[a, bb, cc]);
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
