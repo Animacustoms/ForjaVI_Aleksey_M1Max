@@ -79,6 +79,11 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 }
 
 fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
+    try_build_valu_cs_with(body, Default::default())
+}
+
+/// [`try_build_valu_cs`] lowered as `mac` says.
+fn try_build_valu_cs_with(body: &[u32], mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -132,10 +137,14 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         code,
     };
 
-    lower_valu_cs(&native)
+    lower_valu_cs_with(&native, mac)
 }
 
 fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderError> {
+    lower_valu_cs_with(native, Default::default())
+}
+
+fn lower_valu_cs_with(native: &NativeProgram, mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let (p, st) = range::build(&native.code, native.wave64, native.vgprs)?;
     let st = st?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -157,7 +166,7 @@ fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderErro
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         view_marks: false,
     })?;
 
@@ -276,6 +285,58 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     run_cases(&high, &inputs, |backend, _, _, got| {
         assert_eq!(got, 0, "{backend}: high dword");
     });
+}
+
+/// Mac (`lower::Mac::host_daz`, from macbox-gdk 97e8ef7): on the hardware
+/// adapter, the maximums, minimums and medians lowered for a host that
+/// reads denormals as zeros give the bits the exact lowering gives there,
+/// over zeros, denormals, normals, infinities and NaNs, alone, with the
+/// notes of flushed values and with the shortcuts. The check of the switch
+/// on the route a title's shaders take (under Wine: D3DMetal); WARP keeps
+/// denormals, and is not asked.
+/// Run: `tools/macos/test-wine.sh -p victory-shader --lib host_daz -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn host_daz_max_min_and_med3_match_the_flushing_lowering_on_this_gpu() {
+    let edges = [0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x3F80_0000, 0xBF80_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000];
+    let mut cases = Vec::new();
+    for &a in &edges {
+        for &b in &edges {
+            cases.push([a, b, edges[(a ^ b) as usize % edges.len()], 0]);
+        }
+    }
+    let daz = lower::Mac { host_daz: true, ..Default::default() };
+    let all = lower::Mac { fast_flush: true, fast_math: true, ..daz };
+    // 128: the inline constant 0. A sum or product the host flushed is known no denormal.
+    let after = |op: u16, max: u16| [vop3(op, 4, vgpr(1), vgpr(2), 0), vop3(max, 0, vgpr(4), vgpr(3), 0)].concat();
+    let mut compared = 0;
+    for (name, body) in [
+        ("v_max_f32", vop3(0x110, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
+        ("v_min_f32", vop3(0x10F, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
+        ("v_med3_f32", vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
+        ("v_max_f32 0", vop3(0x110, 0, vgpr(1), 128, vgpr(3)).to_vec()),
+        ("v_max_f32 of a sum", after(0x103, 0x110)),
+        ("v_min_f32 of a product", after(0x108, 0x10F)),
+    ] {
+        let mut want = Vec::new();
+        run_cases(&build_valu_cs(&body), &cases, |backend, _, _, got| {
+            if backend == "hardware" {
+                want.push(got);
+            }
+        });
+        for (which, mac) in [("host_daz", daz), ("host_daz, fast_flush, fast_math", all)] {
+            run_cases(&try_build_valu_cs_with(&body, mac).expect("build"), &cases, |backend, i, inp, got| {
+                if backend == "hardware" {
+                    let w = want[i];
+                    let nan = |x: u32| x & 0x7FFF_FFFF > 0x7F80_0000;
+                    assert!(got == w || nan(got) && nan(w), "{name} ({which}) {inp:x?}: {got:#010x}, want {w:#010x}");
+                    compared += 1;
+                }
+            });
+        }
+    }
+    println!("host_daz: {compared} results on the hardware adapter are the exact lowering's");
+    assert!(compared > 0, "no hardware adapter ran the programs");
 }
 
 fn is_f16_nan(bits: u16) -> bool {

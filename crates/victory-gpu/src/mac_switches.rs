@@ -321,6 +321,50 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
+/// From the macbox-gdk fork (97e8ef7, where it is part of its fast flush):
+/// whether translations rest on the host reading 32-bit denormals as zeros
+/// in float compares, minimums, maximums and arithmetic, and on its
+/// arithmetic giving none (`victory_shader::emit::Options::host_daz`), as
+/// Apple GPUs do (measured on an M1 Max, `docs/macos.md`): the console's
+/// flush is then a compare with zero, a minimum or maximum flushes its
+/// result once instead of both operands, and sums and products are not
+/// flushed again. Only with `VICTORY_HOST_DAZ=1`, until measured in the
+/// game. The same results on such a host only, so never on by itself.
+pub(crate) fn host_daz() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = host_daz_rule(std::env::var("VICTORY_HOST_DAZ").ok().as_deref());
+        if on {
+            tracing::info!(
+                "VICTORY_HOST_DAZ=1: translations rest on the host reading denormals as zeros (Apple GPUs): the flush is a compare with zero, a minimum or maximum flushes once, sums and products are not flushed again"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_HOST_DAZ`'s rule: on only for `1`.
+fn host_daz_rule(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+mod host_daz_tests {
+    use super::host_daz_rule;
+
+    #[test]
+    fn the_host_denormal_switch_is_off_unless_it_is_1() {
+        for off in [None, Some(""), Some("0"), Some("yes"), Some("true"), Some("2")] {
+            assert!(!host_daz_rule(off), "{off:?}");
+        }
+        assert!(host_daz_rule(Some("1")) && host_daz_rule(Some(" 1 ")));
+        // Read once; the tests never set it.
+        if std::env::var_os("VICTORY_HOST_DAZ").is_none() {
+            assert!(!super::host_daz());
+        }
+    }
+}
+
 /// From trustno1-coder/VIctory-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254

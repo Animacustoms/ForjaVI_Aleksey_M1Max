@@ -1121,6 +1121,20 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// `VICTORY_HOST_DAZ=1` (mac; from the macbox-gdk fork, 97e8ef7): the
+    /// host reads 32-bit denormals as zeros in float compares, minimums,
+    /// maximums and arithmetic, and its add, subtract, multiply and
+    /// multiply-add never give one, as Apple GPUs do (measured on an M1
+    /// Max, `docs/macos.md`). The console's flush of a denormal is then a
+    /// compare with zero and a select; a minimum or maximum takes its
+    /// operands unflushed, fixes the sign where the host finds them equal
+    /// and flushes its result once; sums and products are known to be no
+    /// denormals, as with [`Options::fast_flush`], whose notes this turns
+    /// on. Values the host's compiler may know as constants keep the forms
+    /// on the bits. The same results on such a host, and only there: off by
+    /// default, and then every translation is the one without it. The
+    /// shader cache keys on it.
+    pub host_daz: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1716,6 +1730,7 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            host_daz: options.host_daz,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

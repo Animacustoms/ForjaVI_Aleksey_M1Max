@@ -669,6 +669,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a host that reads denormals as zeros (`VICTORY_HOST_DAZ=1`); off,
+    // nothing.
+    let key = if options.host_daz {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"host daz");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -786,6 +796,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        // mac: `VICTORY_HOST_DAZ`.
+        host_daz: crate::mac_switches::host_daz(),
     }
 }
 
