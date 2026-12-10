@@ -107,6 +107,9 @@ pub(crate) struct MetalTexture {
     uploading: AtomicBool,
     /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
     listed: AtomicBool,
+    /// mac (`VICTORY_METAL_UPLOAD_QUEUE=1`): in [`UNTRIED`] now, so that the
+    /// other slots that name it do not queue it again.
+    queued_untried: AtomicBool,
     live_slots: AtomicUsize,
     /// Last frame this texture was looked up or bound (`evict_unused` LRU).
     last_used: AtomicU64,
@@ -359,10 +362,49 @@ static VIEWED: RwLock<Vec<Arc<MetalTexture>>> = RwLock::new(Vec::new());
 /// `sync_heaps` uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+/// mac (from macbox-gdk 960466e; `VICTORY_METAL_UPLOAD_QUEUE=1`, off by
+/// default, `super::streaming`): textures a slot views for the first time,
+/// to join [`VIEWED`] at the next look through it ([`list_new_viewed`]), so
+/// that the threads syncing a heap do not take `VIEWED`'s lock for writing
+/// (which a look holds while it goes through the list).
+static HAS_NEW_VIEWED: AtomicBool = AtomicBool::new(false);
+static NEW_VIEWED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
     HAS_UNTRIED.load(Ordering::Acquire)
+}
+
+/// Queues `t` for the upload before the next submission ([`refresh_untried`]).
+/// With `VICTORY_METAL_UPLOAD_QUEUE=1` once, however many slots ask: a
+/// texture the world streams in is named by several slots in one sync, and
+/// each took the queue's lock and a place in it.
+fn queue_untried(t: &Arc<MetalTexture>) {
+    use super::streaming::{self, C, Switch};
+    if streaming::on(Switch::UploadQueue) && t.queued_untried.swap(true, Ordering::AcqRel) {
+        streaming::tick(C::QueuedAlready);
+        return;
+    }
+    streaming::tick(C::Queued);
+    UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+    HAS_UNTRIED.store(true, Ordering::Release);
+}
+
+/// The queue's textures are taken (or given up for a whole look): each may
+/// be queued again from here on. One queued between the taking and this is
+/// in `taken` too, and is looked at with it.
+fn unqueued(taken: &[Arc<MetalTexture>]) {
+    for t in taken {
+        t.queued_untried.store(false, Ordering::Release);
+    }
+}
+
+/// `VICTORY_METAL_UPLOAD_QUEUE=1`: the textures viewed for the first time
+/// since the last look join `viewed` (the caller holds its lock).
+fn list_new_viewed(viewed: &mut Vec<Arc<MetalTexture>>) {
+    if HAS_NEW_VIEWED.swap(false, Ordering::AcqRel) {
+        viewed.append(&mut NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 /// Records that an SRV (or copy/default view, `level = 0`) views mip `level`
@@ -377,8 +419,7 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
     if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
         t.needs_mip_upload.store(true, Ordering::Release);
         t.checked.store(u64::MAX, Ordering::Relaxed);
-        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        HAS_UNTRIED.store(true, Ordering::Release);
+        queue_untried(t);
     }
 }
 
@@ -391,16 +432,25 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
             t.last_used.store(f, Ordering::Relaxed);
         }
         t.live_slots.fetch_add(1, Ordering::Relaxed);
-        if !t.listed.swap(true, Ordering::Relaxed) {
+        // mac (`VICTORY_METAL_UPLOAD_QUEUE=1`): a listed texture's flag is only
+        // read, and one newly viewed waits for the next look in `NEW_VIEWED`.
+        let later = super::streaming::on(super::streaming::Switch::UploadQueue);
+        if !(later && t.listed.load(Ordering::Relaxed)) && !t.listed.swap(true, Ordering::Relaxed) {
             // mac: how long after its view was made (`super::upload_stats`, log only).
             if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
                 super::upload_stats::first_bound(t.memory);
             }
-            VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+            if later {
+                NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+                HAS_NEW_VIEWED.store(true, Ordering::Release);
+                super::streaming::add(super::streaming::C::ListedAtLook, 1);
+            } else {
+                VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+                super::streaming::add(super::streaming::C::ListedAtSlot, 1);
+            }
         }
         if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
-            UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-            HAS_UNTRIED.store(true, Ordering::Release);
+            queue_untried(t);
         }
     }
 }
@@ -466,6 +516,9 @@ fn refresh_untried_taken(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
+    if super::streaming::on(super::streaming::Switch::UploadQueue) {
+        unqueued(&todo);
+    }
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in todo {
         if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
@@ -541,13 +594,25 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
 /// stay listed for the next submission's own look ([`refresh_untried`]), which
 /// a thread syncing the heaps meanwhile adds to.
 fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<Staging> {
+    let queue_once = super::streaming::on(super::streaming::Switch::UploadQueue);
     if !background && HAS_UNTRIED.swap(false, Ordering::AcqRel) {
-        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if queue_once {
+            // Before the newly viewed are listed below: a texture queued before
+            // this was listed (or set to be) before it was queued (`add_slot`),
+            // so the look finds it in `VIEWED`.
+            let given_up = std::mem::take(&mut *UNTRIED.lock().unwrap_or_else(|e| e.into_inner()));
+            unqueued(&given_up);
+        } else {
+            UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
     // mac: its parts' times and counts, for the upload split's line (`super::upload_stats`).
     let scanned = std::time::Instant::now();
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
+        if queue_once {
+            list_new_viewed(&mut viewed);
+        }
         if viewed.is_empty() {
             return Vec::new();
         }
@@ -1135,6 +1200,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         sum: AtomicU64::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
+        queued_untried: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
@@ -1414,6 +1480,87 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     if nz == 0 { 1 } else { h | 4 }
 }
 
+/// [`hash_bytes`]' four lanes over whole 32-byte blocks.
+#[derive(Clone, Copy)]
+struct HashLanes {
+    h: [u64; 4],
+    nz: u64,
+}
+
+impl HashLanes {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    const NEW: Self =
+        Self { h: [0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c, 0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95], nz: 0 };
+
+    #[inline]
+    fn block(&mut self, w: [u64; 4]) {
+        self.nz |= w[0] | w[1] | w[2] | w[3];
+        for (h, w) in self.h.iter_mut().zip(w) {
+            *h = (*h ^ w).wrapping_mul(Self::PRIME);
+        }
+    }
+
+    /// The lanes as one word, before any bytes past the last whole block.
+    #[inline]
+    fn folded(&self) -> u64 {
+        let [h0, h1, h2, h3] = self.h;
+        ((h0 ^ h1.rotate_left(17)).wrapping_mul(Self::PRIME) ^ h2.rotate_left(31)).wrapping_mul(Self::PRIME) ^ h3.rotate_left(47)
+    }
+}
+
+#[inline]
+fn hash_words(b: &[u8; 32]) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+/// mac (from macbox-gdk 960466e; `VICTORY_METAL_HASH_ONE_PASS=1`, off by
+/// default, `super::streaming`): [`hash_bytes`] of a subresource's bytes
+/// `sub`, and in the same pass over them [`hash_bytes`] of each of `pages`
+/// (a page's index and its bytes' range in `sub`; ascending, apart, each
+/// range a multiple of 32 bytes from `sub`'s start), added to `out` with the
+/// index. The same values as a call per range gives, without reading the
+/// subresource twice; ranges that do not fit the blocks are hashed apart.
+fn hash_sub_and_pages(sub: &[u8], pages: &[(usize, usize, usize)], out: &mut Vec<(usize, u64)>) -> u64 {
+    let fits = pages.iter().all(|&(_, lo, hi)| lo % 32 == 0 && hi % 32 == 0 && lo <= hi && hi <= sub.len())
+        && pages.windows(2).all(|w| w[0].2 <= w[1].1);
+    if !fits {
+        let whole = hash_bytes(sub);
+        out.extend(pages.iter().map(|&(index, lo, hi)| (index, if whole == 1 { 1 } else { hash_bytes(&sub[lo..hi]) })));
+        return whole;
+    }
+    let mut whole = HashLanes::NEW;
+    let mut at = 0;
+    for &(index, lo, hi) in pages {
+        for b in sub[at..lo].as_chunks::<32>().0 {
+            whole.block(hash_words(b));
+        }
+        let mut page = HashLanes::NEW;
+        for b in sub[lo..hi].as_chunks::<32>().0 {
+            let w = hash_words(b);
+            whole.block(w);
+            page.block(w);
+        }
+        out.push((index, if page.nz == 0 { 1 } else { page.folded() | 4 }));
+        at = hi;
+    }
+    let (blocks, rest) = sub[at..].as_chunks::<32>();
+    for b in blocks {
+        whole.block(hash_words(b));
+    }
+    let (mut h, mut nz) = (whole.folded(), whole.nz);
+    let (words, bytes) = rest.as_chunks::<8>();
+    for &c in words {
+        let w = u64::from_le_bytes(c);
+        nz |= w;
+        h = (h ^ w).wrapping_mul(HashLanes::PRIME);
+    }
+    for &b in bytes {
+        nz |= u64::from(b);
+        h = (h ^ u64::from(b)).wrapping_mul(HashLanes::PRIME);
+    }
+    if nz == 0 { 1 } else { h | 4 }
+}
+
 fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool {
     if a0 >= b0 {
         return true;
@@ -1666,13 +1813,16 @@ impl MetalTexture {
             && slices == full_slices
             && swizzle == 0
         {
+            super::streaming::tick(super::streaming::C::ViewWhole);
             return Some(Object { handle: self.handle, resource_id: self.resource_id });
         }
         if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            super::streaming::tick(super::streaming::C::ViewKept);
             return Some(*v);
         }
         let mut views = self.views.write().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = views.get(&key) {
+            super::streaming::tick(super::streaming::C::ViewKept);
             return Some(*v);
         }
         // Promoted meanwhile: no view of it is made after its views were
@@ -1686,6 +1836,7 @@ impl MetalTexture {
         }
         let v = super::metal()?.texture_view(view_args(self.handle, key))?;
         views.insert(key, v);
+        super::streaming::tick(super::streaming::C::ViewMade);
         Some(v)
     }
 
@@ -1757,6 +1908,7 @@ impl MetalTexture {
                         sum: AtomicU64::new(0),
                         uploading: AtomicBool::new(false),
                         listed: AtomicBool::new(false),
+                        queued_untried: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
@@ -2229,6 +2381,12 @@ impl MetalTexture {
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            // mac (`VICTORY_METAL_HASH_ONE_PASS=1`): a first upload's page hashes
+            // (subresource, page, hash), taken while the subresource is hashed.
+            let one_pass = super::streaming::on(super::streaming::Switch::HashOnePass);
+            let mut first_page_hashes: Vec<(usize, usize, u64)> = Vec::new();
+            let mut sub_pages: Vec<(usize, usize, usize)> = Vec::new();
+            let mut sub_hashes: Vec<(usize, u64)> = Vec::new();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -2281,14 +2439,49 @@ impl MetalTexture {
                     }
                 }
                 let (a, b) = span(sub);
-                let hash = hash_bytes(&tiled[a..b]);
+                // The subresources uploaded for the first time, ascending as planned.
+                let first_sub = is_tracked && first_upload_subs.binary_search(&sub).is_ok();
+                if first_sub {
+                    super::streaming::add(super::streaming::C::FirstSubs, 1);
+                    super::streaming::add(super::streaming::C::FirstBytes, (b - a) as u64);
+                }
+                let hash = if first_sub && one_pass {
+                    // Its pages wholly inside it, as the pass after the uploads takes them.
+                    sub_pages.clear();
+                    sub_hashes.clear();
+                    for p in (memory + a) / page..(memory + b).div_ceil(page) {
+                        if p >= first_page && p - first_page < num_pages {
+                            let pi = p - first_page;
+                            let (olo, ohi) = page_range(pi);
+                            if olo >= a && ohi <= b {
+                                if st.unmapped.contains(&p) {
+                                    sub_hashes.push((pi, 1));
+                                } else {
+                                    sub_pages.push((pi, olo - a, ohi - a));
+                                }
+                            }
+                        }
+                    }
+                    super::streaming::add(super::streaming::C::PagesOnePass, sub_pages.len() as u64);
+                    hash_sub_and_pages(&tiled[a..b], &sub_pages, &mut sub_hashes)
+                } else {
+                    hash_bytes(&tiled[a..b])
+                };
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
                 if !tried && hash == 1 {
                     // Fresh Metal private textures already contain zeros.
                     st.hashes[sub] = 1;
+                    if first_sub && one_pass {
+                        for &(pi, h) in &sub_hashes {
+                            st.page_hashes[pi] = h;
+                        }
+                    }
                     continue;
+                }
+                if first_sub && one_pass {
+                    first_page_hashes.extend(sub_hashes.iter().map(|&(pi, h)| (sub, pi, h)));
                 }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
@@ -2300,7 +2493,16 @@ impl MetalTexture {
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
                 let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
                     // Split large 2D frames (e.g. 1920x1088 video textures) across rayon workers.
-                    let band_rows = (info.height.div_ceil(4) + 1) & !1;
+                    // mac (`VICTORY_METAL_DETILE_MACRO=1`): each band begins on a micro tile
+                    // (16 rows at most), so that it is detiled block by block (64 KiB blocks
+                    // only: smaller ones are walked, and split, as without the switch).
+                    let band_rows = if layout.alignment >= victory_formats::texture::MACROTILE_BLOCK_LEAST
+                        && super::streaming::on(super::streaming::Switch::DetileMacro)
+                    {
+                        info.height.div_ceil(4).next_multiple_of(16)
+                    } else {
+                        (info.height.div_ceil(4) + 1) & !1
+                    };
                     let chunk_bytes = band_rows as usize * row as usize;
                     linear
                         .par_chunks_mut(chunk_bytes)
@@ -2335,9 +2537,18 @@ impl MetalTexture {
                 st.hashes[sub] = hash;
                 uploaded_any = true;
             }
-            if is_tracked {
+            if is_tracked && one_pass {
+                // mac: the page hashes taken with their subresources' (above), but
+                // for the subresources that were not detiled or staged.
+                for (sub, pi, h) in first_page_hashes {
+                    if !failed_subs.contains(&sub) {
+                        st.page_hashes[pi] = h;
+                    }
+                }
+            } else if is_tracked {
                 // Record page hashes for newly uploaded full subresources (only pages
                 // wholly contained inside that subresource's span).
+                let (mut again, mut again_bytes) = (0u64, 0u64);
                 for sub in first_upload_subs {
                     if failed_subs.contains(&sub) {
                         continue;
@@ -2353,12 +2564,18 @@ impl MetalTexture {
                                 st.page_hashes[pi] = if st.unmapped.contains(&p) {
                                     1
                                 } else {
+                                    again += 1;
+                                    again_bytes += (ohi - olo) as u64;
                                     hash_bytes(&tiled[olo..ohi])
                                 };
                             }
                         }
                     }
                 }
+                super::streaming::add(super::streaming::C::PagesAgain, again);
+                super::streaming::add(super::streaming::C::PagesAgainBytes, again_bytes);
+            }
+            if is_tracked {
                 // Commit changed page hashes unless an overlapping subresource failed.
                 for &(pi, olo, ohi, h) in &changed_pages {
                     let failed = failed_subs.iter().any(|&sub| {
@@ -2399,6 +2616,129 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
+    }
+
+    /// mac (`VICTORY_METAL_HASH_ONE_PASS=1`, from macbox-gdk 960466e): one
+    /// pass gives a subresource's hash and its pages' as a call each gives
+    /// them: pages of data and of zeros, a start and an end that are no
+    /// pages, a tail that is no block, nothing but zeros, and ranges that do
+    /// not fit the blocks.
+    #[test]
+    fn one_pass_hashes_a_subresource_and_its_pages_as_a_call_each_does() {
+        let page = crate::watch::PAGE;
+        let noise = |i: usize| ((i.wrapping_mul(2_654_435_761) >> 11) ^ i) as u8 | 1;
+        for (head, pages, tail) in [(64, 3, 77), (0, 2, 0), (32, 1, 8), (256, 4, 31), (0, 0, 500), (96, 0, 0)] {
+            let mut sub: Vec<u8> = (0..head + pages * page + tail).map(noise).collect();
+            // Its second page all zeros.
+            if pages >= 2 {
+                sub[head + page..head + 2 * page].fill(0);
+            }
+            let ranges: Vec<(usize, usize, usize)> = (0..pages).map(|k| (10 + k, head + k * page, head + (k + 1) * page)).collect();
+            let mut out = vec![(99, 7)];
+            assert_eq!(hash_sub_and_pages(&sub, &ranges, &mut out), hash_bytes(&sub), "{head}+{pages} pages+{tail}");
+            let apart: Vec<(usize, u64)> =
+                std::iter::once((99, 7)).chain(ranges.iter().map(|&(index, lo, hi)| (index, hash_bytes(&sub[lo..hi])))).collect();
+            assert_eq!(out, apart, "{head}+{pages} pages+{tail}: added to what was there");
+            if pages >= 2 {
+                assert_eq!(out[2], (11, 1), "a page of zeros");
+            }
+            // Every other page only: what lies between is hashed with the rest.
+            let some: Vec<(usize, usize, usize)> = ranges.iter().copied().step_by(2).collect();
+            let mut out = Vec::new();
+            assert_eq!(hash_sub_and_pages(&sub, &some, &mut out), hash_bytes(&sub));
+            assert!(out.iter().zip(&some).all(|(&(i, h), &(index, lo, hi))| i == index && h == hash_bytes(&sub[lo..hi])));
+        }
+        let zeros = vec![0u8; 2 * page + 128];
+        let mut out = Vec::new();
+        assert_eq!(hash_sub_and_pages(&zeros, &[(0, 64, 64 + page)], &mut out), 1);
+        assert_eq!(out, [(0, 1)]);
+        // Ranges that are no whole blocks from the start, or out of order: hashed apart.
+        let sub: Vec<u8> = (0..3 * page).map(noise).collect();
+        for ranges in [vec![(0, 13, 13 + page)], vec![(1, page, 2 * page), (0, 0, page)], vec![(0, 0, page), (1, page - 32, 2 * page)]] {
+            let mut out = Vec::new();
+            assert_eq!(hash_sub_and_pages(&sub, &ranges, &mut out), hash_bytes(&sub));
+            let apart: Vec<(usize, u64)> = ranges.iter().map(|&(index, lo, hi)| (index, hash_bytes(&sub[lo..hi]))).collect();
+            assert_eq!(out, apart);
+        }
+    }
+
+    /// A texture of the tests' own, with no Metal object behind it.
+    fn bare_texture() -> Arc<MetalTexture> {
+        Arc::new(MetalTexture {
+            handle: 0,
+            resource_id: 0,
+            format: mtl::R32_UINT,
+            console_format: 0,
+            kind: kind::TWO,
+            width: 4,
+            height: 4,
+            depth_or_layers: 1,
+            mips: 1,
+            samples: 1,
+            target: false,
+            gpu_written: AtomicBool::new(false),
+            usage: 1,
+            memory: 0x1234_0000,
+            layout: None,
+            spans: Vec::new(),
+            state: Mutex::new(RefreshState::default()),
+            checked: AtomicU64::new(u64::MAX),
+            sum: AtomicU64::new(0),
+            uploading: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
+            queued_untried: AtomicBool::new(false),
+            live_slots: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
+            est_bytes: 0,
+            tracked: Mutex::new(None),
+            tracked_state: AtomicU8::new(2),
+            tracked_bit: AtomicU32::new(u32::MAX),
+            tried: AtomicBool::new(false),
+            min_viewed_mip: AtomicU8::new(u8::MAX),
+            needs_mip_upload: AtomicBool::new(false),
+            views: RwLock::new(HashMap::new()),
+            drop: 0,
+            twin: OnceLock::new(),
+            written: AtomicU64::new(u64::MAX),
+            depth_use: AtomicU64::new(0),
+            census: AtomicU8::new(0),
+            lazy: None,
+            successor: OnceLock::new(),
+        })
+    }
+
+    /// mac (`VICTORY_METAL_UPLOAD_QUEUE=1`, from macbox-gdk 960466e): a texture
+    /// its slots ask a first upload for is queued once until the queue is
+    /// taken, and one viewed for the first time waits for the next look
+    /// instead of taking the viewed list's lock.
+    #[test]
+    fn with_the_upload_queue_a_texture_is_queued_once_and_listed_at_the_look() {
+        use crate::metal::streaming::{Switch, test_set};
+        let _on = test_set(Switch::UploadQueue, true);
+        let t = bare_texture();
+        let of_mine = |list: &[Arc<MetalTexture>]| list.iter().filter(|x| Arc::ptr_eq(x, &t)).count();
+        add_slot(&t);
+        add_slot(&t);
+        add_slot(&t);
+        assert_eq!(t.live_slots.load(Ordering::Relaxed), 3);
+        assert!(t.queued_untried.load(Ordering::Acquire) && t.listed.load(Ordering::Acquire));
+        // Tests beside this one may take the queue: never more than one of it there.
+        assert!(of_mine(&UNTRIED.lock().unwrap_or_else(|e| e.into_inner())) <= 1, "queued once for three slots");
+        assert_eq!(of_mine(&NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner())), 1, "to be listed once");
+        assert_eq!(of_mine(&VIEWED.read().unwrap_or_else(|e| e.into_inner())), 0, "not listed at the slot");
+        // The queue is taken: the next slot queues it again.
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, &t));
+        unqueued(std::slice::from_ref(&t));
+        assert!(!t.queued_untried.load(Ordering::Acquire));
+        add_slot(&t);
+        assert!(t.queued_untried.load(Ordering::Acquire));
+        assert_eq!(of_mine(&NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner())), 1, "listed already: not again");
+        // The look lists it (into a list of the test's own).
+        let mut viewed = Vec::new();
+        list_new_viewed(&mut viewed);
+        assert_eq!(of_mine(&viewed), 1);
+        assert_eq!(of_mine(&NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner())), 0);
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, &t));
     }
 
     #[test]

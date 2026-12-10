@@ -4,6 +4,13 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Native Metal: the CPU side of streaming, five switches off by default (10 December 2026)
+
+- **Why:** in a 27-minute run of 10 December (M1 Max, fast driving) 17 to 25 textures a frame were uploaded for the first time; the uploads took 11 to 16 ms a frame on the submitting thread (detiling 6 to 8 ms of it) and the heap sync about 8 ms, so the CPU side of a frame was 4 to 8 ms longer than the GPU's.
+- **New switches, off by default, not measured in the game yet:** `VICTORY_METAL_STREAM_FAST=1` turns on five parts taken from the macbox-gdk fork (f69e6ff, 960466e, 84d59a6), each with a variable of its own that wins (`=1`, `=0`): `VICTORY_METAL_WRAP_DIR` (wraps found through a page directory), `VICTORY_METAL_WRAP_CACHE` (a larger cache of wraps, kept between heap syncs), `VICTORY_METAL_UPLOAD_QUEUE` (first uploads queued once, newly viewed textures listed at the frame's look), `VICTORY_METAL_HASH_ONE_PASS` (a first upload hashed once, its pages with it) and `VICTORY_METAL_DETILE_MACRO` (micro tiles detiled block by block, in 64 KiB blocks). `docs/macos.md`, "Optional switches", says what each does and what of those commits was not taken.
+- **New frame line, always written:** `metal streaming split (per frame)` counts what the parts touch: wrap lookups, texture views, the upload queue, first uploads' hashing, block-by-block detiles. Compare `upload_ms`, `heap_sync` and the two split lines above it with and without the switches.
+- **Checked:** the page directory finds what the tree finds, one pass hashes what a call each hashes, and the block walk writes the bytes the row walk writes (tests); the Metal tests give the same results with every part on (84 of 84). The detiler alone, x86-64 under Rosetta: 8 to 26% faster in 64 KiB blocks; BC7 in 4 KiB blocks was 8% slower, so smaller blocks are walked by rows as before.
+
 ## Native Metal: render targets that the GPU can compress, off by default (8 December 2026)
 
 - **New switch, off by default:** `VICTORY_METAL_RT_LAZY_USAGE=1` makes single-sample colour render targets without shader write and pixel format views, which Apple GPUs need to compress them losslessly. The first use that needs a flag promotes the texture: the texels are copied into one made with both flags, its views and handles are taken over, and its heap slots are rewritten (`docs/macos.md`, "Render targets made without shader write"). `VICTORY_METAL_GPU_TIMES=1` logs the promotions. Not yet measured at T0.

@@ -18,6 +18,7 @@ pub(crate) mod clear_stats;
 pub(crate) mod queue_stats;
 pub(crate) mod rt_usage;
 pub(crate) mod stream;
+pub(crate) mod streaming;
 pub(crate) mod texture;
 pub(crate) mod upload_stats;
 #[cfg(test)]
@@ -122,6 +123,7 @@ fn make() -> Result<Metal, String> {
     crate::alpha_light::announce();
     crate::exposure_rate::announce();
     crate::texback::announce();
+    streaming::init();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -503,6 +505,7 @@ impl Metal {
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             upload_stats::log(frames);
+            streaming::log(frames);
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
             }

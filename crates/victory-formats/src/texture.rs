@@ -52,10 +52,44 @@ pub fn take_microtile_count() -> u64 {
     MICROTILE_COUNT.swap(0, Relaxed)
 }
 
+/// mac (from macbox-gdk 84d59a6; the Metal path's
+/// `VICTORY_METAL_DETILE_MACRO=1`): whole 256-byte micro tiles are detiled
+/// block by block ([`Layout::detile_macrotiles`]), for whole subresources
+/// and for bands of rows that begin and end on a micro tile, in layouts of
+/// 64 KiB blocks ([`MACROTILE_BLOCK_LEAST`]). Off unless turned on.
+static MACROTILES: AtomicBool = AtomicBool::new(false);
+/// Subresources and bands detiled that way since [`take_macrotile_count`]
+/// last asked.
+static MACROTILE_COUNT: AtomicU64 = AtomicU64::new(0);
+/// The smallest block (bytes, [`Layout::alignment`]) whose micro tiles are
+/// detiled block by block: smaller ones are walked as without the switch.
+pub const MACROTILE_BLOCK_LEAST: u64 = 1 << 16;
+
+/// Detile whole micro tiles block by block where the rows asked for are made
+/// of them (`on`), or as before.
+pub fn set_macrotiles(on: bool) {
+    MACROTILES.store(on, Relaxed);
+}
+
+/// Subresources and bands detiled block by block since the last call.
+pub fn take_macrotile_count() -> u64 {
+    MACROTILE_COUNT.swap(0, Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: this thread's detiles with whole micro tiles or without.
     static TEST_MICROTILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: this thread's detiles block by block or not.
+    static TEST_MACROTILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn macrotiles() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MACROTILES.get() {
+        return on;
+    }
+    MACROTILES.load(Relaxed)
 }
 
 fn microtiles() -> bool {
@@ -987,6 +1021,14 @@ impl Layout {
             }
             return Ok(());
         }
+        // mac (`set_macrotiles`): rows made of whole micro tiles, block by block.
+        if macrotiles()
+            && let Buffers::Detile { tiled, linear } = &mut copy
+            && self.detile_macrotiles(tiled, linear, m, first, row_pitch, row_range.clone(), y_base)
+        {
+            MACROTILE_COUNT.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         // mac (`set_microtiles`): a whole subresource of whole micro tiles.
         if microtiles()
             && row_range == (0..m.height)
@@ -1074,6 +1116,107 @@ impl Layout {
                     let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
                     for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
                         *chunk = tile[order[dy * (row_bytes / CHUNK) + dx] as usize];
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// From macbox-gdk 84d59a6 (`set_macrotiles`): as
+    /// [`Layout::detile_microtiles`], for rows `rows` of the mip (written
+    /// from row `y_base` of `dst` on), and block by block: every micro tile
+    /// of one block of the layout (64 KiB of tiled memory) is
+    /// copied before the next block is begun, where the row walk and
+    /// [`Layout::detile_microtiles`] cross every block of a row of blocks
+    /// once per row of micro tiles. Each micro tile's address is computed
+    /// as there; only the order differs. False, nothing written, for rows
+    /// that are not whole micro tiles.
+    #[allow(clippy::too_many_arguments)]
+    fn detile_macrotiles(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+        rows: std::ops::Range<u32>,
+        y_base: u32,
+    ) -> bool {
+        // Blocks of 64 KiB and more only: a 4 KiB block is in the cache whatever
+        // the order, and the row walk was the faster there (BC7, x86-64 under
+        // Rosetta: 8% more bytes a second than block by block).
+        if self.alignment < MACROTILE_BLOCK_LEAST || self.thick || m.depth != 1 || m.tail.is_some() {
+            return false;
+        }
+        match (self.desc.swizzle.display(), self.desc.element_bytes) {
+            (false, 1) => self.macro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (true, 1) => self.macro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch, rows, y_base),
+            (false, 2) => self.macro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (true, 2) => self.macro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (false, 4) => self.macro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (true, 4) => self.macro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (false, 8) => self.macro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (true, 8) => self.macro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (false, 16) => self.macro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch, rows, y_base),
+            (true, 16) => self.macro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch, rows, y_base),
+            _ => false,
+        }
+    }
+
+    /// [`Layout::detile_macrotiles`] for micro tiles of `ROWS` rows whose
+    /// rows are made of `CHUNK`-byte runs (`KIND` and `ELEMENT_LOG2` as in
+    /// [`MICRO`]).
+    #[allow(clippy::too_many_arguments)]
+    fn macro_rows<const KIND: usize, const ELEMENT_LOG2: usize, const ROWS: usize, const CHUNK: usize>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+        rows: std::ops::Range<u32>,
+        y_base: u32,
+    ) -> bool {
+        let row_bytes = 256 / ROWS;
+        let width = row_bytes >> ELEMENT_LOG2;
+        let (block_width, block_height) = (self.block[0] as usize, self.block[1] as usize);
+        let (first_row, end_row, y_base) = (rows.start as usize, rows.end as usize, y_base as usize);
+        // Ours: a block is whole micro tiles, and so are the rows asked for.
+        if !block_width.is_power_of_two()
+            || !block_width.is_multiple_of(width)
+            || !block_height.is_multiple_of(ROWS)
+            || !(m.width as usize).is_multiple_of(width)
+            || !first_row.is_multiple_of(ROWS)
+            || !end_row.is_multiple_of(ROWS)
+            || first_row < y_base
+        {
+            return false;
+        }
+        let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
+        let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
+        let shift = self.alignment.trailing_zeros();
+        let columns = &self.pattern[0];
+        let mip_width = m.width as usize;
+        for block_row in first_row / block_height..end_row.div_ceil(block_height) {
+            let (y0, y1) = ((block_row * block_height).max(first_row), ((block_row + 1) * block_height).min(end_row));
+            for block_x in (0..mip_width).step_by(block_width) {
+                let x1 = (block_x + block_width).min(mip_width);
+                let block = (block_x >> block_width.trailing_zeros()) << shift;
+                for y in (y0..y1).step_by(ROWS) {
+                    let row = base + self.row(m, y as u32, 0) as usize + block;
+                    let dst_row = (y - y_base) * pitch;
+                    for x in (block_x..x1).step_by(width) {
+                        let at = row + columns[x & (block_width - 1)] as usize;
+                        let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
+                        let left = (x << ELEMENT_LOG2) + dst_row;
+                        for dy in 0..ROWS {
+                            let first = left + dy * pitch;
+                            let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
+                            for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
+                                *chunk = tile[order[dy * (row_bytes / CHUNK) + dx] as usize];
+                            }
+                        }
                     }
                 }
             }
@@ -2571,6 +2714,165 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// mac (`set_macrotiles`, from macbox-gdk 84d59a6): block by block, whole
+    /// micro tiles detile every subresource and every band of rows as the row
+    /// walk does, byte for byte, in every thin mode, element size, mip (tail
+    /// ones walked) and array slice, into a band's own rows and in place; and
+    /// they take the rows made of whole micro tiles.
+    #[test]
+    fn micro_tiles_block_by_block_detile_as_the_row_walk_does() {
+        let swizzles = [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        // Each way of detiling with the block walk on and off, micro tiles off.
+        fn both(run: impl Fn() -> Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+            TEST_MICROTILES.set(Some(false));
+            TEST_MACROTILES.set(Some(false));
+            let walked = run();
+            TEST_MACROTILES.set(Some(true));
+            let blocks = run();
+            TEST_MACROTILES.set(None);
+            TEST_MICROTILES.set(None);
+            (walked, blocks)
+        }
+        let _ = take_macrotile_count();
+        for (width, height) in [(128, 96), (64, 64), (73, 39), (512, 32), (320, 256)] {
+            for swizzle in swizzles {
+                for n in [1, 2, 4, 8, 16] {
+                    let l = Layout::new(&Desc { depth: 2, ..desc(width, height, 7, n, swizzle) }).unwrap();
+                    let tiled: Vec<u8> =
+                        (0..l.size as usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+                    let n = n as usize;
+                    let mut whole = 0;
+                    for slice in 0..2 {
+                        for mip in 0..l.mips.len() as u32 {
+                            let m = &l.mips[mip as usize];
+                            let pitch = m.width as usize * n + 3;
+                            let len = pitch * m.height as usize;
+                            let what = format!("{width}x{height} {swizzle:?} {n} B mip {mip} slice {slice}");
+                            let (walked, blocks) = both(|| {
+                                let mut linear = vec![0xa5u8; len];
+                                l.detile(&tiled, mip, slice, &mut linear, pitch, len).unwrap();
+                                linear
+                            });
+                            assert!(walked == blocks, "{what}");
+                            let h = m.height;
+                            for (a, b) in [(0, h / 2), (h / 2, h), (16, 48), (4, 12), (3, 9), (32, h)] {
+                                let rows = a.min(h)..b.min(h);
+                                if rows.is_empty() {
+                                    continue;
+                                }
+                                let (walked, blocks) = both(|| {
+                                    let mut band = vec![0xa5u8; rows.len() * pitch];
+                                    l.detile_rows_band(&tiled, mip, slice, &mut band, pitch, rows.clone()).unwrap();
+                                    band
+                                });
+                                assert!(walked == blocks, "{what} band {rows:?}");
+                                let (walked, blocks) = both(|| {
+                                    let mut linear = vec![0xa5u8; len];
+                                    l.detile_rows(&tiled, mip, slice, &mut linear, pitch, len, rows.clone()).unwrap();
+                                    linear
+                                });
+                                assert!(walked == blocks, "{what} rows {rows:?} in place");
+                                // A band reads the tiled bytes of its own rows only (an upload of
+                                // changed rows has read no others): rows of an image tiled with
+                                // every other row changed come out as the image's.
+                                let image: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(40_503) >> 7) as u8).collect();
+                                let mut other = image.clone();
+                                for y in (0..h).filter(|y| !rows.contains(y)) {
+                                    let at = y as usize * pitch;
+                                    other[at..at + m.width as usize * n].iter_mut().for_each(|b| *b = !*b);
+                                }
+                                let mut retiled = vec![0u8; l.size as usize];
+                                l.tile(&mut retiled, mip, slice, &other, pitch, len).unwrap();
+                                TEST_MACROTILES.set(Some(true));
+                                let mut band = vec![0xa5u8; rows.len() * pitch];
+                                l.detile_rows_band(&retiled, mip, slice, &mut band, pitch, rows.clone()).unwrap();
+                                TEST_MACROTILES.set(None);
+                                for y in rows.clone() {
+                                    let (to, from) = ((y - rows.start) as usize * pitch, y as usize * pitch);
+                                    let bytes = m.width as usize * n;
+                                    assert!(band[to..to + bytes] == image[from..from + bytes], "{what} band {rows:?} row {y}");
+                                }
+                            }
+                            let mut scratch = vec![0u8; len];
+                            whole += usize::from(l.detile_macrotiles(&tiled, &mut scratch, m, slice, pitch, 0..h, 0));
+                            let odd = l.detile_macrotiles(&tiled, &mut scratch, m, slice, pitch, 1..h, 0);
+                            assert!(!odd, "{what}: rows from an odd one are not whole micro tiles");
+                        }
+                    }
+                    if l.alignment < MACROTILE_BLOCK_LEAST {
+                        assert_eq!(whole, 0, "{width}x{height} {swizzle:?} {n} B: smaller blocks are walked as before");
+                    } else if width % 16 == 0 && height % 16 == 0 && l.mips[0].tail.is_none() {
+                        assert!(whole >= 2, "{width}x{height} {swizzle:?} {n} B: mip 0 of each slice block by block");
+                    }
+                }
+            }
+        }
+        assert!(take_macrotile_count() > 0, "the walk took the block walk for some rows");
+    }
+
+    /// The row walk, whole micro tiles row by row (`set_microtiles`) and block
+    /// by block (`set_macrotiles`) on the world's usual textures, whole and
+    /// in four bands as the Metal path splits a large one:
+    /// `cargo test --release -p victory-formats micro_tiles_block_by_block_throughput -- --ignored --nocapture`
+    /// (under Wine, as the game runs: `tools/macos/test-wine.sh` with the same arguments).
+    #[test]
+    #[ignore = "benchmark"]
+    fn micro_tiles_block_by_block_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for (name, side, n, swizzle) in [
+            ("4096x4096 BC7, 64 KiB S", 1024u32, 16u32, Swizzle::SW_64KB_S),
+            ("2048x2048 BC7, 64 KiB S", 512, 16, Swizzle::SW_64KB_S),
+            ("2048x2048 BC1, 64 KiB S", 512, 8, Swizzle::SW_64KB_S),
+            ("1024x1024 BC7, 64 KiB D", 256, 16, Swizzle::SW_64KB_D),
+            ("1024x1024 BC7, 4 KiB S", 256, 16, Swizzle::SW_4KB_S),
+            ("1024x1024 RGBA8, 64 KiB S", 1024, 4, Swizzle::SW_64KB_S),
+        ] {
+            let l = Layout::new(&desc(side, side, 1, n, swizzle)).unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            let pitch = (side * n) as usize;
+            let mut linear = vec![0u8; pitch * side as usize];
+            let band = (side.div_ceil(4)).next_multiple_of(16);
+            let mut time = |micro: bool, blocks: bool, bands: bool| {
+                TEST_MICROTILES.set(Some(micro));
+                TEST_MACROTILES.set(Some(blocks));
+                let iters = ((256u64 << 20) / linear.len() as u64).clamp(4, 400) as u32;
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        if bands {
+                            for (k, rows) in linear.chunks_mut(band as usize * pitch).enumerate() {
+                                let first = k as u32 * band;
+                                l.detile_rows_band(black_box(&tiled), 0, 0, rows, pitch, first..(first + band).min(side)).unwrap();
+                            }
+                        } else {
+                            l.detile(black_box(&tiled), 0, 0, &mut linear, pitch, pitch * side as usize).unwrap();
+                        }
+                        black_box(&mut linear);
+                    }
+                    best = best.min(t0.elapsed().as_secs_f64() / f64::from(iters));
+                }
+                TEST_MICROTILES.set(None);
+                TEST_MACROTILES.set(None);
+                linear.len() as f64 / best / 1e9
+            };
+            let (rows, micro, blocks) = (time(false, false, false), time(true, false, false), time(false, true, false));
+            let (band_rows, band_blocks) = (time(false, false, true), time(false, true, true));
+            println!(
+                "{name}: whole {rows:.2} GB/s by rows, {micro:.2} by micro tiles, {blocks:.2} block by block; in four bands \
+                 {band_rows:.2} by rows, {band_blocks:.2} block by block"
+            );
         }
     }
 }
