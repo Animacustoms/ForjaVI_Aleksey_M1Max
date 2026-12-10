@@ -157,6 +157,16 @@ static int msc_flags_set(uint64_t *mask)
     return set;
 }
 static int msc_flags_custom(void) { return fast_ir() || msc_flags_set(NULL); }
+// VICTORY_MSC_STAGE_FLAGS=1 (off by default until it is measured; from the macbox-gdk fork: 4f37e27, 69f8ec3,
+// 7bf7c24 and the converter part of a7b3583): the converter is set up for the program's stage, read from its
+// DXIL container (`configure`), not the same for every program. A compute program: no float-to-unorm patch,
+// no payload read workaround, and without the mask's bits that act on positions and screen derivatives
+// (positions inf to NaN 2, LOD bias 8, position invariance 16). A vertex program converted by itself: the
+// same two off, and no LOD bias 8. A pixel program: no payload read workaround, and without 2 and 16. Any
+// program: FP64 emulation only where its feature flags name doubles. Mesh and object programs and the halves
+// of the converter's geometry emulation keep every setting. Its own cache folder (`-s1`) and IR cache keys, so
+// programs converted either way never mix; without it the folder, the keys and the conversions are today's.
+static int msc_stage_flags(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_MSC_STAGE_FLAGS"); on = v && strcmp(v, "1") == 0; } return on; }
 // The converter's compatibility flags (needs gpu_family): bounds check 1, positions inf to NaN 2, minimum LOD
 // clamp 4, LOD bias 8 (below Apple 10), position invariance 16, sample NaN to zero 32 (below Apple 10),
 // D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600. Logged once.
@@ -192,6 +202,7 @@ static void init_cache(void)
     NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s", gpu_family, apple10_flags() ? "-a10" : "",
                      msc_coherent() ? "" : "-c0"];
     if (msc_flags_custom()) tag = [tag stringByAppendingFormat:@"-m%llx", (unsigned long long)msc_compat_flags()];
+    if (msc_stage_flags()) tag = [tag stringByAppendingString:@"-s1"];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
@@ -1956,10 +1967,54 @@ static int load_converter(char *err, size_t errlen)
     return ok;
 }
 
+// Part `name` of a DXBC container (its data and size), or NULL where the container cannot be read or has none.
+static const uint8_t *dxil_part(u64 dxil, u64 len, const char name[4], uint32_t *size)
+{
+    if (!dxil || len < 36) return NULL;
+    const uint8_t *b = (const uint8_t *)(uintptr_t)dxil;
+    if (memcmp(b, "DXBC", 4) != 0) return NULL;
+    uint32_t parts = 0;
+    memcpy(&parts, b + 28, 4);
+    if (parts > 64 || (u64)32 + (u64)parts * 4 > len) return NULL;
+    for (uint32_t i = 0; i < parts; i++) {
+        uint32_t off = 0, n = 0;
+        memcpy(&off, b + 32 + i * 4, 4);
+        if ((u64)off + 8 > len) continue;
+        memcpy(&n, b + off + 4, 4);
+        if ((u64)off + 8 + n > len) continue;
+        if (memcmp(b + off, name, 4) == 0) { *size = n; return b + off + 8; }
+    }
+    return NULL;
+}
+
+// The program kind in a DXIL container's program header (the version word's high half): 0 pixel, 1 vertex,
+// 2 geometry, 5 compute, 13 mesh, 14 amplification; -1 where it cannot be read.
+static int dxil_kind(u64 dxil, u64 len)
+{
+    uint32_t n = 0, version = 0;
+    const uint8_t *p = dxil_part(dxil, len, "DXIL", &n);
+    if (!p || n < 4) return -1;
+    memcpy(&version, p, 4);
+    return (int)(version >> 16);
+}
+
+// Whether a DXIL container's feature flags (`SFI0`, bit 0) name doubles; also where they cannot be read, so
+// that such a program keeps the converter's FP64 emulation.
+static int dxil_has_fp64(u64 dxil, u64 len)
+{
+    uint32_t n = 0;
+    uint64_t features = 0;
+    const uint8_t *p = dxil_part(dxil, len, "SFI0", &n);
+    if (!p || n < 8) return 1;
+    memcpy(&features, p, 8);
+    return (features & 1) != 0;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
-// highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler)
+// highest GPU family supported by the device (up to Apple 10). `plain`: the
+// program is converted by itself (not a half of the geometry emulation).
+static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain)
 {
     int family = gpu_family;
     int yield = (family == 1009 || family == 1010);
@@ -1967,13 +2022,28 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = msc_compat_flags();
+    int fp64 = 1, unorm = 1, payload = 1;
+    // VICTORY_MSC_STAGE_FLAGS=1: by the program's stage (see `msc_stage_flags`).
+    if (msc_stage_flags()) {
+        const int kind = plain ? dxil_kind(dxil, len) : -1;
+        if (kind == 5) { flags &= ~(uint64_t)(2 | 8 | 16); unorm = 0; payload = 0; }
+        else if (kind == 1) { flags &= ~(uint64_t)8; unorm = 0; payload = 0; }
+        else if (kind == 0) { flags &= ~(uint64_t)(2 | 16); payload = 0; }
+        fp64 = dxil_has_fp64(dxil, len);
+        static _Atomic int told;
+        if (!atomic_exchange(&told, 1))
+            fprintf(stderr, "victory_metal: VICTORY_MSC_STAGE_FLAGS=1: the converter is set up by stage (compute and vertex "
+                    "programs without the float-to-unorm patch and the payload read workaround, pixel programs without the "
+                    "latter, FP64 emulation only for programs with doubles; first program: kind %d, flags 0x%llx, fp64 %d)\n",
+                    kind, (unsigned long long)flags, fp64);
+    }
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
     if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, msc_coherent());
-    if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
-    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
-    if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
+    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fp64);
+    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, unorm);
+    if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, payload);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
 }
 
@@ -2029,6 +2099,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
         uint64_t mask = msc_compat_flags();
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
         CC_SHA256_Update(&ctx, &mask, (CC_LONG)sizeof mask);
+    }
+    // VICTORY_MSC_STAGE_FLAGS=1 converts by stage: its keys differ too; without it, nothing is added.
+    if (msc_stage_flags()) {
+        static const char probe[] = "msc stage flags 1";
+        CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
     }
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -2100,7 +2175,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler);
+        configure(compiler, dxil, len, mode == PLAIN);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");

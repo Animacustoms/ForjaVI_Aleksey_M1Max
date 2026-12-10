@@ -365,6 +365,54 @@ mod host_daz_tests {
     }
 }
 
+/// From the macbox-gdk fork (a7b3583, where it is part of its fast math):
+/// whether a minimum, maximum or median that only float arithmetic and float
+/// compares read is the host's own operation, one instruction for a minimum
+/// or maximum, two for one of three and four for a median
+/// (`victory_shader::emit::Options::fast_minmax`). Only with
+/// `VICTORY_FAST_MINMAX=1`, and it acts only with `VICTORY_HOST_DAZ=1`, whose
+/// host reads the denormal such an operation may give as the zero the
+/// console's gives; `VICTORY_FAST_MATH` is not needed. Not exact: the sign
+/// of a zero result, and a median with a NaN among its operands, may differ.
+pub(crate) fn fast_minmax() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fast_minmax_rule(std::env::var("VICTORY_FAST_MINMAX").ok().as_deref());
+        if on && host_daz() {
+            tracing::info!(
+                "VICTORY_FAST_MINMAX=1: a minimum, maximum or median only float arithmetic reads is the host's own operation (not exact: a zero's sign, a median of a NaN)"
+            );
+        } else if on {
+            tracing::warn!(
+                "VICTORY_FAST_MINMAX=1 changes nothing without VICTORY_HOST_DAZ=1 (it rests on the host reading denormals as zeros)"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_FAST_MINMAX`'s rule: on only for `1`.
+fn fast_minmax_rule(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+mod fast_minmax_tests {
+    use super::fast_minmax_rule;
+
+    #[test]
+    fn the_fast_minimum_and_maximum_switch_is_off_unless_it_is_1() {
+        for off in [None, Some(""), Some("0"), Some("yes"), Some("true"), Some("2")] {
+            assert!(!fast_minmax_rule(off), "{off:?}");
+        }
+        assert!(fast_minmax_rule(Some("1")) && fast_minmax_rule(Some(" 1 ")));
+        // Read once; the tests never set it.
+        if std::env::var_os("VICTORY_FAST_MINMAX").is_none() {
+            assert!(!super::fast_minmax());
+        }
+    }
+}
+
 /// From trustno1-coder/VIctory-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254

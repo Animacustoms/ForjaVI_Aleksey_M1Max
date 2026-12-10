@@ -103,6 +103,14 @@ pub(super) struct Known {
     pub from_int: Set<V>,
     /// Values that are no denormal ([`Mac::fast_flush`]; the module notes).
     pub flushed: Set<V>,
+    /// Minimums, maximums and medians made as the host's own
+    /// ([`Mac::fast_minmax`], [`super::float_readers`]): what the exact
+    /// form is made of, by the value written.
+    pub bare: Map<Value, super::float_readers::Bare>,
+    /// And the exact forms' bits made so far, by value and DXIL block.
+    pub exact_at: Map<(Value, usize), V>,
+    /// Who reads each value of the program, made on first use.
+    pub readers: Option<super::float_readers::Readers>,
 }
 
 impl Lower<'_> {
@@ -176,12 +184,16 @@ impl Lower<'_> {
     /// Whether sources 0 and 1 of `inst` are one value: the same operand,
     /// the same modifiers, no DPP or SDWA, with [`Mac::fast_math`].
     pub(super) fn same_sources(&self, inst: &Inst) -> bool {
+        self.x.mac.fast_math && self.one_source(inst)
+    }
+
+    /// [`Lower::same_sources`], whatever [`Mac::fast_math`] says.
+    pub(super) fn one_source(&self, inst: &Inst) -> bool {
         let Fields::Valu(v) = &inst.fields else {
             return false;
         };
         let bit = |m: u8, k: u8| m >> k & 1;
-        self.x.mac.fast_math
-            && self.src0.is_none()
+        self.src0.is_none()
             && v.dpp.is_none()
             && v.sdwa.is_none()
             && v.src.len() >= 2

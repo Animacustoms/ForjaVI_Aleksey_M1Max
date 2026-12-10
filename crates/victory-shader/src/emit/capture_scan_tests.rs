@@ -855,3 +855,118 @@ fn marks_census() {
     }
     println!("programs {}", lines.len());
 }
+
+/// Mac (`Options::fast_minmax`, from macbox-gdk a7b3583) over the recorded
+/// containers, on a host that reads denormals as zeros
+/// (`Options::host_daz`), with and without `Options::fast_math`: which
+/// translations change, the instructions written without and with the
+/// switch (counted by `bitcode::opt::check` before any clean-up pass),
+/// whether a translation is now refused or panics (none should), and
+/// whether the changed module is still in SSA form (the exact form's bits
+/// are made where they are read). One line per changed program to
+/// `CAPTURE_SCAN_OUT`. Usage as [`capture_scan`], with
+/// `capture_scan::minmax_scan`; `CAPTURE_SCAN_EVERY=n` takes every n-th
+/// file, `CAPTURE_SCAN_THREADS` (default 4).
+#[test]
+#[ignore]
+fn minmax_scan() {
+    use super::bitcode::opt::check;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::env::var("CAPTURE_SCAN_OUT").unwrap();
+    let every: usize = std::env::var("CAPTURE_SCAN_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let threads: usize = std::env::var("CAPTURE_SCAN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(4);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    files.sort();
+    let files: Vec<_> = files.into_iter().step_by(every.max(1)).collect();
+    // The instructions `check` counts in a translation before the passes,
+    // and what it says of the module's SSA form.
+    let counted = |bytes: &[u8], options: crate::emit::Options| {
+        check::arm(true);
+        let t = crate::emit::translate_with(bytes, crate::emit::Options { shader_clean: crate::emit::clean::DEAD, ..options });
+        let found = t.ok().and_then(|s| check::take(&s.dxil)).map(|rep| (rep.before.1, rep.ssa_before));
+        check::arm(false);
+        found
+    };
+    let next = AtomicUsize::new(0);
+    let lines = Mutex::new(Vec::<String>::new());
+    let tally = Mutex::new(BTreeMap::<String, [usize; 3]>::new());
+    let add = |key: String, v: [usize; 3]| {
+        let mut t = tally.lock().unwrap();
+        let e = t.entry(key).or_default();
+        for (a, b) in e.iter_mut().zip(v) {
+            *a += b;
+        }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(sc, || {
+                    while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let hash = path.file_stem().unwrap().to_string_lossy().to_string();
+                        let bytes = std::fs::read(path).unwrap();
+                        let run = crate::emit::Options { host_daz: true, ..run_options(&hash) };
+                        for (name, base) in [("host_daz", run), ("host_daz + fast_math", crate::emit::Options { fast_math: true, ..run })] {
+                            let with = crate::emit::Options { fast_minmax: true, ..base };
+                            let r = catch_unwind(AssertUnwindSafe(|| {
+                                let (a, b) = (crate::emit::translate_with(&bytes, base), crate::emit::translate_with(&bytes, with));
+                                let what = compare(&a, &b);
+                                let stage = a.as_ref().ok().map(|s| format!("{:?}", s.stage));
+                                let counts = (what == "changed").then(|| (counted(&bytes, base), counted(&bytes, with)));
+                                (what, stage, counts)
+                            }));
+                            let Ok((what, stage, counts)) = r else {
+                                add(format!("{name}: panicked"), [1, 0, 0]);
+                                lines.lock().unwrap().push(format!("{hash} {name} panicked"));
+                                continue;
+                            };
+                            add(format!("{name}: {what}"), [1, 0, 0]);
+                            let Some((Some((before, _)), Some((after, ssa)))) = counts else {
+                                if what != "same" {
+                                    lines.lock().unwrap().push(format!("{hash} {name} {what}"));
+                                }
+                                continue;
+                            };
+                            let stage = stage.unwrap_or_default();
+                            add(format!("{name}: changed, {stage}"), [1, before, after]);
+                            add(format!("{name}: changed, all"), [1, before, after]);
+                            if after > before {
+                                add(format!("{name}: longer"), [1, before, after]);
+                            }
+                            let flag = match &ssa {
+                                Some(e) => {
+                                    add(format!("{name}: NOT SSA"), [1, 0, 0]);
+                                    format!(" NOT_SSA {e}")
+                                }
+                                None => String::new(),
+                            };
+                            lines.lock().unwrap().push(format!("{hash} {name} {stage} insts {before} {after}{flag}"));
+                        }
+                    }
+                })
+                .unwrap();
+        }
+    });
+    let mut per = std::fs::File::create(&out).unwrap();
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    for l in &lines {
+        writeln!(per, "{l}").unwrap();
+    }
+    println!("containers {}", files.len());
+    for (what, v) in tally.into_inner().unwrap() {
+        if v[1] > 0 {
+            println!("{what}: {} programs, instructions {} -> {} ({:+.2} %)", v[0], v[1], v[2], 100.0 * (v[2] as f64 - v[1] as f64) / v[1] as f64);
+        } else {
+            println!("{what}: {}", v[0]);
+        }
+    }
+}
