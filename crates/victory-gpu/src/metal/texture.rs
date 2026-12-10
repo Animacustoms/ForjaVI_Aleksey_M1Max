@@ -493,6 +493,134 @@ struct DirtyWork {
 const CHECKS_PER_FRAME: usize = 64;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 
+/// What a look at a texture's memory begins with
+/// ([`MetalTexture::look_begin`]): the memory, whether an upload was tried
+/// before, and whether a finer mip waits for its upload.
+#[derive(Clone, Copy)]
+struct Look {
+    memory: usize,
+    len: usize,
+    tried: bool,
+    mip_needed: bool,
+}
+
+/// mac (from macbox-gdk 25076a8, 60c3ac4; `VICTORY_METAL_TAKE_DIRTY_BATCH=1`,
+/// off by default, `super::streaming`): [`MetalTexture::take_dirty`] of the
+/// textures `todo` in frame `frame`, the work in `todo`'s order, with the
+/// dirty pages of the tracked ones taken together
+/// (`crate::watch::Tracked::take_many`): one hold of the guard lock for up to
+/// 1,024 pages, a page several textures hold guarded once, and pages next to
+/// each other in one protection call, where each texture's take holds the
+/// lock and protects its pages on its own (in the world 400-900 textures a
+/// frame, 8-10 microseconds each).
+///
+/// Each texture goes through its own take's steps in their order: the look
+/// begun, its tracker made, nothing for a tracker that is clean, its pages
+/// taken, nothing if none changed, then `uploading` claimed, the pages put
+/// back if another upload of it runs. Only the takes are made in one call.
+///
+/// Taken one by one all the same (counted, `streaming::C::TakeAlone`):
+///
+/// - every texture, where another switch decides something per take
+///   (`crate::watch::take_many_allowed`: `VICTORY_HOT_OPEN`,
+///   `VICTORY_NMT_PAGES`), or the look is of one texture;
+/// - a texture of memory with no write watch (its checksum is taken);
+/// - a texture whose tracker another thread holds now (a copy's source
+///   refreshed while a list records, [`MetalTexture::refresh_now`]): this
+///   thread holds the trackers of the batch until its takes are made, and
+///   never waits for one more with them held, so that two looks cannot wait
+///   for each other. It is taken after the batch.
+fn take_dirty_batch(frame: u64, todo: &[&Arc<MetalTexture>]) -> Vec<DirtyWork> {
+    use super::streaming::{self, C};
+    let alone = |reason: C| -> Vec<DirtyWork> {
+        streaming::add(C::TakeAlone, todo.len() as u64);
+        streaming::add(reason, todo.len() as u64);
+        todo.iter().filter_map(|t| t.take_dirty(frame)).collect()
+    };
+    if !crate::watch::take_many_allowed() {
+        return alone(C::TakeAloneSwitch);
+    }
+    if todo.len() < 2 {
+        return alone(C::TakeAloneOne);
+    }
+    // Each look begun and its tracker made with no texture's lock held.
+    let looks: Vec<Option<(Look, bool)>> = todo
+        .iter()
+        .map(|t| {
+            let look = t.look_begin(frame, false)?;
+            Some((look, t.ensure_tracked()))
+        })
+        .collect();
+    let mut work: Vec<Option<DirtyWork>> = todo.iter().map(|_| None).collect();
+    let mut later: Vec<(usize, C)> = Vec::new();
+    {
+        let mut asked: Vec<(usize, Look, std::sync::MutexGuard<'_, Option<crate::watch::Tracked>>)> = Vec::new();
+        for (at, looked) in looks.iter().enumerate() {
+            let Some((look, tracked)) = *looked else { continue };
+            if !tracked {
+                later.push((at, C::TakeAloneUntracked));
+                continue;
+            }
+            let guard = match todo[at].tracked.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    later.push((at, C::TakeAloneBusy));
+                    continue;
+                }
+            };
+            // As its own take: nothing with no tracker (detached since), or with a clean one.
+            let Some(tracker) = guard.as_ref() else { continue };
+            if look.tried && !look.mip_needed && tracker.clean() {
+                continue;
+            }
+            asked.push((at, look, guard));
+        }
+        let mut reqs: Vec<(&crate::watch::Tracked, usize, usize)> = Vec::with_capacity(asked.len());
+        let mut which: Vec<usize> = Vec::with_capacity(asked.len());
+        for (k, (_, look, guard)) in asked.iter().enumerate() {
+            // (There: seen above under this lock, held since.)
+            if let Some(tracker) = guard.as_ref() {
+                reqs.push((tracker, look.memory, look.memory + look.len));
+                which.push(k);
+            }
+        }
+        if !reqs.is_empty() {
+            let taken = crate::watch::Tracked::take_many(&reqs);
+            streaming::add(C::TakeBatches, 1);
+            streaming::add(C::TakeBatched, reqs.len() as u64);
+            for (k, (copy, zero)) in which.into_iter().zip(taken) {
+                let (at, look, guard) = &asked[k];
+                let t = todo[*at];
+                if look.tried && !look.mip_needed && copy.is_empty() && zero.is_empty() {
+                    continue;
+                }
+                if t.uploading.swap(true, Ordering::Acquire) {
+                    if look.mip_needed {
+                        t.needs_mip_upload.store(true, Ordering::Release);
+                    }
+                    if let Some(tracker) = guard.as_ref() {
+                        tracker.retry(&copy);
+                        tracker.retry(&zero);
+                    }
+                    continue;
+                }
+                work[*at] = Some(DirtyWork { tex: t.clone(), tracked: true, tried: look.tried, copy, zero, sum: 0 });
+            }
+        }
+    }
+    // The rest with no tracker held: a wait for one is a wait for its holder alone.
+    for (at, reason) in later {
+        streaming::add(C::TakeAlone, 1);
+        streaming::add(reason, 1);
+        let Some((look, _)) = &looks[at] else { continue };
+        if let Some((tracked, tried, copy, zero, sum)) = todo[at].take_dirty_looked(look) {
+            work[at] = Some(DirtyWork { tex: todo[at].clone(), tracked, tried, copy, zero, sum });
+        }
+    }
+    work.into_iter().flatten().collect()
+}
+
 /// Records into `stream` the uploads viewed textures need in frame `frame`:
 /// every currently-bound texture never tried, every one the write watch saw
 /// written, and of the rest (untracked memory) the next [`CHECKS_PER_FRAME`]
@@ -520,10 +648,22 @@ fn refresh_untried_taken(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         unqueued(&todo);
     }
     let mut work: Vec<DirtyWork> = Vec::new();
-    for t in todo {
-        if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
-            if let Some(dw) = t.take_dirty(frame) {
-                work.push(dw);
+    if super::streaming::on(super::streaming::Switch::TakeDirtyBatch) {
+        // mac (`VICTORY_METAL_TAKE_DIRTY_BATCH=1`): the same textures, their dirty pages taken together.
+        let picked: Vec<&Arc<MetalTexture>> = todo
+            .iter()
+            .filter(|t| {
+                (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
+                    && !t.gpu_written.load(Ordering::Relaxed)
+            })
+            .collect();
+        work = take_dirty_batch(frame, &picked);
+    } else {
+        for t in todo {
+            if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
+                if let Some(dw) = t.take_dirty(frame) {
+                    work.push(dw);
+                }
             }
         }
     }
@@ -682,6 +822,10 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
     let budget = upload_budget();
     let start = if budget > 0 && !todo.is_empty() { (frame as usize).wrapping_mul(7) % todo.len() } else { 0 };
     let mut spent = 0u64;
+    // mac (`VICTORY_METAL_TAKE_DIRTY_BATCH=1`): the same textures in the same turn, their dirty pages taken together
+    // once all are picked ([`take_dirty_batch`]).
+    let together = super::streaming::on(super::streaming::Switch::TakeDirtyBatch);
+    let mut picked: Vec<&Arc<MetalTexture>> = Vec::new();
     for k in 0..todo.len() {
         let t = &todo[(start + k) % todo.len()];
         if budget > 0 {
@@ -691,9 +835,14 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
             }
             spent += bytes;
         }
-        if let Some(dw) = t.take_dirty(frame) {
+        if together {
+            picked.push(t);
+        } else if let Some(dw) = t.take_dirty(frame) {
             work.push(dw);
         }
+    }
+    if together {
+        work = take_dirty_batch(frame, &picked);
     }
     super::upload_stats::since(Stat::Phase1Ns, taking);
     let first = work.iter().filter(|dw| !dw.tried).count() as u64;
@@ -2083,6 +2232,17 @@ impl MetalTexture {
     }
 
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+        let look = self.look_begin(frame, force_check)?;
+        self.take_dirty_looked(&look)
+    }
+
+    /// The start of a look at the texture's memory in frame `frame`: none
+    /// for a texture the GPU writes, one looked at in this frame already
+    /// (unless `force_check`), or one with nothing to upload. Takes the
+    /// frame's look and the wait of a finer mip
+    /// ([`MetalTexture::take_dirty_looked`] goes on from it; apart for
+    /// [`take_dirty_batch`]).
+    fn look_begin(&self, frame: u64, force_check: bool) -> Option<Look> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
         }
@@ -2102,6 +2262,14 @@ impl MetalTexture {
         if slices.saturating_mul(mips) == 0 {
             return None;
         }
+        Some(Look { memory, len, tried, mip_needed })
+    }
+
+    /// The rest of a look begun ([`MetalTexture::look_begin`]): the dirty
+    /// pages taken (or the checksum of memory with no write watch) and the
+    /// upload claimed.
+    fn take_dirty_looked(&self, look: &Look) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+        let Look { memory, len, tried, mip_needed } = *look;
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
@@ -2739,6 +2907,179 @@ mod tests {
         assert_eq!(of_mine(&viewed), 1);
         assert_eq!(of_mine(&NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner())), 0);
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, &t));
+    }
+
+    /// mac (`VICTORY_METAL_TAKE_DIRTY_BATCH=1`, from macbox-gdk 25076a8,
+    /// 60c3ac4): the textures of a look taken together give the work each
+    /// gives taken on its own, look after look: the first look, nothing while
+    /// nothing is written, the title's writes (into textures that share a
+    /// 64 KiB page with others, and into memory with no write watch), a
+    /// texture whose upload still runs (not taken, its pages put back), a
+    /// tracker another thread holds (taken after the batch), and every
+    /// texture one by one where another switch decides per take.
+    #[test]
+    fn dirty_pages_taken_together_are_what_each_texture_takes_on_its_own() {
+        let name = "dirty_pages_taken_together_are_what_each_texture_takes_on_its_own";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        use crate::metal::streaming::{C, counted};
+        const N: usize = 6;
+        const RGBA8_UNORM: u32 = 28;
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, RGBA8_UNORM, 1)).expect("desc");
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        // A texture every 16 KiB at least: textures of 16 KiB share a 64 KiB page in fours.
+        let step = size.next_multiple_of(0x4000);
+        let page = crate::watch::PAGE;
+        // The group's pool (write-watched, as the title's), its memory with no write watch, and its
+        // textures: `N` in the pool, one more in the other memory.
+        type Group = (usize, usize, Vec<Arc<MetalTexture>>);
+        let group = || -> Group {
+            let pool = crate::watch::tests::pool((N * step).div_ceil(page));
+            let plain_len = size.next_multiple_of(page);
+            // SAFETY: a fresh allocation of ours.
+            let plain = unsafe { VirtualAlloc(std::ptr::null(), plain_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(plain, 0);
+            for (at, len) in [(pool, N * step), (plain, size)] {
+                // SAFETY: inside the allocations above, which nothing guards yet.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) };
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+                }
+            }
+            let mut textures: Vec<Arc<MetalTexture>> =
+                (0..N).map(|i| Arc::new(make(pool + i * step, &desc, 0, None).expect("a texture in the pool"))).collect();
+            textures.push(Arc::new(make(plain, &desc, 0, None).expect("a texture of other memory")));
+            (pool, plain, textures)
+        };
+        // A look's work: which texture, tracked, tried, the runs to copy and of zeros from the
+        // start of the texture's allocation, the checksum.
+        type Taken = (usize, bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64);
+        let described = |work: &[DirtyWork], g: &Group| -> Vec<Taken> {
+            work.iter()
+                .map(|dw| {
+                    let which = g.2.iter().position(|t| Arc::ptr_eq(t, &dw.tex)).expect("one of the group's textures");
+                    let base = if which == N { g.1 } else { g.0 };
+                    let from_base = |runs: &[(usize, usize)]| runs.iter().map(|&(a, b)| (a - base, b - base)).collect::<Vec<_>>();
+                    (which, dw.tracked, dw.tried, from_base(&dw.copy), from_base(&dw.zero), dw.sum)
+                })
+                .collect()
+        };
+        let alone = |g: &Group, frame: u64| -> Vec<DirtyWork> { g.2.iter().filter_map(|t| t.take_dirty(frame)).collect() };
+        let together = |g: &Group, frame: u64| -> Vec<DirtyWork> {
+            let todo: Vec<&Arc<MetalTexture>> = g.2.iter().collect();
+            take_dirty_batch(frame, &todo)
+        };
+        // The uploads made (not submitted): each texture is tried, and may be taken again.
+        let finish = |work: Vec<DirtyWork>| {
+            let mut cmds = Vec::new();
+            let mut batch = StagingBatch::default();
+            for dw in &work {
+                dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
+            }
+            drop(batch.finish());
+        };
+        let write = |g: &Group, which: usize, at: usize, value: u8| {
+            let base = if which == N { g.1 } else { g.0 + which * step };
+            // SAFETY: inside the texture's memory; a guarded page faults, and the handler opens it.
+            unsafe { ((base + at) as *mut u8).write_volatile(value) };
+        };
+        let (a, b) = (group(), group());
+        // Both ways, and the same work asked of both.
+        let both = |frame: u64, what: &str| -> Vec<Taken> {
+            let (wa, wb) = (alone(&a, frame), together(&b, frame));
+            let (da, db) = (described(&wa, &a), described(&wb, &b));
+            assert_eq!(db, da, "{what}: together, and one by one");
+            finish(wa);
+            finish(wb);
+            da
+        };
+
+        let before = (counted(C::TakeBatched), counted(C::TakeBatches), counted(C::TakeAloneUntracked));
+        let first = both(1, "the first look");
+        assert_eq!(first.len(), N + 1, "every texture has its first upload");
+        assert!(first[..N].iter().all(|w| w.1 && !w.2 && !w.3.is_empty()), "the pool's textures are tracked: {first:?}");
+        assert!(!first[N].1 && first[N].5 != 0, "the other memory has no write watch: its checksum");
+        assert!(counted(C::TakeBatched) >= before.0 + N as u64 && counted(C::TakeBatches) > before.1, "taken together");
+        assert!(counted(C::TakeAloneUntracked) > before.2, "the untracked one by itself");
+
+        assert!(both(2, "nothing written").is_empty(), "nothing changed");
+
+        for g in [&a, &b] {
+            write(g, 1, 8, 0x5a);
+            write(g, 4, 100, 0x5b);
+            write(g, N, 256, 0x5c);
+        }
+        let written = both(3, "the title wrote");
+        for which in [1, 4, N] {
+            assert!(written.iter().any(|w| w.0 == which && w.2), "texture {which} is taken again: {written:?}");
+        }
+
+        // An upload of texture 2 still runs: it is not taken, and its pages are put back.
+        for g in [&a, &b] {
+            g.2[2].uploading.store(true, Ordering::Release);
+            write(g, 2, 16, 0x5d);
+        }
+        let running = both(4, "an upload still runs");
+        assert!(running.iter().all(|w| w.0 != 2), "taken while its upload runs: {running:?}");
+        for g in [&a, &b] {
+            g.2[2].uploading.store(false, Ordering::Release);
+        }
+        let put_back = both(5, "the pages put back");
+        assert!(put_back.iter().any(|w| w.0 == 2 && !w.3.is_empty()), "its pages were not put back: {put_back:?}");
+
+        // Another thread holds texture 3's tracker while the batch is made: taken after it.
+        let busy = counted(C::TakeAloneBusy);
+        for g in [&a, &b] {
+            write(g, 3, 32, 0x5e);
+        }
+        let wa = alone(&a, 6);
+        let wb = std::thread::scope(|s| {
+            let (locked, is_locked) = std::sync::mpsc::channel();
+            let held = &b.2[3];
+            s.spawn(move || {
+                let _tracker = held.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = locked.send(());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            });
+            is_locked.recv().expect("the other thread holds the tracker");
+            together(&b, 6)
+        });
+        let (da, db) = (described(&wa, &a), described(&wb, &b));
+        assert_eq!(db, da, "a tracker another thread held");
+        assert!(da.iter().any(|w| w.0 == 3), "texture 3 is taken: {da:?}");
+        assert!(counted(C::TakeAloneBusy) > busy, "not counted as taken after the batch");
+        finish(wa);
+        finish(wb);
+
+        // `VICTORY_NMT_PAGES` decides per take: every texture is taken one by one.
+        let by_switch = counted(C::TakeAloneSwitch);
+        for g in [&a, &b] {
+            write(g, 0, 64, 0x5f);
+        }
+        crate::nmt_pages::tests::set(Some("views"));
+        let wa = alone(&a, 7);
+        let wb = together(&b, 7);
+        crate::nmt_pages::tests::set(None);
+        let (da, db) = (described(&wa, &a), described(&wb, &b));
+        assert_eq!(db, da, "another switch decides per take");
+        assert!(da.iter().any(|w| w.0 == 0), "texture 0 is taken: {da:?}");
+        assert!(counted(C::TakeAloneSwitch) > by_switch + N as u64, "every texture of the look, one by one");
+        finish(wa);
+        finish(wb);
+
+        // A look of one texture has nothing to take together.
+        let one = counted(C::TakeAloneOne);
+        assert!(take_dirty_batch(8, &[&b.2[0]]).is_empty(), "nothing written since");
+        assert!(counted(C::TakeAloneOne) > one);
+
+        for (pool, plain, textures) in [a, b] {
+            drop(textures);
+            crate::watch::tests::free(pool);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) };
+        }
     }
 
     #[test]
