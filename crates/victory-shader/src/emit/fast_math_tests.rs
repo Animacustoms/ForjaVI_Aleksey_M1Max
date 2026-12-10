@@ -438,3 +438,151 @@ fn values_known_flushed_are_not_flushed_again() {
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
     assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
 }
+
+// ---- a host that reads denormals as zeros (`Mac::host_daz`) ----
+
+/// `Lower::max_min_flushed` with `Mac::host_daz`: of operands the host
+/// finds equal, their bits and-ed (max) or or-ed (min); else the host's
+/// result, an operand's own bits (Apple GPUs return them unflushed).
+fn max_min_tied(h: Host, max: bool, a: u32, b: u32) -> u32 {
+    let (x, y) = (h.input(a), h.input(b));
+    match (is_nan(a), is_nan(b)) {
+        (true, _) => b,
+        (false, true) => a,
+        _ if x == y => {
+            if max { a & b } else { a | b }
+        }
+        _ => {
+            if (x > y) == max { a } else { b }
+        }
+    }
+}
+
+/// `Lower::max_min_known` of a maximum with +0 or a minimum with -0 with
+/// `Mac::host_daz` (`constant`: which operand the zero is): the other where
+/// it is past the zero's denormals, else the zero.
+fn max_min_zero(max: bool, a: u32, b: u32, constant: usize) -> Option<u32> {
+    let (k, other) = if constant == 1 { (b, a) } else { (a, b) };
+    (k == if max { 0 } else { SIGN }).then(|| {
+        let o = f32::from_bits(other);
+        let past = if max { o >= f32::MIN_POSITIVE } else { o <= -f32::MIN_POSITIVE };
+        if past { other } else { k }
+    })
+}
+
+/// The sign fix-up by a float compare gives what the one on the bits gives
+/// where no operand is a denormal (flushed operands), on any host.
+#[test]
+fn a_minimum_or_maximum_without_denormals_gives_the_same_bits() {
+    let operands: Vec<u32> = edges().into_iter().filter(|x| x & EXP != 0 || x & MAGNITUDE == 0).collect();
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &operands {
+                for &b in &operands {
+                    let (got, want) = (max_min_tied(h, max, a, b), max_min(h, max, a, b));
+                    assert!(got == want || is_nan(got) && is_nan(want), "{h:?} max={max} {a:#x} {b:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// On a host that reads denormals as zeros, the minimum or maximum of the
+/// operands as they are, flushed once, is that of the flushed operands.
+#[test]
+fn a_minimum_or_maximum_on_a_host_reading_denormals_as_zeros_gives_the_same_bits() {
+    let mut cases = 0;
+    for h in HOSTS.into_iter().filter(|h| h.ftz) {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    let (got, want) = (ftz_by_compare(h, max_min_tied(h, max, a, b)), max_min(h, max, a, b));
+                    assert!(got == want || is_nan(got) && is_nan(want), "{h:?} max={max} {a:#x} {b:#x}");
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases > 4000, "{cases}");
+}
+
+/// `Lower::ftz` with `Mac::host_daz`: a zero of its sign where the host
+/// finds the value equal to zero.
+fn ftz_by_compare(h: Host, x: u32) -> u32 {
+    if h.input(x) == 0.0 { x & SIGN } else { x }
+}
+
+/// The flush by a compare is the flush on the bits on a host that reads
+/// denormals as zeros. A host that keeps them keeps them there: why the
+/// switch is one, and never on by itself.
+#[test]
+fn the_flush_by_a_compare_needs_a_host_reading_denormals_as_zeros() {
+    for h in HOSTS.into_iter().filter(|h| h.ftz) {
+        for &x in &edges() {
+            assert_eq!(ftz_by_compare(h, x), ftz(x), "{h:?} {x:#x}");
+        }
+    }
+    let keeps = Host { first_of_equal: true, ftz: false };
+    assert_ne!(ftz_by_compare(keeps, 0x0000_0001), ftz(0x0000_0001));
+    // And only such a host's product of two normals is never a denormal.
+    let (small, half) = (0x0080_0000, 0x3F00_0000);
+    assert!(denormal(keeps.mul(small, half)));
+    for h in HOSTS.into_iter().filter(|h| h.ftz) {
+        assert!(!denormal(h.mul(small, half)), "{h:?}");
+    }
+}
+
+#[test]
+fn a_maximum_with_zero_is_the_other_past_the_denormals() {
+    let mut cases = 0;
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    for constant in [0, 1] {
+                        if let Some(got) = max_min_zero(max, a, b, constant) {
+                            let want = max_min(h, max, a, b);
+                            assert_eq!(got, want, "{h:?} max={max} {a:#x} {b:#x} constant {constant}");
+                            assert!(!denormal(got));
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 500, "{cases}");
+}
+
+fn daz() -> Mac {
+    Mac { host_daz: true, ..Mac::default() }
+}
+
+#[test]
+fn a_host_reading_denormals_as_zeros_takes_fewer_instructions() {
+    for (what, body) in [
+        ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
+        ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
+        ("max3", V_MAX3_V1_V2_V3.to_vec()),
+        ("min of a max", vec![vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
+    ] {
+        let (off, on) = (lowered(&body, Mac::default()), lowered(&body, daz()));
+        assert!(on.shape.instructions < off.shape.instructions, "{what}: {} -> {}", off.shape.instructions, on.shape.instructions);
+        // No more than the notes of flushed values alone save.
+        let noted = lowered(&body, flush());
+        assert!(on.shape.instructions <= noted.shape.instructions, "{what}: {} -> {}", noted.shape.instructions, on.shape.instructions);
+    }
+    // With the shortcuts, a maximum with 0 is a compare and a select.
+    let body = [vop2(V_MAX_F32, 0, ZERO, 1)];
+    let (shortcuts, both) = (lowered(&body, fast()), lowered(&body, Mac { fast_math: true, ..daz() }));
+    assert!(both.shape.instructions < shortcuts.shape.instructions, "{} -> {}", shortcuts.shape.instructions, both.shape.instructions);
+}
+
+/// Off, the switch changes nothing: the older switches' translations are
+/// the ones they were (each of them with and without the others).
+#[test]
+fn without_the_host_switch_translations_are_as_before() {
+    let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
+    assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
+    assert_ne!(lowered(&body, daz()).dxil, lowered(&body, Mac::default()).dxil);
+}

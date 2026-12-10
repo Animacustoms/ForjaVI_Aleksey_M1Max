@@ -299,6 +299,14 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// The host reads 32-bit denormals as zeros in compares, minimums,
+    /// maximums and arithmetic, and its arithmetic gives none (Apple GPUs):
+    /// the flush is a compare with zero, a minimum or maximum flushes its
+    /// result once instead of both operands, and sums and products are not
+    /// flushed again ([`super::fast_math`], "A host that reads denormals as
+    /// zeros"; `emit::Options::host_daz`; from macbox-gdk 97e8ef7). Exact
+    /// only on such a host.
+    pub host_daz: bool,
 }
 
 thread_local! {

@@ -2465,20 +2465,42 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 
 /// `VICTORY_METAL_ENHANCED_BARRIERS=1` or `2` (off by default until it is
 /// measured; without it [`barrier_groups`] records what it always did): the
-/// title's enhanced barriers are read, as the other fork reads them.
-/// A barrier with no sync before or after it, or with reads on both sides,
-/// is a no-op. The others make one barrier, which is one for no resource
-/// (every deferred clear flushed, the pass ended) only for a global barrier,
-/// a texture barrier that names no texture, a depth texture going to or from
-/// unordered access (its twin is synced) or a group of unknown kind; else
-/// only the clears of the resources named are flushed, the pass ends only if
-/// one of them is its target, and the barrier has hints
-/// (`Stream::BARRIER_*_BIT`): textures or buffers alone, none in a compute
-/// encoder (no compute sync on both sides, no unordered or common access),
-/// none in a render pass (no render sync on both sides), or before the
-/// fragment stage alone. 2: besides, a barrier that names only colour
-/// textures (eight at most) is one for those Metal textures, a promoted
-/// one's successor with it (`Stream::barrier_resources`).
+/// title's enhanced barriers are read.
+/// A barrier with reads (or no access) on both sides is a no-op. The others
+/// make one barrier, which is one for no resource (every deferred clear
+/// flushed, the pass ended) only for a global barrier, a texture barrier
+/// that names no texture, a depth texture going to or from unordered access
+/// (its twin is synced) or a group of unknown kind; else only the clears of
+/// the resources named are flushed, the pass ends only if one of them is its
+/// target, and the barrier has hints (`Stream::BARRIER_*_BIT`,
+/// [`enhanced_needs`]): none in a render pass, or before the fragment stage
+/// alone; in a compute encoder it is the whole barrier it always was. 2 (not
+/// yet safe to measure): besides, none in a compute encoder where a side's
+/// work is a render pass's by its sync, a barrier that names only textures
+/// is one of textures alone, and one that names only colour textures (eight
+/// at most) is one for those Metal textures, a promoted one's successor with
+/// it (`Stream::barrier_resources`).
+///
+/// The other fork reads the groups more freely, and that is right only
+/// there: by default it puts a barrier of its own wherever a compute
+/// encoder's pipeline changes, so the title's barriers are not all that
+/// orders dispatches. Here, in a concurrent encoder, they are, and three of
+/// its rules lost barriers that were needed (a GPU address fault and wild
+/// reads in the title as the world loaded, 10 December):
+/// - a barrier with no sync on one side is no no-op: a resource is taken
+///   from a writer to a reader in two barriers (unordered access to no
+///   access, then no access to shader resource), each with no sync on a
+///   side, and both were left out. Only the accesses say whether a barrier
+///   matters;
+/// - a buffer barrier is no barrier of Metal buffers alone: a typed buffer
+///   view is a Metal texture buffer (`crate::descriptor::metal`), so what
+///   one dispatch writes through one and the next reads is a texture's;
+/// - "no compute barrier" by a list of the compute syncs left out those not
+///   in the list (the acceleration structure build among them), and what
+///   the title does under a render sync may be a compute encoder's work
+///   here: at level 1 every barrier recorded is one in a compute encoder,
+///   and the hints go by what a sync proves, not by what a list names.
+///
 /// Not done here: the other fork's waves of compute dispatches, and its
 /// barriers for buffers by resource.
 fn enhanced_barriers() -> u8 {
@@ -2564,28 +2586,35 @@ fn enhanced_needs(sync_before: u32, sync_after: u32, access_before: u32, access_
     const UNORDERED: u32 = 0x10;
     const NO_ACCESS: u32 = 0x8000_0000;
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | NO_ACCESS;
-    // D3D12_BARRIER_SYNC: those a compute encoder's work may be under (all,
-    // compute shading, ray tracing, copy, execute indirect, all shading,
-    // non-pixel shading, the acceleration structure ones, clear unordered
-    // access), those a render pass's may be (all, draw, index input, vertex,
-    // pixel, depth stencil, render target, resolve, execute indirect, all
-    // shading, non-pixel shading), and of those the ones before the fragment
-    // stage. (The other fork leaves all shading and the clear out of them:
-    // here they count, so more barriers stay.)
-    const COMPUTE: u32 = 0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
-    const RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x800 | 0x1000 | 0x2000;
-    const BEFORE_FRAGMENT: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x400 | 0x800 | 0x1000 | 0x2000;
+    // D3D12_BARRIER_SYNC, by what is proven, not by what is listed: a sync
+    // with any other bit (all, all shading, execute indirect, ones not known
+    // here) may be anything's. A side's work is a render pass's alone if its
+    // sync is some of: draw, index input, vertex shading, pixel shading,
+    // depth stencil, render target, resolve. A compute encoder's (or a
+    // copy's, which is no render pass's either) alone if some of: compute
+    // shading, ray tracing, copy, emit post-build info, clear unordered
+    // access, build and copy acceleration structure. The fragment stage's
+    // alone if some of: pixel shading, depth stencil, render target.
+    // No sync (0) on a side proves nothing: the other barrier of a pair that
+    // takes a resource through no access has the sync.
+    const RENDER_ONLY: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
+    const COMPUTE_ONLY: u32 = 0x80 | 0x100 | 0x200 | 0x4000 | 0x8000 | 0x0080_0000 | 0x0100_0000;
+    const FRAGMENT_ONLY: u32 = 0x10 | 0x20 | 0x40;
     let reads = |a: u32| a != 0 && a & !READS == 0;
-    if sync_before == 0 || sync_after == 0 || (reads(access_before) && reads(access_after)) {
+    let only = |sync: u32, of: u32| sync != 0 && sync & !of == 0;
+    // Nothing is written on either side: nothing to order.
+    if reads(access_before) && reads(access_after) {
         return None;
     }
-    let compute = (sync_before & COMPUTE != 0 && sync_after & COMPUTE != 0)
+    // Common access (0) may be anything, and unordered access is how a
+    // compute encoder writes: those always order compute dispatches.
+    let compute = !(only(sync_before, RENDER_ONLY) || only(sync_after, RENDER_ONLY))
         || access_before == 0
         || access_after == 0
         || (access_before | access_after) & UNORDERED != 0;
-    let render = sync_before & RENDER != 0 && sync_after & RENDER != 0;
-    let geometry = render && (sync_after & BEFORE_FRAGMENT != 0 || access_after == 0 || access_after & UNORDERED != 0);
-    Some((compute, render, geometry))
+    let render = !(only(sync_before, COMPUTE_ONLY) || only(sync_after, COMPUTE_ONLY));
+    let fragment = only(sync_after, FRAGMENT_ONLY) && access_after != 0 && access_after & UNORDERED == 0;
+    Some((compute, render, render && !fragment))
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -2685,12 +2714,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     let mut hints = 0;
     if !global_barrier {
-        if textures && !buffers {
+        // Of textures alone only at level 2, and never of buffers alone: a
+        // typed buffer view is a Metal texture buffer, so a buffer barrier
+        // orders textures too (`enhanced_barriers`).
+        if level >= 2 && textures && !buffers {
             hints |= Stream::BARRIER_TEXTURES_BIT;
-        } else if buffers && !textures {
-            hints |= Stream::BARRIER_BUFFERS_BIT;
         }
-        if !compute {
+        // None in a compute encoder only at level 2 too: what the title
+        // does in a render pass by its syncs (a partial clear, a resolve)
+        // may be a compute encoder's work here.
+        if level >= 2 && !compute {
             hints |= Stream::BARRIER_NO_COMPUTE_BIT;
         }
         if !render {
@@ -2792,13 +2825,36 @@ mod enhanced_barrier_tests {
     const NO_ACCESS: u32 = 0x8000_0000;
 
     #[test]
-    fn no_ops_are_left_out() {
-        // No sync on a side: the resource is not used there.
-        assert_eq!(enhanced_needs(NONE, COMPUTE, NO_ACCESS, UNORDERED), None);
-        assert_eq!(enhanced_needs(COMPUTE, NONE, UNORDERED, NO_ACCESS), None);
-        // Reads on both sides.
+    fn only_reads_on_both_sides_are_a_no_op() {
         assert_eq!(enhanced_needs(COMPUTE, PIXEL, SHADER, SHADER), None);
         assert_eq!(enhanced_needs(COMPUTE, COMPUTE, CONSTANTS, SHADER), None);
+        // From no access to a read, and from a read to no access.
+        assert_eq!(enhanced_needs(NONE, COMPUTE, NO_ACCESS, SHADER), None);
+        assert_eq!(enhanced_needs(PIXEL, NONE, SHADER, NO_ACCESS), None);
+    }
+
+    #[test]
+    fn a_resource_taken_through_no_access_keeps_its_writer_s_barrier() {
+        // Written by compute, then read by compute, in two barriers with no
+        // sync on a side each: the first one orders the dispatches (the
+        // second is a no-op, above). Leaving both out lost the barrier.
+        assert_eq!(enhanced_needs(COMPUTE, NONE, UNORDERED, NO_ACCESS), Some((true, false, false)));
+        // Read, then written by compute: the second one does.
+        assert_eq!(enhanced_needs(NONE, COMPUTE, NO_ACCESS, UNORDERED), Some((true, false, false)));
+        // A render target given up: nothing a compute encoder waits for by
+        // the sync, a render pass's barrier before its geometry (no sync after).
+        assert_eq!(enhanced_needs(TARGET, NONE, TARGET_ACCESS, NO_ACCESS), Some((false, true, true)));
+    }
+
+    #[test]
+    fn a_sync_that_proves_nothing_needs_every_barrier() {
+        // The acceleration structure's build (sync 0x80_0000, write access
+        // 0x8000), then ray tracing reads it (0x100, 0x4000): compute.
+        assert_eq!(enhanced_needs(0x0080_0000, 0x100, 0x8000, 0x4000), Some((true, false, false)));
+        // All, all shading, and bits not known here: everything.
+        assert_eq!(enhanced_needs(0x1, 0x1, COPY_DEST, SHADER), Some((true, true, true)));
+        assert_eq!(enhanced_needs(0x1000, 0x1000, TARGET_ACCESS, SHADER), Some((true, true, true)));
+        assert_eq!(enhanced_needs(0x4000_0000, 0x4000_0000, TARGET_ACCESS, SHADER), Some((true, true, true)));
     }
 
     #[test]

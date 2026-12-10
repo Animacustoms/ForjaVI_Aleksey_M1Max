@@ -61,6 +61,32 @@
 //! So `v_max3_f32` flushes its first result no more, nor does a minimum of
 //! a maximum (`min(max(x, 0), 1)` written as two instructions) or a
 //! median of a clamp.
+//!
+//! # A host that reads denormals as zeros
+//!
+//! Mac ([`Mac::host_daz`], `emit::Options::host_daz`, `VICTORY_HOST_DAZ=1`;
+//! from the macbox-gdk fork, 97e8ef7, where it is part of its `fast_flush`).
+//! Not exact on every host, so a switch of its own: it rests on what Apple
+//! GPUs do with 32-bit denormals, measured on an M1 Max (`docs/macos.md`):
+//!
+//! * a float compare reads a denormal operand as a zero of its sign, so
+//!   `x == 0.0` holds for zeros and denormals alike and the flush
+//!   ([`Lower::ftz`]) is that compare and a select, not a test of the
+//!   exponent bits;
+//! * the host's minimum and maximum order their operands the same way and
+//!   give an operand's own bits (a number where the other is a NaN), so
+//!   [`Lower::max_min`] takes the operands as they are, fixes the sign
+//!   where the host finds them equal (two zeros, or denormals it reads as
+//!   zeros) and flushes the result once, instead of flushing both operands;
+//! * add, subtract, multiply and multiply-add never give a denormal, so
+//!   their results are noted as flushed ([`Known::flushed`]) and not flushed
+//!   again by what reads them.
+//!
+//! None of that is assumed of a value the host's compiler may know
+//! (`Module::maybe_constant`): it folds constants as IEEE numbers, and
+//! `x * 1.0` to `x`. With [`Mac::fast_math`], a maximum with +0 (a minimum
+//! with -0) is one compare with the smallest normal and a select. Off (the
+//! default), every translation is the one without the switch.
 
 use super::*;
 
@@ -92,18 +118,26 @@ impl Lower<'_> {
         self.known.from_int.insert(f);
     }
 
+    /// Whether values that are no denormal are noted: with
+    /// [`Mac::fast_flush`], or with [`Mac::host_daz`], which rests on the
+    /// same notes (the module notes, "A host that reads denormals as zeros").
+    fn notes_flushed(&self) -> bool {
+        self.x.mac.fast_flush || self.x.mac.host_daz
+    }
+
     /// Notes that `f` is no denormal (the module notes, "Values known
-    /// flushed"), with [`Mac::fast_flush`].
+    /// flushed"), with [`Mac::fast_flush`] or [`Mac::host_daz`].
     pub(super) fn note_flushed(&mut self, f: V) {
-        if self.x.mac.fast_flush {
+        if self.notes_flushed() {
             self.known.flushed.insert(f);
         }
     }
 
     /// [`Lower::ftz`] of a value known: itself, or a constant's flush as a
-    /// constant; `None` otherwise, or without [`Mac::fast_flush`].
+    /// constant; `None` otherwise, or without [`Mac::fast_flush`] and
+    /// [`Mac::host_daz`].
     pub(super) fn ftz_known(&mut self, f: V) -> Option<V> {
-        if !self.x.mac.fast_flush {
+        if !self.notes_flushed() {
             return None;
         }
         if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
@@ -176,6 +210,18 @@ impl Lower<'_> {
         // The operands keep their order (a NaN's payload is the host's choice).
         for constant_second in [true, false] {
             let (constant, other) = if constant_second { (b, a) } else { (a, b) };
+            // Mac (`Mac::host_daz`, from macbox-gdk 97e8ef7): a maximum with
+            // +0 (a minimum with -0) is the other operand where that is a
+            // number past the zero's denormals, else the zero. One compare
+            // and a select; the same on a host that reads denormals as
+            // zeros and on one that does not (a denormal is below the
+            // smallest normal either way, and a NaN fails the compare).
+            if self.x.mac.host_daz && self.known_bits(constant) == Some(if max { 0 } else { 0x8000_0000 }) {
+                let c = self.cur;
+                let edge = self.s.m.f32(if max { 0x0080_0000 } else { 0x8080_0000 });
+                let past = self.s.m.cmp(c, if max { pred::OGE } else { pred::OLE }, other, edge);
+                return Some(self.s.m.select(c, past, other, constant));
+            }
             let Some(k) = self.known_bits(constant).filter(|k| k & EXP != 0) else {
                 continue;
             };
