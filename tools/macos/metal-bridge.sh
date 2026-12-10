@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 17
+#define ABI 18
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -311,6 +311,9 @@ static void gap_note(id<MTLCommandBuffer> done)
 }
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
+// And of the barriers with hints (K_BARRIER_*, VICTORY_METAL_ENHANCED_BARRIERS on the PE side): compute barriers of
+// one scope, for resources, left out (none in compute, or nothing unsynced in their scope); render barriers left out.
+static _Atomic u64 bar_narrow, bar_res, bar_no_compute, bar_no_render;
 // Indirect dispatches (K_INDIRECT of kind 2), for the VICTORY_METAL_CPU_TIMES line: runs of them clamped by one
 // dispatch of ours (IC_RUNS) and the records clamped in those (IC_JOBS are the commands); the memory barriers put
 // before a clamp (work since the last barrier) and after it (VICTORY_METAL_CLAMP_NO_SPLIT=1), and the encoders ended
@@ -2655,7 +2658,8 @@ static NTSTATUS make_depth(void *p)
 // operands. Kinds (crates/victory-gpu/src/metal/stream.rs keeps the same):
 enum {
     K_DISPATCH = 1,  // pipeline, resource heap, sampler heap, tlab address, tlab bytes, groups x y z, threads x y z
-    K_BARRIER = 2,   // (nothing): earlier writes are visible to later commands
+    K_BARRIER = 2,   // earlier writes are visible to later commands; operands: none, or one to eight textures (the
+                     // barrier is for those alone); hints in the header's high half (K_BARRIER_*)
     K_COPY = 3,      // source buffer, source offset, destination buffer, destination offset, bytes
     K_FILL = 4,      // buffer, offset, bytes, byte value
     K_PASS = 5,      // a render pass: 8 colours (texture, level | slice << 16, load | store << 8,
@@ -2703,6 +2707,12 @@ enum {
                      // sampler heap, the byte offsets of the record's and of the scratch ring's address, the compute
                      // pipeline, the bytes of a vertex in the ring, threads x y z
 };
+
+// Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier
+// it always was): only textures, or only buffers, were written or are read; no barrier in a compute encoder; none
+// in a render pass; in a render pass, before the fragment stage alone.
+static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34, K_BARRIER_NO_COMPUTE = 1ull << 35,
+                 K_BARRIER_NO_RENDER = 1ull << 36, K_BARRIER_FRAGMENT = 1ull << 37;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -4815,7 +4825,7 @@ static NTSTATUS submit(void *p)
                         atomic_fetch_add(&ic_n[IC_CLAMPED], 1);
                         atomic_fetch_add(&ic_n[IC_CLAMPED_RECORDS], records);
                     }
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                     if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                     break;
                 }
@@ -4958,13 +4968,27 @@ static NTSTATUS submit(void *p)
                 }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
-                compute_dirty = 1;
+                compute_dirty = 3;
                 if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                 break;
-            case K_BARRIER:
+            case K_BARRIER: {
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
+                // With hints (K_BARRIER_*; a header without them and without operands is as before): of one scope,
+                // none in a compute encoder or none in a render pass, before the fragment stage alone; with
+                // operands, for those textures alone. `compute_dirty` holds what is written and not yet behind a
+                // barrier: 1 buffers, 2 textures (every write sets both; a barrier of one scope clears its own,
+                // one for resources clears neither).
+                if (len > 9) { ok = 0; break; }
+                const int b_scope = (header & K_BARRIER_TEXTURES) ? 2 : (header & K_BARRIER_BUFFERS) ? 1 : 3;
+                u64 b_res = len - 1;
+                __unsafe_unretained id<MTLResource> bres[8];
+                for (u64 q = 0; q < b_res; q++) {
+                    __unsafe_unretained id obj = TOBJ(o[q]);
+                    if (!obj) { b_res = 0; break; } // (then a barrier of its scope)
+                    bres[q] = obj;
+                }
                 bar_since_render = 1;
                 if (compute && compute_dirty) {
                     // A serial encoder already runs each dispatch after the one before it, memory effects included,
@@ -4972,21 +4996,39 @@ static NTSTATUS submit(void *p)
                     // encoder, for VICTORY_METAL_CONCURRENT_PIPES, keeps it).
                     static int no_bar = -1;
                     if (no_bar < 0) { const char *e = getenv("VICTORY_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
-                    if (no_bar && serial_compute && !compute_conc) atomic_fetch_add(&bar_skipped, 1);
-                    else {
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    if (no_bar && serial_compute && !compute_conc) { atomic_fetch_add(&bar_skipped, 1); compute_dirty = 0; }
+                    else if (header & K_BARRIER_NO_COMPUTE) atomic_fetch_add(&bar_no_compute, 1);
+                    else if (b_res) {
+                        [compute memoryBarrierWithResources:bres count:(NSUInteger)b_res];
                         atomic_fetch_add(&bar_sent, 1);
+                        atomic_fetch_add(&bar_res, 1);
+                    } else {
+                        const int eff = compute_dirty & b_scope;
+                        if (eff) {
+                            [compute memoryBarrierWithScope:((eff & 1) ? MTLBarrierScopeBuffers : 0) | ((eff & 2) ? MTLBarrierScopeTextures : 0)];
+                            atomic_fetch_add(&bar_sent, 1);
+                            if (eff != 3) atomic_fetch_add(&bar_narrow, 1);
+                            compute_dirty &= ~eff;
+                        } else atomic_fetch_add(&bar_no_compute, 1);
                     }
-                    compute_dirty = 0;
                 }
                 if (render && render_dirty) {
-                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                                       afterStages:ALL_RENDER
-                                      beforeStages:ALL_RENDER];
-                    render_dirty = 0;
+                    const MTLRenderStages before = (header & K_BARRIER_FRAGMENT) ? MTLRenderStageFragment : ALL_RENDER;
+                    if (header & K_BARRIER_NO_RENDER) atomic_fetch_add(&bar_no_render, 1);
+                    else if (b_res)
+                        [render memoryBarrierWithResources:bres count:(NSUInteger)b_res afterStages:ALL_RENDER beforeStages:before];
+                    else {
+                        [render memoryBarrierWithScope:b_scope == 2 ? MTLBarrierScopeTextures : b_scope == 1 ? MTLBarrierScopeBuffers
+                                                       : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+                                           afterStages:ALL_RENDER
+                                          beforeStages:before];
+                        // (Only a whole barrier leaves nothing unsynced.)
+                        if (b_scope == 3 && before == ALL_RENDER) render_dirty = 0;
+                    }
                 }
                 END_BLIT
                 break;
+            }
             case K_COPY:
                 atomic_fetch_add(&cmd_copy, 1);
                 if (len != 6) { ok = 0; break; }
@@ -5309,7 +5351,7 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:&prm length:sizeof prm atIndex:3];
                         // One thread group: it takes the pass's place in the ring, then each draw's by prefix sums.
                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                        compute_dirty = 1;
+                        compute_dirty = 3;
                         RESET_COMPUTE_CACHE();
                         prep_jobs += pulled;
                     }
@@ -5384,7 +5426,7 @@ static NTSTATUS submit(void *p)
                         [compute setBuffer:scratch offset:merge_jobs_off atIndex:0];
                         [compute setBuffer:scratch offset:0 atIndex:1];
                         [compute dispatchThreadgroups:MTLSizeMake(merge_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(MERGE_MAX_RUN, 1, 1)];
-                        compute_dirty = 1;
+                        compute_dirty = 3;
                         RESET_COMPUTE_CACHE();
                     }
                     // GPU-side indirect RECTANGLE_LIST vertex expansion right after clamping.
@@ -5563,7 +5605,7 @@ static NTSTATUS submit(void *p)
                         gt_cur->tx = (uint32_t)pull_draws[pull_first].pa[8]; gt_cur->ty = (uint32_t)pull_draws[pull_first].pa[9];
                         gt_cur->tz = (uint32_t)pull_draws[pull_first].pa[10];
                     }
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                 }
                 END_COMPUTE
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -6029,7 +6071,7 @@ static NTSTATUS submit(void *p)
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
@@ -6047,7 +6089,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, z)
                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     }
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                 }
                 break;
             }
@@ -6698,8 +6740,11 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[0], 0) / 1000000, atomic_exchange(&rs_n[0], 0), atomic_exchange(&rs_ns[1], 0) / 1000000, atomic_exchange(&rs_n[1], 0),
                   atomic_exchange(&rs_ns[2], 0) / 1000000, atomic_exchange(&rs_n[2], 0),
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
-    n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
-                  atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
+    n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu (with hints: of one scope %llu, for "
+                  "resources %llu, none in compute %llu, none in render %llu)",
+                  atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0),
+                  atomic_exchange(&bar_narrow, 0), atomic_exchange(&bar_res, 0), atomic_exchange(&bar_no_compute, 0),
+                  atomic_exchange(&bar_no_render, 0));
     {
         u64 ic[IC_COUNTERS];
         for (int q = 0; q < IC_COUNTERS; q++) ic[q] = atomic_exchange(&ic_n[q], 0);

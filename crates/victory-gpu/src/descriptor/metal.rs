@@ -85,6 +85,23 @@ struct SlotMeta {
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     texback: Option<usize>,
+    /// A texture view's title resource (0: no texture view), whatever the
+    /// view's format, levels or twin: [`MetalHeap::slot_resource`].
+    tex_root: u64,
+}
+
+/// What a view heap's slot names, for the dry run of compute waves
+/// (`crate::metal::barrier_stats`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotResource {
+    /// A null or unwritten slot: reads give zeros, writes go nowhere.
+    Null,
+    /// A buffer view: its GPU address and bytes.
+    Buffer(u64, u64),
+    /// A texture view: its title resource.
+    Texture(u64),
+    /// Not known (past the heap, a slot whose wrap was forgotten).
+    Unknown,
 }
 
 /// A title heap's Metal twin.
@@ -127,6 +144,9 @@ pub(crate) struct MetalHeap {
     texback_slots: RwLock<HashMap<u32, usize>>,
     /// Lock-free bitset mirroring keys in `texback_slots`.
     texback_bits: Box<[AtomicU64]>,
+    /// Log only, with `VICTORY_METAL_WAVE_DRY_RUN=1` (none otherwise): per
+    /// slot, the title resource of the texture it views (`SlotMeta::tex_root`).
+    slot_tex_root: Option<Box<[AtomicU64]>>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -198,6 +218,7 @@ impl MetalHeap {
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -266,6 +287,34 @@ impl MetalHeap {
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle
+    }
+
+    /// Log only (`VICTORY_METAL_WAVE_DRY_RUN=1`, `crate::metal::barrier_stats`):
+    /// what slot `index` names now, read without its lock (a slot being
+    /// written while a list that binds it is recorded is the title's race).
+    pub(crate) fn slot_resource(&self, index: u32) -> SlotResource {
+        let idx = index as usize;
+        let Some(roots) = self.slot_tex_root.as_ref().filter(|_| idx < self.count as usize) else {
+            return SlotResource::Unknown;
+        };
+        match self.keys[idx].load(Ordering::Acquire) {
+            0 => return SlotResource::Null,
+            FORGOTTEN_KEY => return SlotResource::Unknown,
+            _ => {}
+        }
+        let root = roots[idx].load(Ordering::Relaxed);
+        if root != 0 {
+            return SlotResource::Texture(root);
+        }
+        // SAFETY: inside our entries, which live as long as `self`; plain words.
+        let e = unsafe { self.entries.add(idx).read_volatile() };
+        // A null view (of a null resource, or of a texture that is not there): memory of ours.
+        if e.gpu != 0 && (e.gpu == pages::null_gpu(false) || e.gpu == pages::null_gpu(true)) {
+            return SlotResource::Null;
+        }
+        // A buffer view's entry: its GPU address, and its bytes in the low half of the metadata.
+        let bytes = e.metadata & 0xffff_ffff;
+        if e.gpu != 0 && bytes != 0 { SlotResource::Buffer(e.gpu, bytes) } else { SlotResource::Unknown }
     }
 
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
@@ -571,6 +620,9 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        if let Some(roots) = &self.slot_tex_root {
+            roots[idx_u].store(0, Ordering::Relaxed);
+        }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
         if let Some((_, addresses, _)) = &self.memory {
@@ -632,6 +684,9 @@ impl MetalHeap {
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        if let Some(roots) = &self.slot_tex_root {
+            roots[idx_u].store(meta.tex_root, Ordering::Relaxed);
+        }
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         if new_tex.is_some() || had_tex {
@@ -1051,6 +1106,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     None => {
                         meta.depth = None;
                         meta.texback = None;
+                        meta.tex_root = 0;
                         null_view(desc.as_ref(), unordered)
                     }
                 },
@@ -1257,6 +1313,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi)?,
         _ => crate::metal::texture::texture(resource)?,
     };
+    meta.tex_root = resource as u64;
     // mac: an unordered view of a render target made without shader write
     // promotes it first (`VICTORY_METAL_RT_LAZY_USAGE`); the entry names the
     // promoted texture.
