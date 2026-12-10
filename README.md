@@ -1,6 +1,6 @@
 # ZverDVD_M1_Max 
 
-> **Evening of December 8 Update:** The new optimizations, `18+ FPS` T0 milestone, and **1080p + High Textures** breakthroughs described below are currently undergoing final polish and **have not been pushed to a release yet** — expect the code update and release around the **morning of December 9**.
+>  **Morning of December 10 Update:** Extensive testing and development work took place across December 9 and overnight into December 10 with solid progress. It is now the morning of December 10 — I am heading to sleep while agents continue working, and once awake I will run tests and write a full, updated repository overview covering flags, recommendations, and benchmarks.
 
 A performance-focused fork of [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI) tuned, patched, and benchmarked specifically for **MacBook Pro 16" (Apple M1 Max, 32-core GPU, 32 GB RAM, macOS 27)**.
 
