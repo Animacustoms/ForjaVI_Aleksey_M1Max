@@ -49,8 +49,293 @@ fn next_wrap_id() -> u64 {
     NEXT_WRAP_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// mac (from macbox-gdk f69e6ff; `VICTORY_METAL_WRAP_DIR=1`, off by default,
+/// `super::streaming`): the directory's pages are 64 KiB, as the title's
+/// physical pages and Wine's allocations are, in chunks of 1,024 (64 MiB of
+/// addresses) made when a wrap first reaches into them.
+const DIR_PAGE_SHIFT: usize = 16;
+const DIR_CHUNK_SHIFT: usize = 10;
+const DIR_CHUNK_PAGES: usize = 1 << DIR_CHUNK_SHIFT;
+/// Chunks the directory may hold (64 KiB each: 64 MiB in all, for wraps in
+/// 64 GiB of addresses). Wraps scattered over more than that would cost more
+/// memory than the lookups are worth: the directory is given up for the run,
+/// and the tree is walked as without the switch.
+const DIR_CHUNKS_MOST: usize = if cfg!(test) { 16 } else { 1024 };
+
+/// What [`WrapsTable::holding`] gives of a wrap: its start and what a
+/// [`Place`] in it is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    start: usize,
+    len: usize,
+    handle: Handle,
+    base_offset: usize,
+    gpu: u64,
+    id: Option<u32>,
+    wrap_id: u64,
+}
+
+impl Held {
+    fn of(start: usize, w: &Wrap) -> Self {
+        Self { start, len: w.len, handle: w.handle, base_offset: w.base_offset, gpu: w.gpu, id: w.id, wrap_id: w.wrap_id }
+    }
+
+    const NONE: Self = Self { start: 0, len: 0, handle: 0, base_offset: 0, gpu: 0, id: None, wrap_id: 0 };
+}
+
+/// One page of the directory: no wrap reaches into it, one does (`held`,
+/// a copy of what a lookup needs of it: nothing of a wrap in the table
+/// changes but `touched`), or more than one (wraps smaller than a page: the
+/// tree says which).
+struct DirSlot {
+    wraps: DirWraps,
+    /// Whether a lookup through this page marked the wrap as handed out
+    /// (`Wrap::touched`): the tree is walked for that once a page.
+    touched: AtomicBool,
+    held: Held,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirWraps {
+    None,
+    One,
+    Many,
+}
+
+struct DirChunk {
+    /// Pages a wrap reaches into: the chunk goes with its last.
+    live: u32,
+    slots: Box<[DirSlot]>,
+}
+
+impl DirChunk {
+    fn new() -> Self {
+        let slots = (0..DIR_CHUNK_PAGES)
+            .map(|_| DirSlot { wraps: DirWraps::None, touched: AtomicBool::new(false), held: Held::NONE })
+            .collect();
+        Self { live: 0, slots }
+    }
+}
+
+/// A chunk number's hash: the numbers are few and near each other, so one
+/// multiplication spreads them (the default hasher costs more than the tree
+/// walk the directory saves).
+#[derive(Clone, Copy, Default)]
+struct ChunkHash(u64);
+
+impl std::hash::Hasher for ChunkHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type Dir = std::collections::HashMap<usize, DirChunk, std::hash::BuildHasherDefault<ChunkHash>>;
+
+/// The wraps by their start, and with `VICTORY_METAL_WRAP_DIR=1` the
+/// directory of the pages they reach into, kept with them under one lock
+/// ([`WRAPS`]). Read as the tree it holds; changed only through
+/// [`WrapsTable::insert`] and [`WrapsTable::remove`], which keep the
+/// directory.
+struct WrapsTable {
+    map: BTreeMap<usize, Wrap>,
+    /// None without the switch (and before the first wrap).
+    dir: Option<Dir>,
+    /// The directory was given up ([`DIR_CHUNKS_MOST`]).
+    given_up: bool,
+}
+
+impl std::ops::Deref for WrapsTable {
+    type Target = BTreeMap<usize, Wrap>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl WrapsTable {
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), dir: None, given_up: false }
+    }
+
+    /// Adds wrap `w` at `at`. Wraps do not overlap: the callers remove what
+    /// overlaps it first.
+    fn insert(&mut self, at: usize, w: Wrap) {
+        if self.dir.is_none() && !self.given_up && super::streaming::on(super::streaming::Switch::WrapDir) {
+            // With the wraps there are already (none in a run: the switch is read once).
+            self.dir = Some(Dir::default());
+            let wraps: Vec<Held> = self.map.iter().map(|(&start, w)| Held::of(start, w)).collect();
+            for held in wraps {
+                self.entered(held);
+            }
+        }
+        if let Some(old) = self.map.remove(&at) {
+            self.left(at, old.len);
+        }
+        let held = Held::of(at, &w);
+        self.map.insert(at, w);
+        self.entered(held);
+    }
+
+    /// Removes the wrap that starts at `start`.
+    fn remove(&mut self, start: &usize) -> Option<Wrap> {
+        let w = self.map.remove(start)?;
+        self.left(*start, w.len);
+        Some(w)
+    }
+
+    /// The directory's pages `[start, start + len)` reaches into, by chunk:
+    /// the chunk's number and its first and last page there.
+    fn chunks(start: usize, len: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+        let (first, last) = (start >> DIR_PAGE_SHIFT, start.saturating_add(len.max(1) - 1) >> DIR_PAGE_SHIFT);
+        (first >> DIR_CHUNK_SHIFT..=last >> DIR_CHUNK_SHIFT).map(move |chunk| {
+            let (lo, hi) = (chunk << DIR_CHUNK_SHIFT, (chunk << DIR_CHUNK_SHIFT) + DIR_CHUNK_PAGES - 1);
+            (chunk, first.max(lo), last.min(hi))
+        })
+    }
+
+    /// The wrap `held`, now in the tree, enters the directory.
+    fn entered(&mut self, held: Held) {
+        let Some(dir) = self.dir.as_mut() else { return };
+        if held.len == 0 {
+            return;
+        }
+        for (number, first, last) in Self::chunks(held.start, held.len) {
+            if dir.len() >= DIR_CHUNKS_MOST && !dir.contains_key(&number) {
+                tracing::warn!(
+                    chunks = dir.len(),
+                    wraps = self.map.len(),
+                    "metal: the wraps' page directory is given up for this run (VICTORY_METAL_WRAP_DIR): the wraps are \
+                     scattered over more 64 MiB chunks of addresses than it may hold; they are found through the tree"
+                );
+                self.dir = None;
+                self.given_up = true;
+                return;
+            }
+            let chunk = dir.entry(number).or_insert_with(DirChunk::new);
+            for page in first..=last {
+                let slot = &mut chunk.slots[page & (DIR_CHUNK_PAGES - 1)];
+                match slot.wraps {
+                    DirWraps::None => {
+                        *slot = DirSlot { wraps: DirWraps::One, touched: AtomicBool::new(false), held };
+                        chunk.live += 1;
+                    }
+                    _ => slot.wraps = DirWraps::Many,
+                }
+            }
+        }
+    }
+
+    /// The wrap of `len` bytes at `start`, no longer in the tree, leaves the
+    /// directory: a page it shared is looked up in the tree again.
+    fn left(&mut self, start: usize, len: usize) {
+        let Some(dir) = self.dir.as_mut() else { return };
+        if len == 0 {
+            return;
+        }
+        for (number, first, last) in Self::chunks(start, len) {
+            let Some(chunk) = dir.get_mut(&number) else { continue };
+            for page in first..=last {
+                let slot = &mut chunk.slots[page & (DIR_CHUNK_PAGES - 1)];
+                let empty = match slot.wraps {
+                    DirWraps::None => false,
+                    DirWraps::One => slot.held.start == start,
+                    DirWraps::Many => {
+                        // Wraps do not overlap: back from the page's end, the first that
+                        // ends before the page ends the ones reaching into it.
+                        let (lo, hi) = (page << DIR_PAGE_SHIFT, (page + 1) << DIR_PAGE_SHIFT);
+                        let mut rest = self.map.range(..hi).rev().take_while(|&(&s, w)| s + w.len > lo);
+                        match (rest.next(), rest.next()) {
+                            (None, _) => true,
+                            (Some((&s, w)), None) => {
+                                let touched = AtomicBool::new(w.touched.load(Ordering::Acquire));
+                                *slot = DirSlot { wraps: DirWraps::One, touched, held: Held::of(s, w) };
+                                false
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if empty {
+                    *slot = DirSlot { wraps: DirWraps::None, touched: AtomicBool::new(false), held: Held::NONE };
+                    chunk.live = chunk.live.saturating_sub(1);
+                }
+            }
+            if chunk.live == 0 {
+                dir.remove(&number);
+            }
+        }
+    }
+
+    /// The wrap holding `va`; marked as handed out to GPU work with `touch`.
+    fn holding(&self, va: usize, touch: bool) -> Option<Held> {
+        use super::streaming::{self, C};
+        if let Some(dir) = &self.dir {
+            let page = va >> DIR_PAGE_SHIFT;
+            let slot = dir.get(&(page >> DIR_CHUNK_SHIFT)).map(|chunk| &chunk.slots[page & (DIR_CHUNK_PAGES - 1)]);
+            match slot.map_or(DirWraps::None, |s| s.wraps) {
+                DirWraps::None => return None,
+                DirWraps::One => {
+                    let slot = slot?;
+                    let held = slot.held;
+                    if va < held.start || va - held.start >= held.len {
+                        return None;
+                    }
+                    if touch && !slot.touched.load(Ordering::Relaxed) {
+                        if let Some(w) = self.map.get(&held.start)
+                            && !w.touched.load(Ordering::Relaxed)
+                        {
+                            w.touched.store(true, Ordering::Release);
+                        }
+                        slot.touched.store(true, Ordering::Release);
+                    }
+                    streaming::tick(C::WrapDir);
+                    return Some(held);
+                }
+                DirWraps::Many => {}
+            }
+        }
+        let (&start, w) = self.map.range(..=va).next_back()?;
+        if va - start >= w.len {
+            return None;
+        }
+        if touch && !w.touched.load(Ordering::Relaxed) {
+            w.touched.store(true, Ordering::Release);
+        }
+        streaming::tick(C::WrapTree);
+        Some(Held::of(start, w))
+    }
+
+    /// The length of the wrap that starts at `at`, if one does.
+    fn starts(&self, at: usize) -> Option<usize> {
+        if let Some(dir) = &self.dir {
+            let page = at >> DIR_PAGE_SHIFT;
+            let slot = dir.get(&(page >> DIR_CHUNK_SHIFT)).map(|chunk| &chunk.slots[page & (DIR_CHUNK_PAGES - 1)]);
+            match slot.map_or(DirWraps::None, |s| s.wraps) {
+                DirWraps::None => return None,
+                DirWraps::One => return slot.filter(|s| s.held.start == at).map(|s| s.held.len),
+                DirWraps::Many => {}
+            }
+        }
+        self.map.get(&at).map(|w| w.len)
+    }
+}
+
 /// Wraps by their start.
-static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+static WRAPS: RwLock<WrapsTable> = RwLock::new(WrapsTable::new());
+/// mac (`VICTORY_METAL_WRAP_CACHE=1`): counts the calls that released a wrap
+/// or a span ([`remove_in`], under `BUILDING`'s write lock), so that a
+/// thread's kept cache of wraps knows that none went since it was filled.
+static UNMAP_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -91,22 +376,17 @@ pub(crate) struct Place {
     pub(crate) wrap_id: u64,
 }
 
-fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
-    let (&start, w) = map.range(..=va).next_back()?;
-    let offset = va - start;
-    (offset < w.len).then(|| {
-        if !w.touched.load(Ordering::Relaxed) {
-            w.touched.store(true, Ordering::Release);
-        }
-        Place {
-            handle: w.handle,
-            offset: (w.base_offset + offset) as u64,
-            wrap_offset: offset as u64,
-            gpu: w.gpu + offset as u64,
-            left: w.len - offset,
-            id: w.id,
-            wrap_id: w.wrap_id,
-        }
+fn find(table: &WrapsTable, va: usize) -> Option<Place> {
+    let w = table.holding(va, true)?;
+    let offset = va - w.start;
+    Some(Place {
+        handle: w.handle,
+        offset: (w.base_offset + offset) as u64,
+        wrap_offset: offset as u64,
+        gpu: w.gpu + offset as u64,
+        left: w.len - offset,
+        id: w.id,
+        wrap_id: w.wrap_id,
     })
 }
 
@@ -187,18 +467,16 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     };
     let va_u = va as usize;
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let (&first, w) = match map.range(..=va_u).next_back() {
-        Some((s, w)) if va_u - *s < w.len => (s, w),
-        _ => {
-            MISSES.fetch_add(1, Ordering::Relaxed);
-            note_miss();
-            return None;
-        }
+    let Some(Held { start: first, len: first_len, .. }) = map.holding(va_u, false) else {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        super::streaming::tick(super::streaming::C::WrapMiss);
+        note_miss();
+        return None;
     };
-    let first_end = first + w.len;
+    let first_end = first + first_len;
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
     // wrap follows it. Use its existing wrap + page-table pair directly.
-    let found = if first_end >= hi_limit || !map.contains_key(&first_end) {
+    let found = if first_end >= hi_limit || map.starts(first_end).is_none() {
         find(&map, va_u)
     } else {
         // Fast path for multi-wrap root views: if an existing span with a pair
@@ -212,7 +490,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 .range((lowest, 0)..=(va_u, usize::MAX))
                 .rev()
                 .find(|&(&(s, l), w)| {
-                    s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l)))
+                    s + l > va_u && w.id.is_some() && (s + l >= hi_limit || map.starts(s + l).is_none())
                 })
                 .map(|(&(s, _), w)| {
                     let offset = va_u - s;
@@ -234,8 +512,8 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             // cleanly at the first unmapped gap rather than failing.
             let mut run_end = first_end;
             while run_end < hi_limit {
-                let Some(next) = map.get(&run_end) else { break };
-                run_end += next.len;
+                let Some(next_len) = map.starts(run_end) else { break };
+                run_end += next_len;
             }
             span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| find(&map, va_u))
         }
@@ -406,10 +684,107 @@ struct CachedWrap {
     wrap_id: u64,
 }
 
+impl CachedWrap {
+    /// The place of `[va, end_need)` if this wrap holds all of it.
+    #[inline]
+    fn place(&self, va: u64, end_need: u64) -> Option<Place> {
+        (self.end != 0 && va >= self.start && end_need <= self.end).then(|| {
+            let d = va - self.start;
+            Place {
+                handle: self.handle,
+                offset: self.base_offset + d,
+                wrap_offset: d,
+                gpu: self.base_gpu + d,
+                left: (self.end - va) as usize,
+                id: self.id,
+                wrap_id: self.wrap_id,
+            }
+        })
+    }
+}
+
+/// mac (from macbox-gdk f69e6ff; `VICTORY_METAL_WRAP_CACHE=1`, off by
+/// default, `super::streaming`): sets of a thread's kept cache, by the 64 KiB
+/// page of the address looked up, two wraps each.
+const WRAP_CACHE_SETS: usize = 256;
+
+/// A wrap of the kept cache and the generation it was found in.
+#[derive(Clone, Copy, Default)]
+struct KeptWrap {
+    stamp: u64,
+    wrap: CachedWrap,
+}
+
+/// A thread's kept cache: the wrap found last and [`WRAP_CACHE_SETS`] sets
+/// of two, the one found later first. An entry counts while its stamp is the
+/// cache's, which changes when a wrap or span went since the cache was last
+/// entered ([`UNMAP_EPOCH`]) or the frame is another: wraps only come
+/// meanwhile, and one that comes changes no place in another.
+struct KeptWraps {
+    stamp: u64,
+    epoch: u64,
+    frame: u64,
+    last: KeptWrap,
+    sets: Box<[[KeptWrap; 2]]>,
+}
+
+impl KeptWraps {
+    fn new() -> Self {
+        Self {
+            stamp: 0,
+            epoch: 0,
+            frame: u64::MAX,
+            last: KeptWrap::default(),
+            sets: vec![[KeptWrap::default(); 2]; WRAP_CACHE_SETS].into_boxed_slice(),
+        }
+    }
+
+    /// Before a thread's lookups: what it holds counts on if no wrap went
+    /// and the frame is the same.
+    fn enter(&mut self, epoch: u64, frame: u64) {
+        if self.stamp == 0 || self.epoch != epoch || self.frame != frame {
+            (self.epoch, self.frame) = (epoch, frame);
+            self.stamp += 1;
+        }
+    }
+
+    fn find(&mut self, va: u64, end_need: u64) -> Option<Place> {
+        let stamp = self.stamp;
+        let of = |e: &KeptWrap| if e.stamp == stamp { e.wrap.place(va, end_need) } else { None };
+        if let Some(p) = of(&self.last) {
+            return Some(p);
+        }
+        let set = &mut self.sets[(va >> 16) as usize & (WRAP_CACHE_SETS - 1)];
+        if let Some(p) = of(&set[0]) {
+            self.last = set[0];
+            return Some(p);
+        }
+        if let Some(p) = of(&set[1]) {
+            set.swap(0, 1);
+            self.last = set[0];
+            return Some(p);
+        }
+        None
+    }
+
+    /// Keeps `wrap`, found for address `va`.
+    fn keep(&mut self, va: u64, wrap: CachedWrap) {
+        let entry = KeptWrap { stamp: self.stamp, wrap };
+        let set = &mut self.sets[(va >> 16) as usize & (WRAP_CACHE_SETS - 1)];
+        if !(set[0].stamp == entry.stamp && set[0].wrap.start == wrap.start) {
+            set[1] = set[0];
+        }
+        set[0] = entry;
+        self.last = entry;
+    }
+}
+
 struct WrapCache {
     active: u32,
     next: usize,
     entries: [CachedWrap; 8],
+    /// `VICTORY_METAL_WRAP_CACHE=1`: the kept cache, in place of `entries`.
+    kept: Option<Box<KeptWraps>>,
 }
 
 impl WrapCache {
@@ -426,6 +801,7 @@ impl WrapCache {
                 id: None,
                 wrap_id: 0,
             }; 8],
+            kept: None,
         }
     }
 }
@@ -441,12 +817,22 @@ pub(crate) struct WrapCacheGuard;
 
 impl WrapCacheGuard {
     pub(crate) fn enter() -> Self {
+        // mac (`VICTORY_METAL_WRAP_CACHE=1`): the kept cache in place of the
+        // eight entries. The caller holds `BUILDING`'s read lock, so no wrap
+        // goes between this look at `UNMAP_EPOCH` and the guard's end.
+        let kept = super::streaming::on(super::streaming::Switch::WrapCache);
         WRAP_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.active == 0 {
-                c.next = 0;
-                for e in &mut c.entries {
-                    e.end = 0;
+                if kept {
+                    let (epoch, frame) = (UNMAP_EPOCH.load(Ordering::Acquire), crate::frame::current());
+                    c.kept.get_or_insert_with(|| Box::new(KeptWraps::new())).enter(epoch, frame);
+                } else {
+                    c.kept = None;
+                    c.next = 0;
+                    for e in &mut c.entries {
+                        e.end = 0;
+                    }
                 }
             }
             c.active += 1;
@@ -457,7 +843,7 @@ impl WrapCacheGuard {
 
 impl Drop for WrapCacheGuard {
     fn drop(&mut self) {
-        WRAP_CACHE.with(|c| {
+        let ended = WRAP_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             c.active = c.active.saturating_sub(1);
             if c.active == 0 {
@@ -465,7 +851,12 @@ impl Drop for WrapCacheGuard {
                     e.end = 0;
                 }
             }
+            c.active == 0
         });
+        if ended {
+            // mac: this thread's lookups, for the frame line (`super::streaming`).
+            super::streaming::flush();
+        }
     }
 }
 
@@ -488,27 +879,17 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         return None;
     }
     if let Some(hit) = WRAP_CACHE.with(|c| {
-        let c = c.borrow();
+        let mut c = c.borrow_mut();
         if c.active == 0 {
             return None;
         }
         let end_need = va.checked_add(len.max(1))?;
-        for e in &c.entries {
-            if e.end != 0 && va >= e.start && end_need <= e.end {
-                let d = va - e.start;
-                return Some(Place {
-                    handle: e.handle,
-                    offset: e.base_offset + d,
-                    wrap_offset: d,
-                    gpu: e.base_gpu + d,
-                    left: (e.end - va) as usize,
-                    id: e.id,
-                    wrap_id: e.wrap_id,
-                });
-            }
+        if let Some(kept) = c.kept.as_mut() {
+            return kept.find(va, end_need);
         }
-        None
+        c.entries.iter().find_map(|e| e.place(va, end_need))
     }) {
+        super::streaming::tick(super::streaming::C::WrapCached);
         collect(hit.handle);
         return Some((hit, true));
     }
@@ -529,6 +910,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         },
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
+            super::streaming::tick(super::streaming::C::WrapMiss);
             note_miss();
             None
         }
@@ -542,8 +924,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                 if c.active > 0 {
                     let start = va - p.wrap_offset;
                     let end = va.saturating_add(p.left as u64);
-                    let idx = c.next;
-                    c.entries[idx] = CachedWrap {
+                    let wrap = CachedWrap {
                         start,
                         end,
                         base_offset: p.offset - p.wrap_offset,
@@ -552,7 +933,13 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                         id: p.id,
                         wrap_id: p.wrap_id,
                     };
-                    c.next = (idx + 1) & 7;
+                    if let Some(kept) = c.kept.as_mut() {
+                        kept.keep(va, wrap);
+                    } else {
+                        let idx = c.next;
+                        c.entries[idx] = wrap;
+                        c.next = (idx + 1) & 7;
+                    }
                 }
             });
         }
@@ -1268,7 +1655,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     wait_token
 }
 
-fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
+fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
     let mut removed = Removed::default();
     // Spans over any of it go first (with their typed views).
     {
@@ -1301,7 +1688,7 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
             removed.any_unmapped = true;
             let mut exposed = false;
             if let Some(id) = w.id {
-                let left = &*map;
+                let left = &map.map;
                 let (live, was_exposed) =
                     super::pages::unmap(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
                 if live {
@@ -1324,6 +1711,10 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
     }
     if removed.needs_wait {
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    if removed.any_unmapped {
+        // mac (`VICTORY_METAL_WRAP_CACHE=1`): the threads' kept caches may hold what went.
+        UNMAP_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     removed
 }
@@ -1355,25 +1746,165 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
 mod tests {
     use super::*;
 
-    fn map(wraps: &[(usize, usize, u64)]) -> BTreeMap<usize, Wrap> {
-        wraps
-            .iter()
-            .map(|&(at, len, gpu)| {
-                (
-                    at,
-                    Wrap {
-                        len,
-                        handle: at as u64,
-                        base_offset: 0,
-                        gpu,
-                        id: Some(at as u32 >> 16),
-                        wrap_id: at as u64,
-                        owned: true,
-                        touched: AtomicBool::new(false),
-                    },
-                )
-            })
-            .collect()
+    fn a_wrap(at: usize, len: usize, gpu: u64) -> Wrap {
+        Wrap {
+            len,
+            handle: at as u64,
+            base_offset: 0,
+            gpu,
+            id: Some(at as u32 >> 16),
+            wrap_id: at as u64,
+            owned: true,
+            touched: AtomicBool::new(false),
+        }
+    }
+
+    /// A table of its own (with the page directory where this thread's
+    /// `VICTORY_METAL_WRAP_DIR` is on).
+    fn map(wraps: &[(usize, usize, u64)]) -> WrapsTable {
+        let mut table = WrapsTable::new();
+        for &(at, len, gpu) in wraps {
+            table.insert(at, a_wrap(at, len, gpu));
+        }
+        table
+    }
+
+    /// mac (`VICTORY_METAL_WRAP_DIR=1`, from macbox-gdk f69e6ff): through the
+    /// page directory every address finds the wrap the tree finds, and every
+    /// start the wrap that starts there: wraps of whole pages, of several,
+    /// smaller than a page and sharing one, across a chunk's end; and again
+    /// after wraps went, a shared page's last wrap found without the tree.
+    #[test]
+    fn the_page_directory_finds_what_the_tree_finds() {
+        use crate::metal::streaming::{Switch, test_set};
+        const PAGE: usize = 1 << DIR_PAGE_SHIFT;
+        let chunk = DIR_CHUNK_PAGES * PAGE;
+        let wraps = [
+            (PAGE, 2 * PAGE, 0x9000_0000),
+            // Two wraps on one page, and one that begins on it and runs on.
+            (5 * PAGE, 0x4000, 0x7000_0000),
+            (5 * PAGE + 0x8000, 0x4000, 0x7100_0000),
+            (5 * PAGE + 0xc000, PAGE, 0x7200_0000),
+            // Not page-aligned, a page and a half.
+            (9 * PAGE + 0x1000, PAGE + 0x8000, 0x6000_0000),
+            // Across the end of a chunk, and far away.
+            (chunk - PAGE, 3 * PAGE, 0x5000_0000),
+            (7 * chunk + 3 * PAGE, PAGE, 0x4000_0000),
+        ];
+        let same = |tree: &WrapsTable, paged: &WrapsTable, what: &str| {
+            assert!(tree.dir.is_none() && paged.dir.is_some());
+            let mut ends: Vec<usize> = wraps.iter().flat_map(|&(at, len, _)| [at, at + len]).collect();
+            ends.extend([0, PAGE, 4 * PAGE, chunk, 8 * chunk]);
+            for &edge in &ends {
+                for va in [edge.saturating_sub(PAGE), edge.saturating_sub(1), edge, edge + 1, edge + 0x7fff, edge + PAGE] {
+                    assert_eq!(paged.holding(va, false), tree.holding(va, false), "{what}: the wrap holding {va:#x}");
+                    assert_eq!(paged.starts(va), tree.starts(va), "{what}: the wrap starting at {va:#x}");
+                }
+            }
+        };
+        let tree = {
+            let _off = test_set(Switch::WrapDir, false);
+            map(&wraps)
+        };
+        let paged = {
+            let _on = test_set(Switch::WrapDir, true);
+            map(&wraps)
+        };
+        same(&tree, &paged, "all wraps");
+        assert_eq!(paged.holding(5 * PAGE + 0x9000, false).map(|w| w.gpu), Some(0x7100_0000), "a shared page, by the tree");
+        assert_eq!(paged.holding(5 * PAGE + 0x5000, false), None, "a gap in a shared page");
+        let (mut tree, mut paged) = (tree, paged);
+        for gone in [5 * PAGE, 5 * PAGE + 0xc000, chunk - PAGE, PAGE] {
+            assert_eq!(tree.remove(&gone).map(|w| w.gpu), paged.remove(&gone).map(|w| w.gpu));
+            same(&tree, &paged, "after a wrap went");
+        }
+        let dir = paged.dir.as_ref().unwrap();
+        let slot = &dir[&0].slots[5];
+        assert!(slot.wraps == DirWraps::One && slot.held.start == 5 * PAGE + 0x8000, "the shared page holds one wrap again");
+        assert!(!dir.contains_key(&((chunk / PAGE) >> DIR_CHUNK_SHIFT)), "a chunk goes with its last wrap");
+        for (at, ..) in wraps {
+            let _ = (tree.remove(&at), paged.remove(&at));
+        }
+        assert!(paged.dir.as_ref().unwrap().is_empty() && paged.is_empty(), "nothing is left of the directory");
+    }
+
+    /// Wraps scattered over more chunks of addresses than the directory may
+    /// hold: it is given up, and every wrap is found through the tree.
+    #[test]
+    fn a_page_directory_of_too_many_chunks_is_given_up() {
+        use crate::metal::streaming::{Switch, test_set};
+        let _on = test_set(Switch::WrapDir, true);
+        let chunk = DIR_CHUNK_PAGES << DIR_PAGE_SHIFT;
+        let wraps: Vec<(usize, usize, u64)> = (1..=DIR_CHUNKS_MOST + 1).map(|k| (k * chunk, 0x1_0000, (k as u64) << 32)).collect();
+        let mut m = map(&wraps[..DIR_CHUNKS_MOST]);
+        assert_eq!(m.dir.as_ref().map(|d| d.len()), Some(DIR_CHUNKS_MOST));
+        let (at, len, gpu) = wraps[DIR_CHUNKS_MOST];
+        m.insert(at, a_wrap(at, len, gpu));
+        assert!(m.dir.is_none() && m.given_up, "one chunk too many");
+        for &(at, _, gpu) in &wraps {
+            assert_eq!(find(&m, at + 0x8000).map(|p| p.gpu), Some(gpu + 0x8000));
+        }
+        m.insert(0x1_0000, a_wrap(0x1_0000, 0x1_0000, 7));
+        assert!(m.dir.is_none(), "and not begun again");
+        assert_eq!(m.starts(0x1_0000), Some(0x1_0000));
+    }
+
+    /// A lookup that hands a wrap out marks it (`Wrap::touched`, what an
+    /// unmapping waits for the GPU by), through the page directory too.
+    #[test]
+    fn a_lookup_through_the_directory_marks_its_wrap_as_handed_out() {
+        use crate::metal::streaming::{Switch, test_set};
+        let _on = test_set(Switch::WrapDir, true);
+        let m = map(&[(0x1_0000, 0x2_0000, 0x9000_0000)]);
+        assert!(m.holding(0x1_8000, false).is_some());
+        assert!(!m[&0x1_0000].touched.load(Ordering::Acquire), "looked at only");
+        assert_eq!(find(&m, 0x2_8000).map(|p| (p.gpu, p.left)), Some((0x9001_8000, 0x8000)));
+        assert!(m[&0x1_0000].touched.load(Ordering::Acquire), "handed out");
+        assert_eq!(find(&m, 0x2_8000).map(|p| p.wrap_offset), Some(0x1_8000), "and again, the page marked");
+    }
+
+    /// mac (`VICTORY_METAL_WRAP_CACHE=1`, from macbox-gdk f69e6ff): the kept
+    /// cache gives a wrap's places while its generation lasts: the wrap found
+    /// last, two wraps a set (a third puts out the one found first), nothing
+    /// once a wrap went or the frame is another.
+    #[test]
+    fn the_kept_cache_holds_two_wraps_a_set_until_a_wrap_goes() {
+        let wrap = |start: u64, gpu: u64| CachedWrap {
+            start,
+            end: start + 0x1_0000,
+            base_offset: 0x100,
+            base_gpu: gpu,
+            handle: start,
+            id: Some(7),
+            wrap_id: start,
+        };
+        let stride = (WRAP_CACHE_SETS as u64) << 16;
+        let (a, b, c) = (0x1000_0000u64, 0x1000_0000 + stride, 0x1000_0000 + 2 * stride);
+        let mut kept = KeptWraps::new();
+        kept.enter(5, 100);
+        assert!(kept.find(a + 0x400, a + 0x500).is_none(), "empty");
+        kept.keep(a + 0x400, wrap(a, 0x9000_0000));
+        let p = kept.find(a + 0x400, a + 0x500).expect("the wrap found last");
+        assert_eq!((p.gpu, p.offset, p.wrap_offset, p.left, p.id), (0x9000_0400, 0x500, 0x400, 0xfc00, Some(7)));
+        assert!(kept.find(a + 0xff00, a + 0x1_0100).is_none(), "a range past the wrap's end");
+        kept.keep(b, wrap(b, 0x8000_0000));
+        assert_eq!(kept.find(a, a + 1).map(|p| p.gpu), Some(0x9000_0000), "the set's second");
+        assert_eq!(kept.find(b + 8, b + 9).map(|p| p.gpu), Some(0x8000_0008));
+        // A third wrap of the set puts out the one found first of the two (a: b was found after it).
+        kept.keep(c, wrap(c, 0x7000_0000));
+        assert_eq!(kept.find(b, b + 1).map(|p| p.gpu), Some(0x8000_0000));
+        assert_eq!(kept.find(c, c + 1).map(|p| p.gpu), Some(0x7000_0000));
+        assert!(kept.find(a, a + 1).is_none(), "put out");
+        // The same wrap found again takes its own entry.
+        kept.keep(c + 0x10, wrap(c, 0x7000_0000));
+        assert_eq!(kept.find(b, b + 1).map(|p| p.gpu), Some(0x8000_0000), "the other stays");
+        kept.enter(5, 100);
+        assert_eq!(kept.find(c, c + 1).map(|p| p.gpu), Some(0x7000_0000), "kept from one entry to the next");
+        kept.enter(6, 100);
+        assert!(kept.find(c, c + 1).is_none() && kept.find(b, b + 1).is_none(), "a wrap went");
+        kept.keep(b, wrap(b, 0x8000_0000));
+        kept.enter(6, 101);
+        assert!(kept.find(b, b + 1).is_none(), "another frame");
     }
 
     #[test]
