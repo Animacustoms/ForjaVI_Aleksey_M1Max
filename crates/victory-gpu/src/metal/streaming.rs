@@ -30,11 +30,25 @@
 //!   parallel bands begin on a micro tile. Smaller blocks are walked by rows
 //!   as without the switch (they measured slower block by block).
 //!
+//! One switch more that `VICTORY_METAL_STREAM_FAST` does not turn on (it
+//! came after that one was measured): only its own variable does.
+//!
+//! - `VICTORY_METAL_TAKE_DIRTY_BATCH` (from macbox-gdk 25076a8, 60c3ac4): the
+//!   dirty pages of the textures a look goes through are taken together
+//!   (`super::texture::take_dirty_batch`, `crate::watch::Tracked::take_many`:
+//!   one hold of the guard lock for up to 1,024 pages, a page several
+//!   textures hold guarded once, pages next to each other in one protection
+//!   call), where each texture's take holds the lock and protects its pages
+//!   on its own otherwise.
+//!
 //! The line, "metal streaming split", beside "metal upload split" and "metal
 //! heap sync split" (`super::upload_stats`), per frame: the wrap lookups by
 //! how they were answered, the texture views by how they were found, the
-//! upload queue's entries, the first uploads' hashing, and the subresources
-//! and bands detiled block by block. Log only; plain std.
+//! upload queue's entries, the first uploads' hashing, the subresources
+//! and bands detiled block by block, and with
+//! `VICTORY_METAL_TAKE_DIRTY_BATCH=1` the textures whose dirty pages were
+//! taken together (`batch_used`) and those taken one by one all the same
+//! (`batch_fallback`, by the reason). Log only; plain std.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -49,9 +63,11 @@ pub(crate) enum Switch {
     UploadQueue,
     HashOnePass,
     DetileMacro,
+    /// Not one of [`ALL`]'s ([`PARTS`]): on by its own variable only.
+    TakeDirtyBatch,
 }
 
-const SWITCHES: usize = Switch::DetileMacro as usize + 1;
+const SWITCHES: usize = Switch::TakeDirtyBatch as usize + 1;
 
 /// Each switch's variable.
 pub(crate) const NAMES: [&str; SWITCHES] = [
@@ -60,10 +76,21 @@ pub(crate) const NAMES: [&str; SWITCHES] = [
     "VICTORY_METAL_UPLOAD_QUEUE",
     "VICTORY_METAL_HASH_ONE_PASS",
     "VICTORY_METAL_DETILE_MACRO",
+    "VICTORY_METAL_TAKE_DIRTY_BATCH",
 ];
 
-/// The variable that turns on every switch not named itself.
+/// The variable that turns on every one of the first [`PARTS`] switches not
+/// named itself.
 pub(crate) const ALL: &str = "VICTORY_METAL_STREAM_FAST";
+
+/// The switches [`ALL`] stands for: the ones before `TakeDirtyBatch`.
+const PARTS: usize = Switch::DetileMacro as usize + 1;
+
+/// Switch `index` as the environment's variables `own` (its own) and `all`
+/// ([`ALL`]'s) set it.
+fn said(index: usize, own: Option<&OsStr>, all: Option<&OsStr>) -> bool {
+    rule(own, if index < PARTS { all } else { None })
+}
 
 /// Whether a switch is on: as its own variable says where it is set (`0`
 /// off, anything else on), else as the one for all of them says.
@@ -79,10 +106,20 @@ fn states() -> &'static [bool; SWITCHES] {
     static ON: OnceLock<[bool; SWITCHES]> = OnceLock::new();
     ON.get_or_init(|| {
         let all = std::env::var_os(ALL);
-        let on = NAMES.map(|name| rule(std::env::var_os(name).as_deref(), all.as_deref()));
+        let on: [bool; SWITCHES] =
+            std::array::from_fn(|i| said(i, std::env::var_os(NAMES[i]).as_deref(), all.as_deref()));
         // The detiler's switch is `victory_formats`' own.
         victory_formats::texture::set_macrotiles(on[Switch::DetileMacro as usize]);
-        if all.is_some() || on.contains(&true) {
+        if on[Switch::TakeDirtyBatch as usize] {
+            tracing::info!(
+                together = crate::watch::take_many_allowed(),
+                "VICTORY_METAL_TAKE_DIRTY_BATCH=1 (from macbox-gdk 25076a8, 60c3ac4): the dirty pages of the textures a \
+                 look goes through are taken together, in one hold of the guard lock (`together` false: \
+                 VICTORY_HOT_OPEN or VICTORY_NMT_PAGES decides per take, so every texture is taken one by one as \
+                 without the switch); the frame line's \"metal streaming split\" counts them (batch_used, batch_fallback)"
+            );
+        }
+        if all.is_some() || on[..PARTS].contains(&true) {
             tracing::info!(
                 wrap_dir = on[Switch::WrapDir as usize],
                 wrap_cache = on[Switch::WrapCache as usize],
@@ -178,13 +215,34 @@ pub(crate) enum C {
     PagesAgainBytes,
     /// Subresources and bands detiled block by block (`victory_formats`).
     Macro,
+    /// `VICTORY_METAL_TAKE_DIRTY_BATCH=1` (`super::texture::take_dirty_batch`):
+    /// textures whose dirty pages were taken together, and the batches they
+    /// were taken in.
+    TakeBatched,
+    TakeBatches,
+    /// With the switch on, textures looked at one by one all the same, and
+    /// of them by the reason: another switch decides per take
+    /// (`crate::watch::take_many_allowed`: every texture of the look),
+    /// memory with no write watch (its checksum), a tracker another thread
+    /// held, a look of one texture.
+    TakeAlone,
+    TakeAloneSwitch,
+    TakeAloneUntracked,
+    TakeAloneBusy,
+    TakeAloneOne,
 }
 
-const COUNTERS: usize = C::Macro as usize + 1;
+const COUNTERS: usize = C::TakeAloneOne as usize + 1;
 static N: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
     N[c as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Tests: what `c` holds now (other tests and a frame line may add to it or take it meanwhile).
+#[cfg(test)]
+pub(crate) fn counted(c: C) -> u64 {
+    N[c as usize].load(Ordering::Relaxed)
 }
 
 /// The counters of what happens per slot (wrap lookups, texture views,
@@ -246,7 +304,9 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
         "wrap lookups {:.0} (cache {:.0}, page directory {:.0}, tree {:.0}, no wrap {:.0}); texture views {:.0} (the \
          texture {:.0}, kept {:.0}, made {:.2}); first uploads queued {:.1} (already queued {:.1}), viewed listed at \
          the slot {:.2}, at the look {:.2}; first hashes {:.1} subresources, {:.2} MB, page hashes in the same pass \
-         {:.1}, again {:.1} ({:.2} MB); detiled block by block {:.1}",
+         {:.1}, again {:.1} ({:.2} MB); detiled block by block {:.1}; dirty pages taken together: batch_used {:.1} \
+         textures in {:.2} batches, batch_fallback {:.1} (other switches {:.1}, untracked {:.1}, busy {:.1}, a look of \
+         one {:.1})",
         n(C::WrapCached) + n(C::WrapDir) + n(C::WrapTree) + n(C::WrapMiss),
         n(C::WrapCached),
         n(C::WrapDir),
@@ -266,6 +326,13 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
         n(C::PagesAgain),
         n(C::PagesAgainBytes) / 1048576.0,
         n(C::Macro),
+        n(C::TakeBatched),
+        n(C::TakeBatches),
+        n(C::TakeAlone),
+        n(C::TakeAloneSwitch),
+        n(C::TakeAloneUntracked),
+        n(C::TakeAloneBusy),
+        n(C::TakeAloneOne),
     )
 }
 
@@ -288,6 +355,12 @@ mod tests {
         assert!(rule(Some(one), Some(zero)), "its own 1 turns it on");
         assert!(rule(Some(one), None));
         assert!(rule(Some(empty), None), "set to anything but 0 is on, as the other switches are");
+        // The one for all stands for the first five only.
+        let batch = Switch::TakeDirtyBatch as usize;
+        assert!(said(Switch::DetileMacro as usize, None, Some(one)));
+        assert!(!said(batch, None, Some(one)), "not turned on by the one for all");
+        assert!(said(batch, Some(one), None) && said(batch, Some(one), Some(zero)), "by its own variable");
+        assert!(!said(batch, Some(zero), Some(one)));
     }
 
     /// What the run's switches are is what the environment's variables say
@@ -296,7 +369,7 @@ mod tests {
     fn the_switches_are_what_the_environment_says() {
         let all = std::env::var_os(ALL);
         for (i, name) in NAMES.iter().enumerate() {
-            let said = rule(std::env::var_os(name).as_deref(), all.as_deref());
+            let said = said(i, std::env::var_os(name).as_deref(), all.as_deref());
             assert_eq!(states()[i], said, "{name}");
             println!("{name}: {}", if said { "on" } else { "off" });
         }
@@ -323,12 +396,25 @@ mod tests {
         t[C::QueuedAlready as usize] = 30;
         t[C::FirstBytes as usize] = 4 << 20;
         t[C::Macro as usize] = 6;
+        t[C::TakeBatched as usize] = 900;
+        t[C::TakeBatches as usize] = 2;
+        t[C::TakeAlone as usize] = 12;
+        t[C::TakeAloneUntracked as usize] = 8;
+        t[C::TakeAloneBusy as usize] = 2;
+        t[C::TakeAloneOne as usize] = 2;
         let text = line(&t, 2.0);
         assert!(text.starts_with("wrap lookups 200 (cache 150, page directory 40, tree 10, no wrap 0); "), "{text}");
         assert!(text.contains("texture views 25 (the texture 0, kept 25, made 0.00)"), "{text}");
         assert!(text.contains("first uploads queued 5.0 (already queued 15.0)"), "{text}");
         assert!(text.contains("2.00 MB, page hashes in the same pass 0.0"), "{text}");
-        assert!(text.ends_with("detiled block by block 3.0"), "{text}");
+        assert!(text.contains("detiled block by block 3.0; "), "{text}");
+        assert!(
+            text.ends_with(
+                "batch_used 450.0 textures in 1.00 batches, batch_fallback 6.0 (other switches 0.0, untracked 4.0, busy \
+                 1.0, a look of one 1.0)"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
