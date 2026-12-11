@@ -1543,6 +1543,9 @@ pub(crate) mod metal;
 mod library;
 #[cfg(windows)]
 mod make;
+// mac: a frame's waiting for pipelines, for all its threads together.
+#[cfg(windows)]
+mod frame_wait;
 #[cfg(windows)]
 pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]

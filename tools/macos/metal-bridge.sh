@@ -4542,6 +4542,21 @@ static NTSTATUS submit(void *p)
         if (serial_compute < 0) {
             const char *v = getenv("VICTORY_METAL_SERIAL_COMPUTE");
             serial_compute = (!v || strcmp(v, "0") != 0);
+            // Three switches act on serial encoders only (`serial_compute &&` at each of them below): with
+            // VICTORY_METAL_SERIAL_COMPUTE=0 they change nothing, which is said once, with the ones this run sets
+            // (tools/macos/forjavi-play.sh sets all three in its recommended profile).
+            if (!serial_compute) {
+                const char *pipes = getenv("VICTORY_METAL_CONCURRENT_PIPES"), *run = getenv("VICTORY_METAL_CONCURRENT_RUN");
+                const char *no_bar = getenv("VICTORY_METAL_SERIAL_NO_BARRIER");
+                const int pipes_set = pipes && pipes[0], run_set = run && atoi(run) > 0, no_bar_set = no_bar && strcmp(no_bar, "0") != 0;
+                fprintf(stderr, "victory_metal: WARNING: VICTORY_METAL_SERIAL_COMPUTE=0: every compute encoder dispatches concurrently and "
+                        "every barrier the title asks for inside one is sent. Switches that act on serial encoders only do nothing in "
+                        "this run: VICTORY_METAL_CONCURRENT_PIPES (%s), VICTORY_METAL_CONCURRENT_RUN (%s), "
+                        "VICTORY_METAL_SERIAL_NO_BARRIER (%s)\n",
+                        pipes_set ? "set: its pipelines get no encoder of their own" : "not set",
+                        run_set ? "set: no run of dispatches is told apart" : "not set",
+                        no_bar_set ? "set: no barrier is left out" : "not set");
+            }
         }
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {

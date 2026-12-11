@@ -10,7 +10,10 @@
 //! A first use queues the pipeline and waits for it within a budget per
 //! frame, so the cheap ones (menus, one-off passes such as a colour-grading
 //! bake) are there at once as before; past the budget a draw or dispatch
-//! whose pipeline is not ready is dropped, as an untranslated one is.
+//! whose pipeline is not ready is dropped, as an untranslated one is. The
+//! budget is one for all the frame's threads (`super::frame_wait`), and a
+//! pipeline is waited for one budget in all: one not made within it is not
+//! waited for in later frames ([`wait_within`]).
 //! Pipelines a draw waits for go ahead of those started early (at the
 //! title's creation, because an earlier run drew them).
 //!
@@ -28,6 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::frame_wait::FrameWait;
 use super::host::{GraphicsState, HostPipeline};
 use super::screen;
 
@@ -57,6 +61,10 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// How long draws have waited for it in vain so far, in microseconds
+    /// ([`wait`]: one frame's allowance in all, then it is not waited for
+    /// again).
+    waited_us: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -97,6 +105,7 @@ impl Pending {
             pull: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         }
     }
 
@@ -355,29 +364,60 @@ fn wait(p: &Pending, frame: u64) {
     if p.screen && wait_long(p) {
         return;
     }
-    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-    static WAITED_US: AtomicU64 = AtomicU64::new(0);
-    if FRAME.swap(frame, Ordering::Relaxed) != frame {
-        WAITED_US.store(0, Ordering::Relaxed);
+    static FRAME: FrameWait = FrameWait::new();
+    wait_within(p, frame, budget(), &FRAME);
+}
+
+/// [`wait`] with the waiting a frame is `allowed` and the frames' waiting so
+/// far given (`frames`); how long this thread waited.
+///
+/// The frame's allowance is one for all its threads, taken before the wait
+/// and not counted after it (`super::frame_wait`): threads that wait side
+/// by side end together. And a pipeline is waited for one allowance in all,
+/// over every frame and thread: one that is still not made after that (a
+/// compile that takes seconds, or never ends) is not waited for again, and
+/// its draws are left out until a worker has made it, where each frame
+/// waited its whole allowance for it anew before.
+fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -> Duration {
+    let own = allowed.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+    if own.is_zero() {
+        return Duration::ZERO;
     }
-    let left = budget().saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
+    let Some(left) = frames.enter(frame, started, allowed) else {
+        return Duration::ZERO;
+    };
+    let left = left.min(own);
+    {
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while p.made.get().is_none() {
+            let rest = left.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = done
+                .wait_timeout(held, rest)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        held = done
-            .wait_timeout(held, rest)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    if crate::metal::on() {
-        crate::metal::waits::add(crate::metal::waits::Wait::Pipeline, started.elapsed());
+    let ended = Instant::now();
+    let waited = ended.saturating_duration_since(started);
+    if p.made.get().is_none() {
+        p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        if own <= waited {
+            tracing::debug!(shaders = ?p.shaders, ms = allowed.as_millis() as u64, "a pipeline was not made within the waiting allowed; not waited for again");
+        }
     }
+    // The frame line's `pipeline_wait`: how long the frame was held up, counted
+    // once for the threads that waited together.
+    if let Some(held_up) = frames.leave(frame, ended)
+        && crate::metal::on()
+    {
+        crate::metal::waits::add(crate::metal::waits::Wait::Pipeline, held_up);
+    }
+    waited
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -618,6 +658,54 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline no worker makes (never queued here) is waited for one
+    /// allowance in all, and then never again: not in a later frame, whose
+    /// allowance stays whole for the others. A frame whose allowance is
+    /// used up waits for no pipeline.
+    #[test]
+    fn a_pipeline_not_made_in_time_is_not_waited_for_again() {
+        let never = || Pending::new(Vec::new(), None, &[]);
+        let (stuck, other) = (never(), never());
+        let frames = FrameWait::new();
+        let allowed = Duration::from_millis(30);
+        let waited = wait_within(&stuck, 5, allowed, &frames);
+        assert!(waited >= allowed, "the whole allowance: {waited:?}");
+        assert!(stuck.made.get().is_none());
+        // Frame 5 has none left, for any pipeline.
+        assert_eq!(wait_within(&other, 5, allowed, &frames), Duration::ZERO);
+        assert_eq!(other.waited_us.load(Ordering::Relaxed), 0);
+        // Frame 6 has its own, but not for the one that had its turn.
+        assert_eq!(wait_within(&stuck, 6, allowed, &frames), Duration::ZERO);
+        assert_eq!(frames.enter(6, Instant::now(), allowed), Some(allowed), "frame 6's allowance is untouched");
+        assert!(frames.leave(6, Instant::now()).is_some());
+        // No waiting allowed at all (`VICTORY_PIPELINE_WAIT_MS=0`): none.
+        assert_eq!(wait_within(&other, 7, Duration::ZERO, &frames), Duration::ZERO);
+    }
+
+    /// A pipeline made while a draw waits for it ends the wait, and what
+    /// the frame did not use is left for the next wait in it.
+    #[test]
+    fn a_wait_ends_when_the_pipeline_is_made() {
+        let p = Arc::new(Pending::new(Vec::new(), None, &[]));
+        let frames = FrameWait::new();
+        let allowed = Duration::from_secs(20);
+        let maker = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                p.make();
+            })
+        };
+        let waited = wait_within(&p, 9, allowed, &frames);
+        maker.join().unwrap();
+        assert!(p.made.get().is_some());
+        assert!(waited < Duration::from_secs(10), "not the whole allowance: {waited:?}");
+        assert_eq!(p.waited_us.load(Ordering::Relaxed), 0, "a wait that was met is not held against it");
+        let left = frames.enter(9, Instant::now(), allowed).expect("some left");
+        assert!(left > Duration::from_secs(10) && left <= allowed, "{left:?}");
+        assert!(frames.leave(9, Instant::now()).is_some());
     }
 
     /// A vertex shader with no vertex input and no depth is a pass over the
