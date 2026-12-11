@@ -30,7 +30,7 @@
 //!   parallel bands begin on a micro tile. Smaller blocks are walked by rows
 //!   as without the switch (they measured slower block by block).
 //!
-//! Two switches more that `VICTORY_METAL_STREAM_FAST` does not turn on (they
+//! Four switches more that `VICTORY_METAL_STREAM_FAST` does not turn on (they
 //! came after that one was measured): only their own variables do.
 //!
 //! - `VICTORY_METAL_TAKE_DIRTY_BATCH` (from macbox-gdk 25076a8, 60c3ac4): the
@@ -51,6 +51,22 @@
 //!   plans the uploads. The second phase's work is shared out among its
 //!   threads by the bytes each texture has to read (`detile_weight`), by its
 //!   texels otherwise.
+//! - `VICTORY_METAL_DIRECT_READ` (from macbox-gdk 60c3ac4, 68188b2, 7a267fd,
+//!   9344fd0, 960466e): a look's second phase reads the title's memory
+//!   itself where it lies in a direct-mapped Metal physical reservation
+//!   (`crate::watch::with_metal_physical_read`) and a wrap holds it: a
+//!   written page is hashed where it is, and the bytes to detile are copied
+//!   by a plain copy, where every read goes through the kernel otherwise
+//!   (`crate::host::copy_mapped`, which reports an unmapped page instead of
+//!   faulting, and stays the way for everything else). The reservations and
+//!   the wraps are looked up once for the textures a thread goes through.
+//! - `VICTORY_METAL_VIEWED_FAST` (from macbox-gdk 9344fd0, c6b97b8): the list
+//!   of viewed textures is walked under its lock for reading, an entry whose
+//!   kept write-watch bit is clean passed over without its texture being
+//!   read; every eighth frame it is walked for writing as otherwise, and the
+//!   entries no slot views are taken out. A texture no slot views keeps its
+//!   place and its tracker for 30 frames, and the trackers of those taken
+//!   out are dropped 32 a frame at most.
 //!
 //! The line, "metal streaming split", beside "metal upload split" and "metal
 //! heap sync split" (`super::upload_stats`), per frame: the wrap lookups by
@@ -61,7 +77,11 @@
 //! taken together (`batch_used`) and those taken one by one all the same
 //! (`batch_fallback`, by the reason), and with `VICTORY_METAL_DETILE_FAST=1`
 //! the pages found all zeros without a hash and the looks that planned
-//! nothing. Log only; plain std.
+//! nothing; the second phase's reads of title memory, made in place
+//! (`VICTORY_METAL_DIRECT_READ=1`) and through the kernel (counted without
+//! the switch too); and with `VICTORY_METAL_VIEWED_FAST=1` the entries passed
+//! over by their kept bit and the trackers whose drop was put off and made.
+//! Log only; plain std.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -80,9 +100,11 @@ pub(crate) enum Switch {
     TakeDirtyBatch,
     /// As `TakeDirtyBatch`: on by its own variable only.
     DetileFast,
+    DirectRead,
+    ViewedFast,
 }
 
-const SWITCHES: usize = Switch::DetileFast as usize + 1;
+const SWITCHES: usize = Switch::ViewedFast as usize + 1;
 
 /// Each switch's variable.
 pub(crate) const NAMES: [&str; SWITCHES] = [
@@ -93,6 +115,8 @@ pub(crate) const NAMES: [&str; SWITCHES] = [
     "VICTORY_METAL_DETILE_MACRO",
     "VICTORY_METAL_TAKE_DIRTY_BATCH",
     "VICTORY_METAL_DETILE_FAST",
+    "VICTORY_METAL_DIRECT_READ",
+    "VICTORY_METAL_VIEWED_FAST",
 ];
 
 /// The variable that turns on every one of the first [`PARTS`] switches not
@@ -142,6 +166,24 @@ fn states() -> &'static [bool; SWITCHES] {
                  was all zeros is compared with zeros before it is hashed, and a look that finds no page changed plans \
                  nothing; the second phase's work is shared out by the bytes to read; the frame line's \"metal streaming \
                  split\" counts them (zero pages not hashed, looks that planned nothing)"
+            );
+        }
+        if on[Switch::DirectRead as usize] {
+            tracing::info!(
+                "VICTORY_METAL_DIRECT_READ=1 (from macbox-gdk 60c3ac4, 68188b2, 7a267fd, 9344fd0, 960466e): a look's second \
+                 phase reads title memory itself where it lies in a direct-mapped Metal physical reservation and a wrap \
+                 holds it (a written page hashed in place, the bytes to detile copied plainly), and through the kernel \
+                 everywhere else; the reservations and wraps are looked up once per thread of the phase; the frame line's \
+                 \"metal streaming split\" counts both kinds of read (direct read: in place, through the kernel)"
+            );
+        }
+        if on[Switch::ViewedFast as usize] {
+            tracing::info!(
+                "VICTORY_METAL_VIEWED_FAST=1 (from macbox-gdk 9344fd0, c6b97b8): the viewed textures are walked under \
+                 their list's lock for reading, entries with a clean kept write-watch bit passed over, and every eighth \
+                 frame for writing with the dead entries taken out; a texture no slot views keeps its tracker for 30 \
+                 frames, and trackers are dropped 32 a frame at most; the frame line's \"metal streaming split\" counts \
+                 them (viewed fast: passed over, detaches put off and made)"
             );
         }
         if all.is_some() || on[..PARTS].contains(&true) {
@@ -261,9 +303,29 @@ pub(crate) enum C {
     /// found no page changed and left out the walk that plans its uploads.
     ZeroPages,
     CleanLooks,
+    /// A look's second phase (`super::texture`): its reads of title memory
+    /// made in place (`VICTORY_METAL_DIRECT_READ=1`: a page hashed where it
+    /// is, a run copied plainly) and their bytes, and those made through the
+    /// kernel (`crate::host::copy_mapped`) and theirs, with the switch or
+    /// without.
+    DirectReads,
+    DirectBytes,
+    KernelReads,
+    KernelBytes,
+    /// Frees of memory in a direct-mapped reservation that waited for a
+    /// thread reading there (`crate::watch::metal_physical_freeing`), and
+    /// the microseconds they waited.
+    DirectFreeWaits,
+    DirectFreeWaitUs,
+    /// `VICTORY_METAL_VIEWED_FAST=1`: entries of the viewed list passed over
+    /// by their kept bit, trackers of entries taken out whose drop was put
+    /// off, and trackers dropped from those put off.
+    ViewedPassed,
+    DetachDeferred,
+    DetachDropped,
 }
 
-const COUNTERS: usize = C::CleanLooks as usize + 1;
+const COUNTERS: usize = C::DetachDropped as usize + 1;
 static N: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -337,7 +399,9 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
          the slot {:.2}, at the look {:.2}; first hashes {:.1} subresources, {:.2} MB, page hashes in the same pass \
          {:.1}, again {:.1} ({:.2} MB); detiled block by block {:.1}; dirty pages taken together: batch_used {:.1} \
          textures in {:.2} batches, batch_fallback {:.1} (other switches {:.1}, untracked {:.1}, busy {:.1}, a look of \
-         one {:.1}); detile fast: zero pages not hashed {:.1}, looks that planned nothing {:.1}",
+         one {:.1}); detile fast: zero pages not hashed {:.1}, looks that planned nothing {:.1}; direct read: in place \
+         {:.1} reads, {:.2} MB, through the kernel {:.1} reads, {:.2} MB, frees that waited {:.3} ({:.3} ms); viewed \
+         fast: passed over {:.0}, detaches put off {:.2}, made {:.2}",
         n(C::WrapCached) + n(C::WrapDir) + n(C::WrapTree) + n(C::WrapMiss),
         n(C::WrapCached),
         n(C::WrapDir),
@@ -366,6 +430,15 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
         n(C::TakeAloneOne),
         n(C::ZeroPages),
         n(C::CleanLooks),
+        n(C::DirectReads),
+        n(C::DirectBytes) / 1048576.0,
+        n(C::KernelReads),
+        n(C::KernelBytes) / 1048576.0,
+        n(C::DirectFreeWaits),
+        n(C::DirectFreeWaitUs) / 1000.0,
+        n(C::ViewedPassed),
+        n(C::DetachDeferred),
+        n(C::DetachDropped),
     )
 }
 
@@ -398,6 +471,12 @@ mod tests {
         assert_eq!(NAMES[detile], "VICTORY_METAL_DETILE_FAST");
         assert!(!said(detile, None, Some(one)), "not turned on by the one for all");
         assert!(!said(detile, None, None) && said(detile, Some(one), None), "off unless its own variable says");
+        for (switch, name) in [(Switch::DirectRead, "VICTORY_METAL_DIRECT_READ"), (Switch::ViewedFast, "VICTORY_METAL_VIEWED_FAST")] {
+            let index = switch as usize;
+            assert_eq!(NAMES[index], name);
+            assert!(!said(index, None, Some(one)), "{name}: not turned on by the one for all");
+            assert!(!said(index, None, None) && said(index, Some(one), None), "{name}: off unless its own variable says");
+        }
     }
 
     /// What the run's switches are is what the environment's variables say
@@ -441,6 +520,15 @@ mod tests {
         t[C::TakeAloneOne as usize] = 2;
         t[C::ZeroPages as usize] = 40;
         t[C::CleanLooks as usize] = 14;
+        t[C::DirectReads as usize] = 600;
+        t[C::DirectBytes as usize] = 32 << 20;
+        t[C::KernelReads as usize] = 24;
+        t[C::KernelBytes as usize] = 1 << 20;
+        t[C::DirectFreeWaits as usize] = 1;
+        t[C::DirectFreeWaitUs as usize] = 3000;
+        t[C::ViewedPassed as usize] = 5000;
+        t[C::DetachDeferred as usize] = 80;
+        t[C::DetachDropped as usize] = 64;
         let text = line(&t, 2.0);
         assert!(text.starts_with("wrap lookups 200 (cache 150, page directory 40, tree 10, no wrap 0); "), "{text}");
         assert!(text.contains("texture views 25 (the texture 0, kept 25, made 0.00)"), "{text}");
@@ -454,7 +542,15 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.ends_with("detile fast: zero pages not hashed 20.0, looks that planned nothing 7.0"), "{text}");
+        assert!(text.contains("detile fast: zero pages not hashed 20.0, looks that planned nothing 7.0; "), "{text}");
+        assert!(
+            text.contains(
+                "direct read: in place 300.0 reads, 16.00 MB, through the kernel 12.0 reads, 0.50 MB, frees that waited \
+                 0.500 (1.500 ms); "
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("viewed fast: passed over 2500, detaches put off 40.00, made 32.00"), "{text}");
     }
 
     #[test]

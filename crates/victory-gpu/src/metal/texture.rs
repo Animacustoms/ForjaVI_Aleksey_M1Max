@@ -16,7 +16,7 @@
 //! misses (untracked memory) is not uploaded.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -382,9 +382,92 @@ pub(crate) fn evict_unused(frame: u64) {
         drop(evicted);
     }
 }
+/// A viewed texture's place in [`VIEWED`].
+///
+/// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0): with a copy
+/// of its tracker's write-watch bit, kept while a look may pass the texture
+/// over as long as the bit is clean: it was uploaded before, no finer mip
+/// waits, and its memory has a tracker with a bit. A look then asks the bit
+/// alone ([`ViewedEntry::kept_clean`]) and reads nothing of the texture (each
+/// is somewhere else in memory; the reference counts over 30,000 viewed). The
+/// bit is forgotten ([`ViewedEntry::keep`]) at the next look that reads the
+/// texture and finds one of the three no longer so; a look reads it when the
+/// kept bit says written, when none is kept, and every texture in the walk
+/// that takes entries out ([`scan_all`]).
+struct ViewedEntry {
+    tex: Arc<MetalTexture>,
+    /// `u32::MAX`: none kept.
+    bit: AtomicU32,
+}
+
+impl ViewedEntry {
+    fn new(tex: Arc<MetalTexture>) -> Self {
+        Self { tex, bit: AtomicU32::new(u32::MAX) }
+    }
+
+    /// Keeps `bit` (its texture's tracker's now, `u32::MAX` for none) if a
+    /// look may pass the entry over while it is clean (`passable`), else
+    /// forgets the one kept.
+    fn keep(&self, passable: bool, bit: u32) {
+        let bit = if passable { bit } else { u32::MAX };
+        if self.bit.load(Ordering::Relaxed) != bit {
+            self.bit.store(bit, Ordering::Relaxed);
+        }
+    }
+
+    /// What the kept bit says, asked of `clean` (`crate::watch::clean_bit`):
+    /// `Some(true)` to pass the entry over, `Some(false)` written since its
+    /// pages were taken, `None` with no bit kept.
+    fn kept_clean(&self, clean: impl Fn(u32) -> bool) -> Option<bool> {
+        match self.bit.load(Ordering::Relaxed) {
+            u32::MAX => None,
+            bit => Some(clean(bit)),
+        }
+    }
+}
+
 /// Textures a heap views: brought up to date before the frame's first
 /// submission ([`refresh_viewed`]).
-static VIEWED: RwLock<Vec<Arc<MetalTexture>>> = RwLock::new(Vec::new());
+static VIEWED: RwLock<Vec<ViewedEntry>> = RwLock::new(Vec::new());
+/// mac (`VICTORY_METAL_VIEWED_FAST=1`): the frame of the last walk through
+/// [`VIEWED`] that took entries out, and the frames from one to the next.
+static VIEWED_SWEPT: AtomicU64 = AtomicU64::new(0);
+const SWEEP_FRAMES: u64 = 8;
+/// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0, c6b97b8): the
+/// frames a texture no slot views keeps its place in [`VIEWED`] and its
+/// tracker after its last use (a texture that leaves the heaps and comes back
+/// within them costs no tracker made again and no first take of all its
+/// pages), and the trackers dropped in one frame at most
+/// ([`PENDING_DETACH`]).
+const DETACH_AGE: u64 = 30;
+const DETACHES_A_FRAME: usize = 32;
+/// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk c6b97b8): the trackers
+/// of textures taken out of [`VIEWED`], waiting to be dropped
+/// ([`DETACHES_A_FRAME`] a frame: each drop holds the guard lock and gives
+/// its pages write access back, which the title's write faults wait for).
+static PENDING_DETACH: Mutex<VecDeque<crate::watch::Tracked>> = Mutex::new(VecDeque::new());
+
+/// Puts the drop of the trackers of `gone` (textures taken out of
+/// [`VIEWED`]) off, and drops the [`DETACHES_A_FRAME`] waiting longest: how
+/// many were put off and how many dropped.
+fn detach_paced(gone: Vec<Arc<MetalTexture>>) -> (usize, usize) {
+    let taken: Vec<crate::watch::Tracked> = gone.iter().filter_map(|t| t.take_tracked()).collect();
+    // The textures go now (their Metal objects are buried); only the trackers wait.
+    drop(gone);
+    let deferred = taken.len();
+    let dropping: Vec<crate::watch::Tracked> = {
+        let mut waiting = PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.extend(taken);
+        let n = waiting.len().min(DETACHES_A_FRAME);
+        waiting.drain(..n).collect()
+    };
+    let dropped = dropping.len();
+    // With the queue's lock let go: each drop takes the guard lock.
+    drop(dropping);
+    super::streaming::add(super::streaming::C::DetachDeferred, deferred as u64);
+    super::streaming::add(super::streaming::C::DetachDropped, dropped as u64);
+    (deferred, dropped)
+}
 /// Newly bound CPU-fed textures that have not been uploaded yet, so a mid-frame
 /// `sync_heaps` uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
@@ -428,9 +511,9 @@ fn unqueued(taken: &[Arc<MetalTexture>]) {
 
 /// `VICTORY_METAL_UPLOAD_QUEUE=1`: the textures viewed for the first time
 /// since the last look join `viewed` (the caller holds its lock).
-fn list_new_viewed(viewed: &mut Vec<Arc<MetalTexture>>) {
+fn list_new_viewed(viewed: &mut Vec<ViewedEntry>) {
     if HAS_NEW_VIEWED.swap(false, Ordering::AcqRel) {
-        viewed.append(&mut NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()));
+        viewed.extend(NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()).drain(..).map(ViewedEntry::new));
     }
 }
 
@@ -472,7 +555,7 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
                 HAS_NEW_VIEWED.store(true, Ordering::Release);
                 super::streaming::add(super::streaming::C::ListedAtLook, 1);
             } else {
-                VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+                VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(ViewedEntry::new(t.clone()));
                 super::streaming::add(super::streaming::C::ListedAtSlot, 1);
             }
         }
@@ -709,9 +792,7 @@ fn refresh_untried_taken(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             .map(|slice| {
                 let mut cmds = Vec::new();
                 let mut batch = StagingBatch::default();
-                for dw in slice {
-                    dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-                }
+                detile_bucket(&slice, &mut cmds, &mut batch);
                 (cmds, batch.finish())
             })
             .collect();
@@ -729,15 +810,45 @@ fn refresh_untried_taken(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     } else {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        for dw in &work {
-            dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-        }
+        detile_bucket(&work.iter().collect::<Vec<_>>(), &mut cmds, &mut batch);
         super::upload_stats::add(Stat::Commands, cmds.len() as u64);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
         batch.finish().into_iter().collect()
     }
+}
+
+/// The second phase for the textures one of its threads goes through
+/// (`works`): each detiled into `batch`, its uploads added to `cmds`.
+///
+/// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 9344fd0, 960466e,
+/// `detile_dirty_with_map` and `wrapped_spans_batch`): inside one
+/// `crate::watch::with_metal_physical_read` for all of them, the
+/// reservations looked up once and the wraps over the textures that lie in
+/// one taken under one hold of the wraps' lock; each texture then reads
+/// itself what a wrap holds ([`copy_title_bytes`]). A texture outside every
+/// reservation gets no wraps: all of it is read through the kernel.
+fn detile_bucket(works: &[&DirtyWork], cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
+    if !super::streaming::on(super::streaming::Switch::DirectRead) {
+        for dw in works {
+            dw.tex.detile_dirty(dw, cmds, batch);
+        }
+        return;
+    }
+    crate::watch::with_metal_physical_read(|reserved| {
+        let ranges: Vec<(usize, usize)> = works
+            .iter()
+            .map(|dw| {
+                let len = dw.tex.layout.as_ref().map_or(0, |l| l.size as usize);
+                if reserved.holds(dw.tex.memory, len) { (dw.tex.memory, dw.tex.memory + len) } else { (0, 0) }
+            })
+            .collect();
+        let wraps = super::memory::wrapped_spans_batch(&ranges);
+        for (dw, wraps) in works.iter().zip(&wraps) {
+            dw.tex.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, Some(wraps));
+        }
+    });
 }
 
 /// `VICTORY_METAL_UPLOAD_BUDGET_MB` in bytes; 0 when unset.
@@ -752,6 +863,135 @@ fn upload_budget() -> u64 {
     })
 }
 
+/// The walk through the viewed textures (`viewed`, its lock held for
+/// writing) in frame `frame` that takes out the entries no slot views and
+/// those the GPU writes (`detach`: the ones with a tracker to drop), and
+/// adds to `out` the textures to look at: never tried, written as the write
+/// watch says, and of those with no write watch the next
+/// [`CHECKS_PER_FRAME`] in turn.
+///
+/// mac (`fast`: `VICTORY_METAL_VIEWED_FAST=1`): a texture no slot views
+/// keeps its place for [`DETACH_AGE`] frames after its last use (not looked
+/// at meanwhile; its tracker goes on marking what the title writes), unless
+/// only this list still holds it; and each entry's bit is kept or forgotten
+/// as the texture is found ([`ViewedEntry::keep`]).
+fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec<Arc<MetalTexture>>, detach: &mut Vec<Arc<MetalTexture>>) {
+    let mut untracked_indices = Vec::new();
+    let mut i = 0usize;
+    while i < viewed.len() {
+        let t = &viewed[i].tex;
+        let unviewed = t.live_slots.load(Ordering::Relaxed) == 0;
+        let gpu_written = t.gpu_written.load(Ordering::Relaxed);
+        if fast
+            && unviewed
+            && !gpu_written
+            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) < DETACH_AGE
+            && Arc::strong_count(t) > 1
+        {
+            i += 1;
+            continue;
+        }
+        if unviewed || gpu_written {
+            let t = viewed.swap_remove(i).tex;
+            t.listed.store(false, Ordering::Release);
+            // Re-check in case `add_slot` raced before `listed` cleared.
+            if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
+                if !t.listed.swap(true, Ordering::AcqRel) {
+                    viewed.push(ViewedEntry::new(t));
+                }
+            } else if t.tracked_state.load(Ordering::Relaxed) == 1 {
+                detach.push(t);
+            }
+            continue;
+        }
+        let e = &viewed[i];
+        let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
+        match t.tracked_state.load(Ordering::Relaxed) {
+            0 => {
+                e.keep(false, u32::MAX);
+                out.push(t.clone());
+            }
+            1 => {
+                let bit = t.tracked_bit.load(Ordering::Relaxed);
+                let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
+                e.keep(fast && tried, bit);
+                if !tried || !clean {
+                    out.push(t.clone());
+                }
+            }
+            _ => {
+                e.keep(false, u32::MAX);
+                if !tried {
+                    out.push(t.clone());
+                } else {
+                    untracked_indices.push(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    check_untracked(viewed, &untracked_indices, out);
+}
+
+/// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0): the walk
+/// through the viewed textures (`viewed`, its lock held for reading) between
+/// two of [`scan_all`]: an entry whose kept bit is clean is passed over,
+/// nothing of its texture read; the others are read as [`scan_all`] reads
+/// them, but that none is taken out: a texture no slot views or the GPU
+/// writes is left where it is, not looked at.
+fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
+    let mut untracked_indices = Vec::new();
+    let mut passed = 0u64;
+    for (i, e) in viewed.iter().enumerate() {
+        if e.kept_clean(|bit| crate::watch::clean_bit(Some(bit))) == Some(true) {
+            passed += 1;
+            continue;
+        }
+        let t = &e.tex;
+        if t.live_slots.load(Ordering::Relaxed) == 0 || t.gpu_written.load(Ordering::Relaxed) {
+            continue;
+        }
+        let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
+        match t.tracked_state.load(Ordering::Relaxed) {
+            0 => {
+                e.keep(false, u32::MAX);
+                out.push(t.clone());
+            }
+            1 => {
+                let bit = t.tracked_bit.load(Ordering::Relaxed);
+                let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
+                e.keep(tried, bit);
+                if !tried || !clean {
+                    out.push(t.clone());
+                }
+            }
+            _ => {
+                e.keep(false, u32::MAX);
+                if !tried {
+                    out.push(t.clone());
+                } else {
+                    untracked_indices.push(i);
+                }
+            }
+        }
+    }
+    super::streaming::add(super::streaming::C::ViewedPassed, passed);
+    check_untracked(viewed, &untracked_indices, out);
+}
+
+/// Of the viewed textures with no write watch (`untracked`, their places in
+/// `viewed`), the next [`CHECKS_PER_FRAME`] in turn join `out`: their
+/// checksum is taken this frame.
+fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Arc<MetalTexture>>) {
+    if untracked.is_empty() {
+        return;
+    }
+    let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
+    for k in 0..CHECKS_PER_FRAME.min(untracked.len()) {
+        out.push(viewed[untracked[(start + k) % untracked.len()]].tex.clone());
+    }
+}
+
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     refresh_viewed_as(frame, stream, false)
 }
@@ -762,80 +1002,85 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
 /// a thread syncing the heaps meanwhile adds to.
 fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<Staging> {
     let queue_once = super::streaming::on(super::streaming::Switch::UploadQueue);
+    // mac (`VICTORY_METAL_VIEWED_FAST=1`, `super::streaming`).
+    let fast = super::streaming::on(super::streaming::Switch::ViewedFast);
+    // mac (`VICTORY_METAL_VIEWED_FAST=1`): the textures of the queue given up
+    // below that a walk by the kept bits may pass over.
+    let mut waiting: Vec<Arc<MetalTexture>> = Vec::new();
     if !background && HAS_UNTRIED.swap(false, Ordering::AcqRel) {
-        if queue_once {
+        if queue_once || fast {
             // Before the newly viewed are listed below: a texture queued before
             // this was listed (or set to be) before it was queued (`add_slot`),
             // so the look finds it in `VIEWED`.
             let given_up = std::mem::take(&mut *UNTRIED.lock().unwrap_or_else(|e| e.into_inner()));
-            unqueued(&given_up);
+            if queue_once {
+                unqueued(&given_up);
+            }
+            if fast {
+                // But a texture uploaded before that waits for a finer mip
+                // (`note_viewed_mip`): its entry may keep a clean bit, and the
+                // walk reads nothing more of it. It is looked at from here. (One
+                // never uploaded has no bit kept: the walk reads it.)
+                waiting = given_up
+                    .into_iter()
+                    .filter(|t| {
+                        t.tried.load(Ordering::Relaxed)
+                            && t.needs_mip_upload.load(Ordering::Acquire)
+                            && !t.gpu_written.load(Ordering::Relaxed)
+                    })
+                    .collect();
+            }
         } else {
             UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
     // mac: its parts' times and counts, for the upload split's line (`super::upload_stats`).
     let scanned = std::time::Instant::now();
-    let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
+    // mac (`VICTORY_METAL_VIEWED_FAST=1`): every `SWEEP_FRAMES` frames the walk
+    // that takes entries out, under the list's lock for writing as without the
+    // switch; in the frames between, the walk by the kept bits under the lock
+    // for reading, which the threads syncing a heap do not wait for.
+    let sweep = !fast || {
+        let last = VIEWED_SWEPT.load(Ordering::Relaxed);
+        let due = frame < last || frame - last >= SWEEP_FRAMES;
+        if due {
+            VIEWED_SWEPT.store(frame, Ordering::Relaxed);
+        }
+        due
+    };
+    let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = if sweep {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if queue_once {
             list_new_viewed(&mut viewed);
         }
-        if viewed.is_empty() {
+        // (With the switch the look goes on: trackers may wait to be dropped.)
+        if viewed.is_empty() && !fast {
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let mut out = waiting;
         let mut detach = Vec::new();
-        let mut untracked_indices = Vec::new();
-        let mut i = 0usize;
-        while i < viewed.len() {
-            let dead = viewed[i].live_slots.load(Ordering::Relaxed) == 0
-                || viewed[i].gpu_written.load(Ordering::Relaxed);
-            if dead {
-                let t = viewed.swap_remove(i);
-                t.listed.store(false, Ordering::Release);
-                // Re-check in case `add_slot` raced before `listed` cleared.
-                if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
-                    if !t.listed.swap(true, Ordering::AcqRel) {
-                        viewed.push(t);
-                    }
-                } else if t.tracked_state.load(Ordering::Relaxed) == 1 {
-                    detach.push(t);
-                }
-                continue;
-            }
-            let t = &viewed[i];
-            let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
-            match t.tracked_state.load(Ordering::Relaxed) {
-                0 => out.push(t.clone()),
-                1 => {
-                    let bit = t.tracked_bit.load(Ordering::Relaxed);
-                    let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
-                    if !tried || !clean {
-                        out.push(t.clone());
-                    }
-                }
-                _ => {
-                    if !tried {
-                        out.push(t.clone());
-                    } else {
-                        untracked_indices.push(i);
-                    }
-                }
-            }
-            i += 1;
-        }
-        if !untracked_indices.is_empty() {
-            let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
-            for k in 0..CHECKS_PER_FRAME.min(untracked_indices.len()) {
-                out.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].clone());
-            }
-        }
+        scan_all(&mut viewed, frame, fast, &mut out, &mut detach);
         (out, detach)
+    } else {
+        if queue_once && HAS_NEW_VIEWED.load(Ordering::Acquire) {
+            list_new_viewed(&mut VIEWED.write().unwrap_or_else(|e| e.into_inner()));
+        }
+        let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = waiting;
+        scan_kept(&viewed, &mut out);
+        (out, Vec::new())
     };
-    // Drop write-watch trackers for textures no longer viewed or now GPU-written
-    // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
-    for t in to_detach {
-        t.detach_tracked();
+    if fast {
+        // mac (`VICTORY_METAL_VIEWED_FAST=1`): their trackers wait their turn,
+        // and those waiting longest are dropped (every frame, not only the
+        // ones that took entries out).
+        detach_paced(to_detach);
+    } else {
+        // Drop write-watch trackers for textures no longer viewed or now GPU-written
+        // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
+        for t in to_detach {
+            t.detach_tracked();
+        }
     }
     super::upload_stats::since(Stat::ScanNs, scanned);
     super::upload_stats::add(Stat::Looked, todo.len() as u64);
@@ -905,9 +1150,7 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
             .map(|slice| {
                 let mut cmds = Vec::new();
                 let mut batch = StagingBatch::default();
-                for dw in slice {
-                    dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-                }
+                detile_bucket(&slice, &mut cmds, &mut batch);
                 (cmds, batch.finish())
             })
             .collect();
@@ -925,9 +1168,7 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
     } else {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        for dw in &work {
-            dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-        }
+        detile_bucket(&work.iter().collect::<Vec<_>>(), &mut cmds, &mut batch);
         super::upload_stats::add(Stat::Commands, cmds.len() as u64);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
@@ -1602,6 +1843,96 @@ unsafe impl Sync for Staging {}
 thread_local! {
     /// Reusable tiled-read scratch buffer to avoid allocating/zeroing per texture.
     static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): one page,
+    /// for a written page's copy through the kernel when it is hashed again,
+    /// so that a look that finds nothing changed does not grow [`TILED`] to
+    /// its texture's size.
+    static PAGE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A look's reads of title memory, counted for the frame line's "metal
+/// streaming split" when dropped: those made in place
+/// (`VICTORY_METAL_DIRECT_READ=1`) and those through the kernel, with their
+/// bytes.
+#[derive(Default)]
+struct Reads {
+    direct: (u64, u64),
+    kernel: (u64, u64),
+}
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        use super::streaming::{C, add};
+        if self.direct.0 != 0 {
+            add(C::DirectReads, self.direct.0);
+            add(C::DirectBytes, self.direct.1);
+        }
+        if self.kernel.0 != 0 {
+            add(C::KernelReads, self.kernel.0);
+            add(C::KernelBytes, self.kernel.1);
+        }
+    }
+}
+
+/// Whether one of `wraps` (byte runs in order, apart: `crate::metal::memory::
+/// wrapped_spans_batch`) holds all of `[lo, hi)`.
+fn covered(wraps: &[(usize, usize)], lo: usize, hi: usize) -> bool {
+    let k = wraps.partition_point(|&(start, _)| start <= lo);
+    lo < hi && k > 0 && hi <= wraps[k - 1].1
+}
+
+/// Copies the `len` bytes of title memory at `src` to `dst`.
+///
+/// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): `direct`
+/// are the wraps over the texture's memory, for a texture inside a
+/// direct-mapped Metal physical reservation and a caller inside
+/// `crate::watch::with_metal_physical_read`. Bytes one of them holds all of
+/// are copied as our own. Everything else (no `direct`, memory outside every
+/// wrap, a run that leaves its wrap) is read through the kernel as before
+/// (`crate::host::copy_mapped`), which gives zeros for what is not mapped
+/// where a read of our own would fault.
+fn copy_title_bytes(dst: *mut u8, src: usize, len: usize, direct: Option<&[(usize, usize)]>, reads: &mut Reads) {
+    if len == 0 {
+        return;
+    }
+    if direct.is_some_and(|wraps| covered(wraps, src, src + len)) {
+        reads.direct = (reads.direct.0 + 1, reads.direct.1 + len as u64);
+        // SAFETY: inside a reservation that is committed and readable until it
+        // is released, which waits for this read (`with_metal_physical_read`);
+        // the caller vouches for `dst`. The title may write the bytes
+        // meanwhile, as during a copy through the kernel: the page is then
+        // marked written again, and the next look takes it.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst, len) };
+    } else {
+        reads.kernel = (reads.kernel.0 + 1, reads.kernel.1 + len as u64);
+        crate::host::copy_mapped(dst, src as *const u8, len, false);
+    }
+}
+
+/// [`page_hash_again`] of the `len` bytes of a page of title memory at `at`
+/// (`len` a page at most), for a look with `VICTORY_METAL_DIRECT_READ=1`:
+/// hashed where they are if one of `wraps` holds them all (as
+/// [`copy_title_bytes`] copies them), else from a copy through the kernel
+/// into this thread's page.
+fn hash_title_page(at: usize, len: usize, wraps: &[(usize, usize)], previous: u64, fast: bool, hits: &mut u64, reads: &mut Reads) -> u64 {
+    if covered(wraps, at, at + len) {
+        reads.direct = (reads.direct.0 + 1, reads.direct.1 + len as u64);
+        // SAFETY: as in `copy_title_bytes`: readable until the reservation is
+        // released, which waits for this. If the title writes the page
+        // meanwhile the hash is of bytes in between, and the page is marked
+        // written again.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        return page_hash_again(bytes, previous, fast, hits);
+    }
+    reads.kernel = (reads.kernel.0 + 1, reads.kernel.1 + len as u64);
+    PAGE_SCRATCH.with(|page| {
+        let mut page = page.borrow_mut();
+        if page.len() < len {
+            page.resize(len, 0);
+        }
+        crate::host::copy_mapped(page.as_mut_ptr(), at as *const u8, len, false);
+        page_hash_again(&page[..len], previous, fast, hits)
+    })
 }
 
 /// Per subresource of `layout` (`mips` per array slice; 3D textures have 1
@@ -1815,14 +2146,14 @@ fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool 
     (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
 }
 
-fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeSet<usize>) {
+fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeSet<usize>, direct: Option<&[(usize, usize)]>, reads: &mut Reads) {
     if a >= b {
         return;
     }
     let page = crate::watch::PAGE;
     let (a0, b0) = (start + a, start + b);
     if unmapped.is_empty() || unmapped.range(a0 / page..b0.div_ceil(page)).next().is_none() {
-        crate::host::copy_mapped(dst[a..b].as_mut_ptr(), a0 as *const u8, b - a, false);
+        copy_title_bytes(dst[a..b].as_mut_ptr(), a0, b - a, direct, reads);
         return;
     }
     let mut cursor = a0;
@@ -1836,7 +2167,7 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
             while end < b0 && !unmapped.contains(&(end / page)) {
                 end = ((end / page) + 1).saturating_mul(page).min(b0);
             }
-            crate::host::copy_mapped(dst[cursor - start..end - start].as_mut_ptr(), cursor as *const u8, end - cursor, false);
+            copy_title_bytes(dst[cursor - start..end - start].as_mut_ptr(), cursor, end - cursor, direct, reads);
             cursor = end;
         }
     }
@@ -2269,15 +2600,19 @@ impl MetalTexture {
 
     /// Drops this texture's write-watch tracker (called outside `VIEWED` / descriptor locks).
     fn detach_tracked(&self) {
-        let old = {
-            let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            self.tracked_bit.store(u32::MAX, Ordering::Relaxed);
-            if self.tracked_state.load(Ordering::Relaxed) == 1 {
-                self.tracked_state.store(0, Ordering::Release);
-            }
-            g.take()
-        };
-        drop(old);
+        drop(self.take_tracked());
+    }
+
+    /// Takes this texture's write-watch tracker from it, for the caller to
+    /// drop ([`MetalTexture::detach_tracked`] at once; [`detach_paced`] in
+    /// its turn).
+    fn take_tracked(&self) -> Option<crate::watch::Tracked> {
+        let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+        self.tracked_bit.store(u32::MAX, Ordering::Relaxed);
+        if self.tracked_state.load(Ordering::Relaxed) == 1 {
+            self.tracked_state.store(0, Ordering::Release);
+        }
+        g.take()
     }
 
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
@@ -2297,7 +2632,7 @@ impl MetalTexture {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -2315,7 +2650,8 @@ impl MetalTexture {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, true)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
+        // (Read through the kernel, with `VICTORY_METAL_DIRECT_READ=1` too: one texture, on a recording thread.)
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -2408,9 +2744,15 @@ impl MetalTexture {
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch);
+        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None);
     }
 
+    /// mac (`VICTORY_METAL_DIRECT_READ=1`): `direct` for a caller inside
+    /// `crate::watch::with_metal_physical_read`: the wraps over the
+    /// texture's memory if a reservation holds all of it, none if not
+    /// ([`detile_bucket`]). `None` reads everything through the kernel, as
+    /// without the switch.
+    #[allow(clippy::too_many_arguments)]
     fn detile_dirty_inner(
         &self,
         is_tracked: bool,
@@ -2420,11 +2762,14 @@ impl MetalTexture {
         sum: u64,
         cmds: &mut Vec<UploadCmd>,
         batch: &mut StagingBatch,
+        direct: Option<&[(usize, usize)]>,
     ) {
         let Some(layout) = self.layout.as_ref() else {
             self.uploading.store(false, Ordering::Release);
             return;
         };
+        // Counted when it goes, at whichever return.
+        let mut reads = Reads::default();
         let (memory, len) = (self.memory, layout.size as usize);
         let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
         let mips = self.mips.min(layout.mips.len() as u32);
@@ -2501,8 +2846,9 @@ impl MetalTexture {
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
                 if !dirty_pis.is_empty() {
-                    ensure_tiled(&mut tiled_vec);
-                    let tiled = &mut tiled_vec[..len];
+                    if direct.is_none() {
+                        ensure_tiled(&mut tiled_vec);
+                    }
                     // mac (`VICTORY_METAL_DETILE_FAST=1`): the pages found all zeros as before, without a hash.
                     let mut zero_pages = 0u64;
                     for pi in dirty_pis {
@@ -2513,7 +2859,12 @@ impl MetalTexture {
                         }
                         let new_hash = if st.unmapped.contains(&p) {
                             1
+                        } else if let Some(wraps) = direct {
+                            // mac (`VICTORY_METAL_DIRECT_READ=1`): where it is, or from a page's copy.
+                            hash_title_page(memory + off_lo, off_hi - off_lo, wraps, st.page_hashes[pi], fast, &mut zero_pages, &mut reads)
                         } else {
+                            let tiled = &mut tiled_vec[..len];
+                            reads.kernel = (reads.kernel.0 + 1, reads.kernel.1 + (off_hi - off_lo) as u64);
                             crate::host::copy_mapped(
                                 tiled[off_lo..off_hi].as_mut_ptr(),
                                 (memory + off_lo) as *const u8,
@@ -2656,7 +3007,7 @@ impl MetalTexture {
                     None => span(sub),
                 };
                 if a < b && !read_spans.contains(&(a, b)) {
-                    read_span(tiled, memory, a, b, &st.unmapped);
+                    read_span(tiled, memory, a, b, &st.unmapped, direct, &mut reads);
                     read_spans.push((a, b));
                 }
             }
@@ -3064,7 +3415,8 @@ mod tests {
         // Tests beside this one may take the queue: never more than one of it there.
         assert!(of_mine(&UNTRIED.lock().unwrap_or_else(|e| e.into_inner())) <= 1, "queued once for three slots");
         assert_eq!(of_mine(&NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner())), 1, "to be listed once");
-        assert_eq!(of_mine(&VIEWED.read().unwrap_or_else(|e| e.into_inner())), 0, "not listed at the slot");
+        let entries_of_mine = |list: &[ViewedEntry]| list.iter().filter(|e| Arc::ptr_eq(&e.tex, &t)).count();
+        assert_eq!(entries_of_mine(&VIEWED.read().unwrap_or_else(|e| e.into_inner())), 0, "not listed at the slot");
         // The queue is taken: the next slot queues it again.
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, &t));
         unqueued(std::slice::from_ref(&t));
@@ -3075,7 +3427,7 @@ mod tests {
         // The look lists it (into a list of the test's own).
         let mut viewed = Vec::new();
         list_new_viewed(&mut viewed);
-        assert_eq!(of_mine(&viewed), 1);
+        assert_eq!(entries_of_mine(&viewed), 1);
         assert_eq!(of_mine(&NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner())), 0);
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, &t));
     }
@@ -3551,5 +3903,402 @@ mod tests {
         assert!(t2.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)).is_some());
         assert!(t2.promoted().is_some(), "a view in another layout did not promote it");
         m.release(w.handle);
+    }
+
+    /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): title
+    /// memory is read in place only where one wrap holds all of the bytes
+    /// asked for. A run that leaves its wrap, memory no wrap holds, and a
+    /// look with no wraps go through the kernel, which gives zeros for memory
+    /// that is not there, where a read of our own would fault.
+    #[test]
+    fn title_memory_is_read_in_place_only_where_a_wrap_holds_all_of_it() {
+        let wraps = [(0x1_0000, 0x3_0000), (0x5_0000, 0x6_0000)];
+        for (lo, hi) in [(0x1_0000, 0x3_0000), (0x1_fff0, 0x2_0010), (0x5_0000, 0x5_0001), (0x5_ffff, 0x6_0000)] {
+            assert!(covered(&wraps, lo, hi), "{lo:#x}..{hi:#x} lies in a wrap");
+        }
+        // Begins before a wrap, runs past one, lies in the gap, crosses the gap, lies after the
+        // last and before the first, and nothing at all.
+        for (lo, hi) in [(0xffff, 0x1_0010), (0x2_fff0, 0x3_0001), (0x3_0000, 0x4_0000), (0x2_ffff, 0x5_0001), (0x6_0000, 0x6_0001), (0, 1), (0x2_0000, 0x2_0000)] {
+            assert!(!covered(&wraps, lo, hi), "{lo:#x}..{hi:#x} is not in one wrap");
+        }
+        assert!(!covered(&[], 0, 1));
+
+        let page = crate::watch::PAGE;
+        // Two pages reserved, the first there (and held by a wrap); the second is not.
+        // SAFETY: a fresh reservation of ours, and its first page committed.
+        let at = unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!at.is_null() && !VirtualAlloc(at, page, MEM_COMMIT, PAGE_READWRITE).is_null());
+            at as usize
+        };
+        let noise = |i: usize| ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+        // SAFETY: the committed page.
+        let first = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, page) };
+        for (i, b) in first.iter_mut().enumerate() {
+            *b = noise(i);
+        }
+        let wraps = [(at, at + page)];
+        let mut reads = Reads::default();
+        let mut dst = vec![0xeeu8; 2 * page];
+        // Inside the wrap: in place.
+        copy_title_bytes(dst.as_mut_ptr(), at + 16, 4096, Some(&wraps), &mut reads);
+        assert_eq!((reads.direct, reads.kernel), ((1, 4096), (0, 0)));
+        assert!(dst[..4096].iter().enumerate().all(|(i, &b)| b == noise(i + 16)));
+        // Past the wrap's end: through the kernel, which copies what is there and gives zeros
+        // for the rest.
+        dst.fill(0xee);
+        copy_title_bytes(dst.as_mut_ptr(), at + page - 32, 64, Some(&wraps), &mut reads);
+        assert_eq!((reads.direct.0, reads.kernel), (1, (1, 64)), "read in place past its wrap's end");
+        assert!(dst[..32].iter().enumerate().all(|(i, &b)| b == noise(page - 32 + i)), "what is there");
+        assert!(dst[32..64].iter().all(|&b| b == 0), "zeros for what is not");
+        // No wrap over it (a texture outside every reservation), and a look with no wraps.
+        copy_title_bytes(dst.as_mut_ptr(), at, 256, Some(&[]), &mut reads);
+        copy_title_bytes(dst.as_mut_ptr(), at, 256, None, &mut reads);
+        assert_eq!((reads.direct.0, reads.kernel.0), (1, 3));
+        assert!(dst[..256].iter().enumerate().all(|(i, &b)| b == noise(i)));
+
+        // A page hashed where it is and from its copy: the same hash; a page that is not
+        // there hashes as zeros.
+        let own = hash_bytes(first);
+        let mut hits = 0;
+        assert_eq!(hash_title_page(at, page, &wraps, 0, false, &mut hits, &mut reads), own);
+        assert_eq!((reads.direct.0, reads.kernel.0), (2, 3), "not hashed in place");
+        assert_eq!(hash_title_page(at, page, &[], 0, false, &mut hits, &mut reads), own);
+        assert_eq!(hash_title_page(at + page, page, &wraps, 0, false, &mut hits, &mut reads), 1, "a page that is not there");
+        assert_eq!((reads.direct.0, reads.kernel.0), (2, 5), "a page outside the wrap hashed in place");
+
+        // A span's read: inside the wrap in place; across its end through the kernel.
+        let mut tiled = vec![0xeeu8; 2 * page];
+        read_span(&mut tiled, at, 256, 512, &BTreeSet::new(), Some(&wraps), &mut reads);
+        assert_eq!((reads.direct.0, reads.kernel.0), (3, 5));
+        assert!(tiled[256..512].iter().enumerate().all(|(i, &b)| b == noise(256 + i)));
+        read_span(&mut tiled, at, 0, 2 * page, &BTreeSet::new(), Some(&wraps), &mut reads);
+        assert_eq!((reads.direct.0, reads.kernel.0), (3, 6), "a span past its wrap's end read in place");
+        assert!(tiled[..page].iter().enumerate().all(|(i, &b)| b == noise(i)) && tiled[page..].iter().all(|&b| b == 0));
+
+        // Counted for the frame's line when the look's reads go.
+        use crate::metal::streaming::{C, counted};
+        let before = (counted(C::DirectReads), counted(C::KernelReads));
+        drop(reads);
+        assert!(counted(C::DirectReads) >= before.0 + 3 && counted(C::KernelReads) >= before.1 + 6);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4, 68188b2,
+    /// 9344fd0, 960466e): a texture inside a direct-mapped reservation whose
+    /// memory a wrap holds is read in place by the second phase, first upload
+    /// and written page alike, and its uploads and hashes are those of the
+    /// same texture read through the kernel. Once the wrap is gone (the view
+    /// unmapped) it is read through the kernel again, the switch still on.
+    #[test]
+    fn with_direct_read_a_wrapped_texture_in_a_reservation_uploads_what_the_kernels_copy_uploads() {
+        let name = "with_direct_read_a_wrapped_texture_in_a_reservation_uploads_what_the_kernels_copy_uploads";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        use crate::metal::streaming::{C, Switch, counted, test_set};
+        const RGBA8_UNORM: u32 = 28;
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(256, 256, RGBA8_UNORM, 1)).expect("desc");
+        desc.mip_levels = 3;
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        let page = crate::watch::PAGE;
+        let pool_len = size.next_multiple_of(page);
+        // The same bytes in two pools (write-watched, as the title's), a texture in each.
+        let made = || -> (usize, Arc<MetalTexture>) {
+            let pool = crate::watch::tests::pool(pool_len / page);
+            // SAFETY: the pool, which nothing guards yet.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(pool as *mut u8, size) };
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+            }
+            (pool, Arc::new(make(pool, &desc, 0, None).expect("a texture in the pool")))
+        };
+        let (pool_a, a) = made();
+        let (pool_b, b) = made();
+        // The first pool is a reservation, and one wrap holds it (a mapped view's).
+        crate::watch::metal_physical_reserved(pool_a, pool_len);
+        super::super::memory::wrap(pool_a, pool_len);
+        assert_eq!(super::super::memory::wrapped_spans_batch(&[(pool_a, pool_a + size)]), [vec![(pool_a, pool_a + size)]], "not wrapped");
+        // A look at both in frame `frame`: the first through `detile_bucket` with the switch
+        // on, the second with it off; their uploads (level, slice, origin, size, row, bytes).
+        type Uploads = Vec<(u32, u32, [u32; 3], [u32; 3], u64, u64)>;
+        let look = |frame: u64| -> Option<(Uploads, Uploads)> {
+            let (wa, wb) = (a.take_dirty(frame), b.take_dirty(frame));
+            assert_eq!(wa.is_some(), wb.is_some(), "one of the two has nothing to look at");
+            let (wa, wb) = (wa?, wb?);
+            let uploads = |work: &DirtyWork, direct: bool| -> Uploads {
+                let _switch = test_set(Switch::DirectRead, direct);
+                let mut cmds = Vec::new();
+                let mut batch = StagingBatch::default();
+                detile_bucket(&[work], &mut cmds, &mut batch);
+                drop(batch.finish());
+                cmds.iter().map(|c| (c.mip, c.slice, c.origin, c.size, c.row, c.image)).collect()
+            };
+            Some((uploads(&wa, true), uploads(&wb, false)))
+        };
+        let hashes = |t: &MetalTexture| {
+            let st = t.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.hashes.clone(), st.page_hashes.clone())
+        };
+        let write = |offset: usize, value: u8| {
+            for pool in [pool_a, pool_b] {
+                // SAFETY: inside a pool; a guarded page faults, and the handler opens it.
+                unsafe { ((pool + offset) as *mut u8).write_volatile(value) };
+            }
+        };
+        let counts = || (counted(C::DirectReads), counted(C::KernelReads));
+
+        let before = counts();
+        let (ua, ub) = look(1).expect("the first look");
+        assert!(!ua.is_empty(), "nothing uploaded at the first look");
+        assert_eq!(ua, ub, "the first upload read in place, and through the kernel");
+        assert_eq!(hashes(&a), hashes(&b));
+        let first = counts();
+        assert!(first.0 > before.0, "nothing was read in place");
+        assert!(first.1 > before.1, "the other texture is read through the kernel");
+        assert!(look(2).is_none(), "nothing was written");
+
+        // The title writes a page of each: hashed in place, and uploaded the same.
+        write(4 * 64 + 5, 0x5a);
+        let (ua, ub) = look(3).expect("the written page is taken");
+        assert!(!ua.is_empty(), "the written page was not uploaded");
+        assert_eq!(ua, ub, "a written page read in place, and through the kernel");
+        assert_eq!(hashes(&a), hashes(&b));
+        let second = counts();
+        assert!(second.0 > first.0, "the written page was not read in place");
+
+        // The wrap goes: through the kernel, with the switch on still.
+        super::super::memory::unwrap(pool_a, pool_len);
+        write(4 * 64 + 6, 0x5b);
+        let (ua, ub) = look(4).expect("the written page is taken");
+        assert_eq!(ua, ub, "read through the kernel both ways");
+        assert_eq!(hashes(&a), hashes(&b));
+        let third = counts();
+        assert_eq!(third.0, second.0, "memory no wrap holds was read in place");
+        assert!(third.1 > second.1);
+
+        crate::watch::metal_physical_released(pool_a);
+        drop((a, b));
+        crate::watch::tests::free(pool_a);
+        crate::watch::tests::free(pool_b);
+    }
+
+    /// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0): an
+    /// entry's kept bit is asked alone, and is forgotten when its texture is
+    /// found no longer passable: never uploaded or waiting for a finer mip,
+    /// with a tracker that has no bit, or with another tracker.
+    #[test]
+    fn a_viewed_entrys_kept_bit_is_asked_alone_and_forgotten_when_its_texture_is_not_passable() {
+        let e = ViewedEntry::new(bare_texture());
+        assert_eq!(e.kept_clean(|_| true), None, "a bit kept from the start");
+        e.keep(true, 7);
+        let asked = std::cell::Cell::new(u32::MAX);
+        assert_eq!(e.kept_clean(|bit| { asked.set(bit); true }), Some(true));
+        assert_eq!(asked.get(), 7, "another bit asked");
+        assert_eq!(e.kept_clean(|_| false), Some(false), "written: not passed over");
+        assert_eq!(e.kept_clean(|_| true), Some(true), "kept until its texture is read");
+        // Its texture read and found waiting for a finer mip (or never uploaded): forgotten.
+        e.keep(false, 7);
+        assert_eq!(e.kept_clean(|_| true), None, "the kept bit of a texture that is not passable");
+        // A tracker with no bit (memory it tracks in part): none kept.
+        e.keep(true, 7);
+        e.keep(true, u32::MAX);
+        assert_eq!(e.kept_clean(|_| true), None);
+        // Another tracker's bit takes the kept one's place.
+        e.keep(true, 7);
+        e.keep(true, 9);
+        assert_eq!(e.kept_clean(|bit| bit == 9), Some(true));
+    }
+
+    /// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0, c6b97b8):
+    /// between two walks that take entries out, the entries with a clean kept
+    /// bit are passed over, a write to a texture's memory brings it back, and
+    /// a texture waiting for a finer mip loses its kept bit at the next walk
+    /// that reads it. A texture no slot views keeps its place and its tracker
+    /// for `DETACH_AGE` frames (taken out at once without the switch, and
+    /// when only the list still holds it), and the trackers of those taken
+    /// out are dropped `DETACHES_A_FRAME` a frame.
+    #[test]
+    fn with_viewed_fast_clean_entries_are_passed_over_and_detaches_are_paced() {
+        use crate::metal::streaming::{C, counted};
+        let page = crate::watch::PAGE;
+        let pool = crate::watch::tests::pool(3);
+        // A texture (no Metal object behind it) with a tracker of `[at, at + page)`, its pages
+        // taken, uploaded before, a slot viewing it.
+        let tracked = |at: usize| -> Arc<MetalTexture> {
+            let t = bare_texture();
+            let tracker = crate::watch::track(at, page, true).expect("pool memory is tracked");
+            assert!(!tracker.take(at, at + page).is_empty() && tracker.clean());
+            t.tracked_bit.store(tracker.bit().expect("a tracker of whole pages has a bit"), Ordering::Relaxed);
+            *t.tracked.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracker);
+            t.tracked_state.store(1, Ordering::Release);
+            t.tried.store(true, Ordering::Relaxed);
+            t.live_slots.store(1, Ordering::Relaxed);
+            t
+        };
+        let take = |t: &MetalTexture, at: usize| {
+            let g = t.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!g.as_ref().expect("a tracker").take(at, at + page).is_empty(), "nothing was written");
+        };
+        // SAFETY: inside the pool; a guarded page faults, and the handler opens it.
+        let write = |at: usize| unsafe { (at as *mut u8).write_volatile(0x5a) };
+        let textures = [tracked(pool), tracked(pool + page), tracked(pool + 2 * page)];
+        let mut viewed: Vec<ViewedEntry> = textures.iter().cloned().map(ViewedEntry::new).collect();
+        let (mut out, mut detach) = (Vec::new(), Vec::new());
+        let frame = 1000;
+
+        // The walk that takes entries out reads every texture, and keeps the bits.
+        scan_all(&mut viewed, frame, true, &mut out, &mut detach);
+        assert!(out.is_empty() && detach.is_empty() && viewed.len() == 3, "clean textures looked at or taken out");
+        assert!(viewed.iter().all(|e| e.kept_clean(|_| true) == Some(true)), "bits not kept");
+        // Between two of them every entry is passed over.
+        let passed = counted(C::ViewedPassed);
+        scan_kept(&viewed, &mut out);
+        assert!(out.is_empty());
+        assert!(counted(C::ViewedPassed) >= passed + 3, "not counted as passed over");
+        // The title writes the second texture's memory: looked at, until its pages are taken.
+        write(pool + page + 8);
+        scan_kept(&viewed, &mut out);
+        assert!(out.len() == 1 && Arc::ptr_eq(&out[0], &textures[1]), "the written texture is not the one looked at");
+        take(&textures[1], pool + page);
+        out.clear();
+        scan_kept(&viewed, &mut out);
+        assert!(out.is_empty(), "looked at again with its pages taken");
+
+        // A finer mip waits for the first texture: its kept bit still passes it over (the
+        // look takes it from the queue of first uploads instead), and the walk that reads
+        // every texture looks at it and forgets the bit.
+        textures[0].needs_mip_upload.store(true, Ordering::Release);
+        scan_kept(&viewed, &mut out);
+        assert!(out.is_empty());
+        scan_all(&mut viewed, frame + 1, true, &mut out, &mut detach);
+        assert!(out.len() == 1 && Arc::ptr_eq(&out[0], &textures[0]));
+        let entry = |t: &Arc<MetalTexture>, viewed: &[ViewedEntry]| viewed.iter().position(|e| Arc::ptr_eq(&e.tex, t)).expect("listed");
+        assert_eq!(viewed[entry(&textures[0], &viewed)].kept_clean(|_| true), None, "the kept bit of a texture waiting for a mip");
+        out.clear();
+        scan_kept(&viewed, &mut out);
+        assert!(out.len() == 1 && Arc::ptr_eq(&out[0], &textures[0]), "passed over while a finer mip waits");
+        // The mip uploaded: read once more, its bit kept again, then passed over.
+        textures[0].needs_mip_upload.store(false, Ordering::Release);
+        out.clear();
+        scan_kept(&viewed, &mut out);
+        scan_kept(&viewed, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(viewed[entry(&textures[0], &viewed)].kept_clean(|_| true), Some(true));
+
+        // No slot views the third texture: it keeps its place and its tracker, and is not
+        // looked at though the title writes it.
+        textures[2].live_slots.store(0, Ordering::Relaxed);
+        textures[2].last_used.store(frame, Ordering::Relaxed);
+        write(pool + 2 * page + 8);
+        scan_kept(&viewed, &mut out);
+        scan_all(&mut viewed, frame + DETACH_AGE - 1, true, &mut out, &mut detach);
+        assert!(out.is_empty() && detach.is_empty() && viewed.len() == 3, "taken out or looked at within its hold");
+        // A slot views it again within the hold: what the title wrote meanwhile is seen.
+        textures[2].live_slots.store(1, Ordering::Relaxed);
+        scan_kept(&viewed, &mut out);
+        assert!(out.len() == 1 && Arc::ptr_eq(&out[0], &textures[2]), "a write while no slot viewed it was lost");
+        take(&textures[2], pool + 2 * page);
+        out.clear();
+        // No slot again, and the hold passes: taken out, its tracker to be dropped.
+        textures[2].live_slots.store(0, Ordering::Relaxed);
+        textures[2].last_used.store(frame, Ordering::Relaxed);
+        scan_all(&mut viewed, frame + DETACH_AGE, true, &mut out, &mut detach);
+        assert!(viewed.len() == 2 && detach.len() == 1 && Arc::ptr_eq(&detach[0], &textures[2]));
+        assert_eq!(detach_paced(std::mem::take(&mut detach)), (1, 1));
+        assert_eq!(textures[2].tracked_state.load(Ordering::Relaxed), 0, "still tracked");
+        assert!(textures[2].tracked.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // A texture only the list still holds goes at the next such walk, though it was
+        // used a moment ago.
+        let lone = bare_texture();
+        lone.last_used.store(frame + DETACH_AGE, Ordering::Relaxed);
+        viewed.push(ViewedEntry::new(lone));
+        scan_all(&mut viewed, frame + DETACH_AGE + 1, true, &mut out, &mut detach);
+        assert!(viewed.len() == 2 && detach.is_empty(), "kept with nothing else holding it");
+        // Without the switch a texture no slot views goes at once.
+        textures[1].live_slots.store(0, Ordering::Relaxed);
+        textures[1].last_used.store(frame + DETACH_AGE + 2, Ordering::Relaxed);
+        scan_all(&mut viewed, frame + DETACH_AGE + 2, false, &mut out, &mut detach);
+        assert!(viewed.len() == 1 && detach.len() == 1 && Arc::ptr_eq(&detach[0], &textures[1]) && out.is_empty());
+        detach.pop().expect("one").detach_tracked();
+
+        // Forty trackers to drop: the frame's share now, the rest at the next look.
+        let many: Vec<Arc<MetalTexture>> = (0..DETACHES_A_FRAME + 8).map(|_| tracked(pool + page)).collect();
+        assert_eq!(detach_paced(many), (DETACHES_A_FRAME + 8, DETACHES_A_FRAME));
+        assert_eq!(PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner()).len(), 8);
+        assert_eq!(detach_paced(Vec::new()), (0, 8));
+        assert!(PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        drop(viewed);
+        textures[0].detach_tracked();
+        drop(textures);
+        crate::watch::tests::free(pool);
+    }
+
+    /// mac (`VICTORY_METAL_VIEWED_FAST=1`): a texture uploaded before whose
+    /// entry keeps a clean bit, and for which a finer mip then waits, is
+    /// looked at by the frame's look all the same: taken from the queue of
+    /// first uploads, which the look gives up otherwise.
+    #[test]
+    fn with_viewed_fast_a_finer_mip_is_uploaded_though_the_kept_bit_is_clean() {
+        let name = "with_viewed_fast_a_finer_mip_is_uploaded_though_the_kept_bit_is_clean";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        use crate::metal::streaming::{Switch, test_set};
+        let _on = test_set(Switch::ViewedFast, true);
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, 28, 1)).expect("desc");
+        desc.mip_levels = 3;
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        let page = crate::watch::PAGE;
+        let pool = crate::watch::tests::pool(size.div_ceil(page));
+        // SAFETY: the pool, which nothing guards yet.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(pool as *mut u8, size) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+        }
+        let t = Arc::new(make(pool, &desc, 0, None).expect("a texture in the pool"));
+        let kept = || {
+            let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
+            viewed.iter().find(|e| Arc::ptr_eq(&e.tex, &t)).map(|e| e.kept_clean(|_| true))
+        };
+        let hash_of = |sub: usize| t.state.lock().unwrap_or_else(|e| e.into_inner()).hashes.get(sub).copied().unwrap_or(0);
+        // Frames far past the last walk that took entries out, whichever test made it.
+        let frame = VIEWED_SWEPT.load(Ordering::Relaxed) + 1000;
+        let mut stream = Stream::default();
+        // A view of level 1 and coarser, a slot: uploaded at the frame's look without level 0.
+        note_viewed_mip(&t, 1);
+        add_slot(&t);
+        let first = refresh_viewed_as(frame, &mut stream, false);
+        assert!(t.tried.load(Ordering::Relaxed) && hash_of(1) != 0 && hash_of(0) == 0, "levels 1 and 2 alone uploaded");
+        // The next look reads it once more and keeps its bit.
+        let second = refresh_viewed_as(frame + 1, &mut stream, false);
+        assert_eq!(kept(), Some(Some(true)), "no clean bit kept");
+        // A view of level 0: the bit is clean still, and the look uploads the level.
+        note_viewed_mip(&t, 0);
+        assert!(t.needs_mip_upload.load(Ordering::Acquire) && has_untried());
+        let third = refresh_viewed_as(frame + 2, &mut stream, false);
+        assert!(!third.is_empty() && hash_of(0) != 0, "the finer mip was passed over with its kept bit");
+        assert!(!t.needs_mip_upload.load(Ordering::Acquire));
+
+        // No slot views it: taken out at the next walk that takes entries out, its tracker
+        // dropped in its turn.
+        remove_slot(&t);
+        t.last_used.store(0, Ordering::Relaxed);
+        drop(refresh_viewed_as(frame + 2 + SWEEP_FRAMES, &mut stream, false));
+        assert_eq!(kept(), None, "still listed");
+        assert_eq!(t.tracked_state.load(Ordering::Relaxed), 0, "its tracker was not taken from it");
+        assert!(t.tracked.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        // (Other tests' textures may wait too: all dropped before the pool goes.)
+        while !PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            detach_paced(Vec::new());
+        }
+        drop((first, second, third));
+        drop(t);
+        crate::watch::tests::free(pool);
     }
 }

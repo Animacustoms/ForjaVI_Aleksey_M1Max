@@ -1729,6 +1729,41 @@ fn most_of(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u3
         .max_by_key(|&(_, bytes)| bytes)
 }
 
+/// The bytes of `[lo, hi)` a wrap holds, as runs in order, cut to it, wraps
+/// that touch joined into one run.
+fn wrapped_spans_in(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    if lo >= hi {
+        return out;
+    }
+    // Wraps never overlap: the one that starts at or before `lo` may reach into it.
+    let first = map.range(..=lo).next_back().map_or(lo, |(&start, _)| start);
+    for (&start, w) in map.range(first..hi) {
+        let (a, b) = (start.max(lo), start.saturating_add(w.len).min(hi));
+        if a >= b {
+            continue;
+        }
+        match out.last_mut() {
+            Some((_, end)) if *end == a => *end = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 68188b2, 960466e): for
+/// each of `ranges` (`[lo, hi)`; an empty one gives none) the bytes a wrap
+/// holds now ([`wrapped_spans_in`]), all under one hold of the wraps' lock:
+/// one for the textures a thread of a look's second phase goes through,
+/// where a hold per texture had its threads take the lock in turn.
+pub(crate) fn wrapped_spans_batch(ranges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    if ranges.iter().all(|&(lo, hi)| lo >= hi) {
+        return ranges.iter().map(|_| Vec::new()).collect();
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    ranges.iter().map(|&(lo, hi)| wrapped_spans_in(&map, lo, hi)).collect()
+}
+
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,
 /// lookups outside every wrap) so far.
 pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
@@ -1767,6 +1802,25 @@ mod tests {
             table.insert(at, a_wrap(at, len, gpu));
         }
         table
+    }
+
+    /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 68188b2): the bytes
+    /// of a range that wraps hold are runs cut to the range, wraps that touch
+    /// joined, a gap between wraps left out, and none where no wrap is.
+    #[test]
+    fn the_wrapped_spans_of_a_range_are_its_wraps_joined_and_cut_to_it() {
+        const P: usize = 0x1_0000;
+        // Three pages wrapped one by one, a gap of a page, a page more, and one far on.
+        let table = map(&[(P, P, 1), (2 * P, P, 2), (3 * P, P, 3), (5 * P, P, 4), (9 * P, 2 * P, 5)]);
+        assert_eq!(wrapped_spans_in(&table, P, 4 * P), [(P, 4 * P)], "wraps that touch are one run");
+        assert_eq!(wrapped_spans_in(&table, P + 0x100, 3 * P + 0x200), [(P + 0x100, 3 * P + 0x200)], "cut to the range");
+        assert_eq!(wrapped_spans_in(&table, 0, 7 * P), [(P, 4 * P), (5 * P, 6 * P)], "the gap is left out");
+        assert_eq!(wrapped_spans_in(&table, 3 * P + 0x800, 5 * P + 0x800), [(3 * P + 0x800, 4 * P), (5 * P, 5 * P + 0x800)]);
+        assert!(wrapped_spans_in(&table, 4 * P, 5 * P).is_empty(), "nothing wrapped");
+        assert!(wrapped_spans_in(&table, 6 * P, 9 * P).is_empty());
+        assert_eq!(wrapped_spans_in(&table, 10 * P, 12 * P), [(10 * P, 11 * P)], "a wrap that begins before the range");
+        assert!(wrapped_spans_in(&table, 2 * P, 2 * P).is_empty(), "an empty range");
+        assert!(wrapped_spans_in(&table, 3 * P, 2 * P).is_empty());
     }
 
     /// mac (`VICTORY_METAL_WRAP_DIR=1`, from macbox-gdk f69e6ff): through the

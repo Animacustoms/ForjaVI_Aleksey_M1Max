@@ -284,6 +284,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
 pub fn metal_memory_unmapping(at: usize, len: usize) {
     if metal::on() && at != 0 {
         metal::memory::unwrap(at, len);
+        // mac (`VICTORY_METAL_DIRECT_READ=1`): no thread still reads it itself.
+        watch::metal_physical_freeing(at, len);
     }
 }
 
