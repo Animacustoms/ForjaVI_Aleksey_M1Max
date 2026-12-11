@@ -1,21 +1,25 @@
 #!/bin/sh
 # Starts the game on a 24 GB Mac with the settings cherrypicker-ottco is
-# measured with (prison cell, Mac mini M5 Pro 24 GB, Series X 1.0.2.1:
+# measured with (a fixed indoor scene, Mac mini M5 Pro 24 GB, Series X:
 # 163-164 ms a frame, ~6.1 fps; halfwave50/VIctory-macOS-halfwave50#8,
 # pragyaangaur/VIctory-macOS#664). Everything play-main-mac.sh sets, plus the
 # memory and output settings below. Any switch you set yourself wins.
 #
-#   tools/macos/play-24gb.sh <game folder>           start the game
-#   tools/macos/play-24gb.sh <game folder> warmup    shader cache + pipeline
-#                                                    library first (once, and
-#                                                    after a translator change)
+#   tools/macos/play-24gb.sh <game executable>          start the game
+#   tools/macos/play-24gb.sh <game executable> warmup   shader cache + pipeline
+#                                                       library first (once, and
+#                                                       after a translator change)
 #
-# <game folder> is the macOS folder that holds game_scarlett_master.exe.
-[ -n "$1" ] || { echo "usage: $0 <game folder> [warmup]" >&2; exit 2; }
-game=$(cd "$1" 2>/dev/null && pwd) || { echo "no such folder: $1" >&2; exit 2; }
+# <game executable> is the macOS path of the game's executable; its folder is
+# the game folder.
+[ -n "$1" ] || { echo "usage: $0 <game executable> [warmup]" >&2; exit 2; }
+[ -f "$1" ] || { echo "no such file: $1" >&2; exit 2; }
+game=$(cd "$(dirname "$1")" && pwd)
+exe_name=$(basename "$1")
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # Wine's Z: drive is the Mac's /.
 wine_game="Z:$(printf '%s' "$game" | tr '/' '\\')"
+wine_exe="$wine_game\\$exe_name"
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # Memory on 24 GB: aliasing off (it took free memory to 15 % with ~4 GB of
 # swap here); low-memory marks 0.12/0.16 (Wine reads free memory lower than
@@ -27,7 +31,7 @@ d VICTORY_STEP_OVER pool;           d VICTORY_NO_HANG_WATCHDOG 1
 # Host textures peak at 3.3-3.9 GB here; 3000 MB made them churn.
 d VICTORY_GPU_BUDGET_MB 4500
 # Ray tracing: the ray-traced pass (reflection shading, screen probes) is left
-# out while the BVH builder is held back. Prison cell: 193 ms without, 178 ms
+# out while the BVH builder is held back. The fixed scene: 193 ms without, 178 ms
 # with (docs/metal/PROGRESS.md, N14 and N22). VICTORY_RAY_SKIP=0 puts it back.
 d VICTORY_RAY_SKIP 1
 # 1080p output at half render scale: 3840x2160 ran 24 GB out of memory.
@@ -45,6 +49,6 @@ fi
 # the ray-traced passes left out unless VICTORY_RAY_SKIP says otherwise.
 if [ "${VICTORY_SERIES_S:-0}" = 1 ]; then
     export VICTORY_RAY_SKIP="${VICTORY_RAY_SKIP:-1}"
-    exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\game_scarlett_master.exe" --console series-s
+    exec "$root/tools/macos/play-main-mac.sh" "$wine_exe" --console series-s
 fi
-exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\game_scarlett_master.exe"
+exec "$root/tools/macos/play-main-mac.sh" "$wine_exe"

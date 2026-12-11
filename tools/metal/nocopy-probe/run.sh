@@ -6,6 +6,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ARCH=${NOCOPY_ARCH:-x86_64}
 OUT="$HERE/../../../target/nocopy_probe-$ARCH"
 mkdir -p "$(dirname "$OUT")"
-if pgrep -qf game_scarlett; then echo "the game is running; run this when it isn't" >&2; exit 1; fi
+if pgrep -qf 'victory\.exe run '; then echo "the game is running; run this when it isn't" >&2; exit 1; fi
 clang -arch "$ARCH" -O2 -fobjc-arc -framework Metal -framework Foundation -framework QuartzCore -o "$OUT" "$HERE/nocopy_probe.m"
 exec "$OUT" "$@"

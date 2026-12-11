@@ -11,7 +11,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 OUT="$ROOT/target/msc-probes"
 mkdir -p "$OUT"
-if pgrep -qf game_scarlett; then echo "the game is running; run this when it isn't" >&2; exit 1; fi
+if pgrep -qf 'victory\.exe run '; then echo "the game is running; run this when it isn't" >&2; exit 1; fi
 RES="$(dirname "${WINE:-/nonexistent/bin/wine}")/../lib/external/D3DMetal.framework/Versions/A/Resources"
 if [ -z "${MSC_LIB:-}" ]; then
     if [ -f "$RES/libmetalirconverter.dylib" ]; then MSC_LIB="$RES/libmetalirconverter.dylib"

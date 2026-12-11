@@ -2621,7 +2621,7 @@ impl Drop for Resource {
                 }
             }
             if emptied && crate::metal::on() {
-                let has_placed = PLACED_TEXTURES
+                let has_placed = placed_shard(at)
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .range((at, [0; 14])..=(at, [u32::MAX; 14]))
@@ -2801,9 +2801,26 @@ pub(crate) extern "system" fn create_at_address(
 /// shortcut: never released (one host texture per distinct address and
 /// description viewed); release them when the title unmaps or reuses the
 /// memory once streaming grows VRAM use.
+///
+/// mac (from macbox-gdk 68188b2): in [`PLACED_SHARDS`] maps, each with a
+/// lock of its own, by the 64 KiB page of the address ([`placed_shard`]):
+/// a key is in the map of its address only, so the maps together hold what
+/// the one map held. The threads syncing a heap ask for placed textures
+/// side by side ([`texture_at`]) and no longer write one lock's word.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::RwLock::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: [std::sync::RwLock<PlacedMap>; PLACED_SHARDS] =
+    [const { std::sync::RwLock::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
+#[cfg(windows)]
+const PLACED_SHARDS: usize = 64;
+#[cfg(windows)]
+type PlacedMap = std::collections::BTreeMap<(u64, [u32; 14]), usize>;
+
+/// The map of [`PLACED_TEXTURES`] with the textures placed at `address`.
+#[cfg(windows)]
+#[inline]
+fn placed_shard(address: u64) -> &'static std::sync::RwLock<PlacedMap> {
+    &PLACED_TEXTURES[(address as usize >> 16) & (PLACED_SHARDS - 1)]
+}
 
 /// Console bytes of the placed textures [`texture_at`] made (they are never
 /// released).
@@ -2878,7 +2895,7 @@ fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
 pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> bool {
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
-    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
     map.get(&(address, desc)).is_some_and(|&r| current(r as This) && made(resource(r as This)).is_some())
 }
 
@@ -2909,14 +2926,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     {
-        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
         if let Some(&r) = map.get(&(address, *desc))
             && current(r as This)
         {
             return Some(r as This);
         }
     }
-    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = placed_shard(address).write().unwrap_or_else(|e| e.into_inner());
     // A resource whose memory's host texture was replaced since (one with
     // more uses) is made again, sharing the new one.
     // shortcut: the old one is kept (view heap slots made from it view its

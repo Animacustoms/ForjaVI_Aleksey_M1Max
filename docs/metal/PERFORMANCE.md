@@ -1,9 +1,9 @@
 # Performance
 
-Mac mini M5 Pro, 24 GB, macOS 27.2.1, Series X 1.0.2.1, prison cell with the camera still. The method is `bench-revisions.sh`. It records:
+Mac mini M5 Pro, 24 GB, macOS 27.2.1, Series X profile, one fixed indoor scene with the camera still. The method is `bench-revisions.sh`. It records:
 - medians of 30 frame lines with at least 3000 draws;
 - frame pacing (p50, p95, p99 and max between presents);
-- the opening window: restaurant scene, first world frame to the cell.
+- the opening window: from the first cut-scene to the first world frame of that scene.
 
 Results go to `bench/results.tsv`, `pacing.tsv` and `opening.tsv`. Metal System Trace is recorded with `trace-cell.sh` (xctrace).
 
@@ -69,4 +69,4 @@ No measurable cost. Unlike #653's D3DMetal heaps, the canonical buffers do not w
 
 Frame time 190 ms (5.27 fps), against 193 ms without the bridge: the census costs nothing measurable.
 
-For comparison, today's D3DMetal path spends about 7 ms of CPU per submission (prison cell, about 21 per frame). These are not the same operation: the bridge does no copies, guards or heap sync.
+For comparison, today's D3DMetal path spends about 7 ms of CPU per submission (the fixed scene, about 21 per frame). These are not the same operation: the bridge does no copies, guards or heap sync.

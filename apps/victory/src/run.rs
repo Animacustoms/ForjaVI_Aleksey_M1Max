@@ -52,6 +52,22 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // mac: the switches as this process reads them, one a line at the start
+    // of the log: a switch a shortcut dropped or a launcher overrode shows
+    // here, where the command that was typed says otherwise. Log only.
+    if execute {
+        let mut switches: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                name.starts_with("VICTORY_").then(|| (name, value.to_string_lossy().into_owned()))
+            })
+            .collect();
+        switches.sort();
+        println!("switches       {} VICTORY_ variables in this process's environment", switches.len());
+        for (name, value) in &switches {
+            println!("switch         {name}={value}");
+        }
+    }
     if execute {
         // Before the host's own memory (the image read below, the GPU
         // device, the caches) takes the space the title's 32-bit memory needs.
@@ -294,15 +310,18 @@ pub fn run(
     }
     // macOS port: the longest step the title's clamped timers take in a
     // frame, made longer (victory_loader::time_step); off unless asked for.
-    if let Some(seconds) =
-        victory_loader::time_step::wanted(std::env::var(victory_loader::time_step::SWITCH).ok().as_deref())
-    {
+    let time_step = std::env::var(victory_loader::time_step::SWITCH).ok();
+    if let Some(seconds) = victory_loader::time_step::wanted(time_step.as_deref()) {
         match victory_loader::time_step::patch(image.base() as u64, seconds) {
             Ok(step) => println!(
                 "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds})"
             ),
             Err(why) => println!("time step      not applied: {why}"),
         }
+    } else if let Some(why) = victory_loader::time_step::refused(time_step.as_deref()) {
+        // A value that is refused left the title as it is without a word
+        // before, the launcher's default with it.
+        println!("time step      not applied: WARNING: {why}");
     }
     // macOS port: map pieces nobody asks for any more are put out when the
     // title's pool of buildings fills up (victory_loader::map_evict); off

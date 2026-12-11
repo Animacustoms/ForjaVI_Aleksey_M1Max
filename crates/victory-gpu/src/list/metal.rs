@@ -1469,6 +1469,17 @@ impl Recording {
             1,
             layers,
         );
+        // mac (VICTORY_METAL_MERGE_PASSES, read by the bridge): a depth view
+        // with D3D12_DSV_FLAG_READ_ONLY_DEPTH, whose pass may sample the
+        // depth it is bound to.
+        if depth.is_some()
+            && self.depth.is_some_and(|r| {
+                let (_, words) = r.key();
+                words[0] != 0 && words[3] & 1 != 0
+            })
+        {
+            self.current.stream.pass_reads_depth();
+        }
         self.pass = Some(key);
         self.reset_pass_state();
         true
@@ -1527,7 +1538,11 @@ impl Recording {
         expand: Option<(u32, u32)>,
         pullable: bool,
     ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute) else {
+            // mac: counted for the frame line (`skipped_unmade`, `skipped_refused`).
+            crate::pipeline::note_left_out(self.pipeline as This);
+            return None;
+        };
         let pull = if pullable && p.mesh { self.pull_variant() } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -2279,6 +2294,8 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            // mac: counted for the frame line, as a draw is (`bind_draw_with`).
+            crate::pipeline::note_left_out(r.pipeline as This);
             return;
         };
         r.flush_pending_clears(ClearWhy::Dispatch);
@@ -3101,6 +3118,8 @@ impl Recording {
         }
         if kind == 2 {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
+                // mac: counted for the frame line, as a draw is (`bind_draw_with`).
+                crate::pipeline::note_left_out(self.pipeline as This);
                 return true;
             };
             self.flush_pending_clears(ClearWhy::IndirectDispatch);

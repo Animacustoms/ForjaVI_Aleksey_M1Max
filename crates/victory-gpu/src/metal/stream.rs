@@ -461,6 +461,20 @@ impl Stream {
         self.push(Kind::Pass, &o);
     }
 
+    /// In a pass's depth actions (operand 42): the title's depth view is
+    /// read-only, so the pass may sample the depth it is bound to
+    /// (tools/macos/metal-bridge.sh has the same, `K_PASS_DEPTH_READ_ONLY`;
+    /// read by `VICTORY_METAL_MERGE_PASSES` alone, which does not keep such
+    /// a pass in the encoder of one that may write that depth).
+    pub(crate) const PASS_DEPTH_READ_ONLY_BIT: u64 = 1 << 16;
+
+    /// Marks the pass just begun ([`Stream::pass`], the last command) as one
+    /// with a read-only depth view (`PASS_DEPTH_READ_ONLY_BIT`).
+    pub(crate) fn pass_reads_depth(&mut self) {
+        debug_assert_eq!(self.words[self.last_op - 1] & 0xffff, Kind::Pass as u64);
+        self.words[self.last_op + 42] |= Self::PASS_DEPTH_READ_ONLY_BIT;
+    }
+
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
     }
@@ -930,6 +944,21 @@ mod tests {
         s.barrier_resources(tex, &[]);
         s.barrier_resources(tex, &[1; 9]);
         assert_eq!(s.words(), &[plain | tex]);
+    }
+
+    #[test]
+    fn a_read_only_depth_view_is_a_bit_beside_the_depth_actions() {
+        let depth = Attachment { texture: 9, level: 1, slice: 2, load: 1, store: 0 };
+        let mut s = Stream::default();
+        s.pass(&[], Some((depth, 1.0)), None, (64, 32), 1, 1);
+        let plain = s.words().to_vec();
+        assert_eq!(plain.len(), 53);
+        s.pass_reads_depth();
+        // Only the depth actions' word changes, and neither its load nor its store.
+        let marked = s.words();
+        assert_eq!(marked[43], plain[43] | Stream::PASS_DEPTH_READ_ONLY_BIT);
+        assert_eq!(marked[43] & 0xffff, 1);
+        assert!(plain.iter().zip(marked).enumerate().all(|(i, (a, b))| i == 43 || a == b));
     }
 
     #[test]

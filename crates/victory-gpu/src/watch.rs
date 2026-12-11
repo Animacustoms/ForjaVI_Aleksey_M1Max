@@ -773,14 +773,109 @@ pub(crate) fn metal_physical_reserved(base: usize, len: usize) {
     }
 }
 
-/// Removes the direct-mapped Metal physical reservation starting at `base`.
+/// Removes the direct-mapped Metal physical reservation starting at `base`,
+/// before its memory is freed: waits for the threads reading title memory
+/// there themselves ([`with_metal_physical_read`]) to finish.
 pub(crate) fn metal_physical_released(base: usize) {
     METAL_PHYSICAL_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
+    metal_physical_readers_gone();
 }
 
 fn metal_physical_reservation_end(at: usize) -> Option<usize> {
     let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
     map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end))
+}
+
+/// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4, 9344fd0): the
+/// threads inside [`with_metal_physical_read`] now.
+///
+/// A count and not the map's own lock held for reading, as the reference
+/// holds it: a look's second phase runs on rayon's threads, and one that
+/// waits for its bands takes another texture's work meanwhile and would ask
+/// for the lock again; with a release waiting for it in between, neither
+/// would go on.
+static METAL_PHYSICAL_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The direct-mapped Metal physical reservations as one reader found them
+/// ([`with_metal_physical_read`]): start and end, in order, none inside
+/// another.
+pub(crate) struct MetalPhysicalMap(Vec<(usize, usize)>);
+
+impl MetalPhysicalMap {
+    /// Whether all of `[at, at + len)` lies in one of them.
+    pub(crate) fn holds(&self, at: usize, len: usize) -> bool {
+        let k = self.0.partition_point(|&(start, _)| start <= at);
+        len > 0 && k > 0 && at.checked_add(len).is_some_and(|end| end <= self.0[k - 1].1)
+    }
+}
+
+/// mac (`VICTORY_METAL_DIRECT_READ=1`): runs `f` with the reservations there
+/// are now, none of which is released before `f` returns
+/// ([`metal_physical_released`] waits). A reservation is one committed,
+/// readable region from its allocation to its release (`victory_hle`'s
+/// `XMemVirtualAlloc`): the title's physical pages are mapped into it and
+/// replaced by zero pages in place, never taken away. So memory inside one
+/// may be read as our own while `f` runs, where a read through the kernel
+/// (`crate::host::copy_mapped`) is needed for memory that may be unmapped
+/// meanwhile. The callers read so only where a wrap was (`crate::metal::
+/// memory::wrapped_spans_batch`): a mapped view.
+pub(crate) fn with_metal_physical_read<R>(f: impl FnOnce(&MetalPhysicalMap) -> R) -> R {
+    use std::sync::atomic::Ordering::SeqCst;
+    struct Reading;
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            METAL_PHYSICAL_READERS.fetch_sub(1, SeqCst);
+        }
+    }
+    // Counted before the map is read: a release that found no reader has
+    // taken its reservation out already, and it is not among these.
+    METAL_PHYSICAL_READERS.fetch_add(1, SeqCst);
+    let _reading = Reading;
+    let map = MetalPhysicalMap(
+        METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&start, &end)| (start, end)).collect(),
+    );
+    f(&map)
+}
+
+/// Waits until no thread is inside [`with_metal_physical_read`]. One load
+/// with the switch off (nothing reads then). A reader never waits for the
+/// thread that frees memory, and is done within its look.
+fn metal_physical_readers_gone() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if METAL_PHYSICAL_READERS.load(SeqCst) == 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut turns = 0u32;
+    while METAL_PHYSICAL_READERS.load(SeqCst) != 0 {
+        if turns < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        turns += 1;
+    }
+    crate::metal::streaming::add(crate::metal::streaming::C::DirectFreeWaits, 1);
+    crate::metal::streaming::add(crate::metal::streaming::C::DirectFreeWaitUs, started.elapsed().as_micros() as u64);
+}
+
+/// Before `[at, at + len)` is freed or decommitted (`len` 0: the allocation
+/// at `at`), its wraps gone already (`crate::metal::memory::unwrap`): memory
+/// inside a direct-mapped reservation waits for the threads reading there
+/// themselves. A reader that comes after finds no wrap over it and reads it
+/// through the kernel.
+pub(crate) fn metal_physical_freeing(at: usize, len: usize) {
+    if METAL_PHYSICAL_READERS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    let end = at.saturating_add(len.max(1));
+    let inside = {
+        let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+        map.range(..end).next_back().is_some_and(|(_, &res_end)| at < res_end)
+    };
+    if inside {
+        metal_physical_readers_gone();
+    }
 }
 
 fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
@@ -2718,6 +2813,55 @@ pub(crate) mod tests {
         drop(t);
         crate::nmt_pages::tests::set(None);
         free(p);
+    }
+
+    /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): a reader
+    /// finds the reservations there are, and what lies wholly in one; a
+    /// reservation's release, and a free of memory inside one, return only
+    /// once no thread reads there, and a free of other memory does not wait.
+    #[test]
+    fn a_reservation_is_not_released_while_a_thread_reads_in_it() {
+        use std::sync::atomic::AtomicBool;
+        // Addresses nothing is mapped at: only the map is asked.
+        let (base, len) = (0x7d00_0000_0000usize, 4 * PAGE);
+        metal_physical_reserved(base, len);
+        with_metal_physical_read(|map| {
+            assert!(map.holds(base, len) && map.holds(base + PAGE, PAGE) && map.holds(base + len - 1, 1));
+            assert!(!map.holds(base, len + 1), "past its end");
+            assert!(!map.holds(base - PAGE, 2 * PAGE), "from before its start");
+            assert!(!map.holds(base + len, PAGE), "after it");
+            assert!(!map.holds(base, 0), "no bytes");
+            assert!(!map.holds(usize::MAX - 8, 64), "past the end of all addresses");
+        });
+        // What `freeing` does while another thread reads for 150 ms: whether the reader
+        // was done when it returned.
+        let done_at_return = |freeing: &(dyn Fn() + Sync)| -> bool {
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let (reading, is_reading) = std::sync::mpsc::channel();
+                let done = &done;
+                s.spawn(move || {
+                    with_metal_physical_read(|map| {
+                        assert!(map.holds(base, len));
+                        let _ = reading.send(());
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        done.store(true, Ordering::SeqCst);
+                    });
+                });
+                is_reading.recv().expect("the other thread reads");
+                freeing();
+                done.load(Ordering::SeqCst)
+            })
+        };
+        assert!(done_at_return(&|| metal_physical_freeing(base + PAGE, PAGE)), "memory inside it freed while a thread read there");
+        assert!(done_at_return(&|| metal_physical_freeing(base, 0)), "the allocation at its start freed while a thread read there");
+        assert!(!done_at_return(&|| metal_physical_freeing(base + len + PAGE, PAGE)), "a free of other memory waited");
+        assert!(!done_at_return(&|| metal_physical_freeing(base - 2 * PAGE, PAGE)), "a free of other memory waited");
+        assert!(done_at_return(&|| metal_physical_released(base)), "released while a thread read in it");
+        with_metal_physical_read(|map| assert!(!map.holds(base, PAGE), "still there after its release"));
+        // No reader: neither waits.
+        metal_physical_freeing(base, len);
+        metal_physical_released(base);
     }
 
     #[test]
