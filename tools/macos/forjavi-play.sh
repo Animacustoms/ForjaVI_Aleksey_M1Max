@@ -1,18 +1,23 @@
 #!/bin/sh
 # Plays with a ForjaVI profile (native Metal, Series S, 720p).
-# Usage: tools/macos/forjavi-play.sh <profile> '<Windows path of the game executable>'
+# Usage: tools/macos/forjavi-play.sh <profile> '<Windows path of the game executable>' [series-s|series-x]
 #   profiles: recomendado (default), balanceado, baja, ultra-calidad
+#   the console: the third argument, else VICTORY_CONSOLE, else series-s
 # Run from the repository root after the build and bridge steps of docs/USAGE.md.
 # Any switch you set yourself before running this wins over the profile's (set to nothing counts as set).
 # The log is runs/<date>_<time>_<profile>[_<tag>].log, and runs/<profile>.log links to the newest one.
 #   FORJA_LOG_DIR=<folder> writes the logs there instead of runs/; FORJA_TAG=<word> names the run in the file name.
 # It begins with what was run: the commit, when victory.exe and the Metal bridge were built, the switches given
 # from outside; the game then prints every VICTORY_ variable it was started with ("switch         NAME=value").
+# FORJAVI_DRY_RUN=1 prints the game's environment and command and starts nothing. WINE, WINEPREFIX and
+# FORJAVI_BRIDGE (the bridge's folder in target/, metal-forja) are taken from outside too.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
 profile=${1:-recomendado}; exe=$2
-[ -n "$exe" ] || { sed -n 3,10p "$0"; exit 2; }
+[ -n "$exe" ] || { sed -n 3,13p "$0"; exit 2; }
 case "$profile" in recomendado|balanceado|baja|ultra-calidad) ;; *) echo "unknown profile: $profile"; exit 2 ;; esac
+console=${3:-${VICTORY_CONSOLE:-series-s}}
+case "$console" in series-s|series-x) ;; *) echo "unknown console: $console (series-s or series-x)"; exit 2 ;; esac
 # The switches given from outside, for the log, before any default below is added.
 given=$(env | grep '^VICTORY_' | sort | tr '\n' ' ')
 # Sets a variable unless it is set already (as play-main-mac.sh does).
@@ -22,7 +27,9 @@ d VICTORY_PIPELINE_WAIT_MS 50;            d VICTORY_METAL_MSC_APPLE10_FLAGS 1
 d VICTORY_EXPOSURE_REALTIME 0;            d VICTORY_METAL_RESIDENCY_BATCH 1
 d VICTORY_METAL_WRITABLE_ALIAS 1;         d VICTORY_METAL_SERIAL_NO_BARRIER 1
 d VICTORY_PATCH_AMD wait
-B=metal-forja
+# The console the game is told (its --console below), in the environment for the log and play-main-mac.sh.
+export VICTORY_CONSOLE="$console"
+B=${FORJAVI_BRIDGE:-metal-forja}
 case "$profile" in
   recomendado)   d VICTORY_METAL_CONCURRENT_PIPES c52d2de583aa484a,e09a85fc9ec0122c
                  d VICTORY_MWAITX_WAKE 1;             d VICTORY_MWAITX_US 250
@@ -44,12 +51,14 @@ d VICTORY_NATIVE_CLEAR_LOOPS 1;           d VICTORY_NATIVE_SSE4A 1
 # FORJAVI_DRY_RUN=1: nothing is stopped, waited for, logged or started; tools/macos/victory.sh prints the environment
 # and the command the game would get.
 if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
-    exec tools/macos/play-main-mac.sh "$exe" --console series-s
+    exec tools/macos/play-main-mac.sh "$exe" --console "$console"
 fi
 # The run before must be gone, not only told to go: a victory.exe still unloading keeps its GPU memory counted, and a
 # game started beside it ran into the accelerator's limit and froze macOS (10 December). Its wineserver is told to
-# end, then both are waited for (3 minutes at most; then nothing is started).
-WINEPREFIX="$R/target/wineprefix-play" "$R/target/wine-cx/bin/wineserver" -k 2>/dev/null || true
+# end, then both are waited for (3 minutes at most; then nothing is started). The prefix and the Wine are the ones
+# tools/macos/victory.sh will use (WINEPREFIX, WINE; a relative WINE is from the repository root, as there).
+wine=${WINE:-$R/target/wine-cx/bin/wine}
+WINEPREFIX="${WINEPREFIX:-$R/target/wineprefix-play}" "$(dirname "$wine")/wineserver" -k 2>/dev/null || true
 alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
 waited=0
 while old=$(alive); [ -n "$old" ]; do
@@ -82,4 +91,4 @@ latest="$R/runs/$profile.log"
 if [ -e "$latest" ] && [ ! -L "$latest" ]; then mv "$latest" "$R/runs/$profile-before-$stamp.log"; fi
 ln -sfn "$log" "$latest"
 echo "ForjaVI ($profile). Log: $log"
-exec tools/macos/play-main-mac.sh "$exe" --console series-s >> "$log" 2>&1
+exec tools/macos/play-main-mac.sh "$exe" --console "$console" >> "$log" 2>&1

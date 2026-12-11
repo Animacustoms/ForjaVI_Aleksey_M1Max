@@ -2,8 +2,14 @@
 # Starts the game with the settings main-mac is measured with (see README.md).
 # Usage: tools/macos/play-main-mac.sh <the game's executable> [more victory arguments]
 # Any switch you set yourself before running this wins over the defaults below.
+# VICTORY_CONSOLE=series-s|series-x is passed as --console when the arguments name none (victory.exe's own default
+# is series-x); tools/macos/forjavi-play.sh names it always.
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
 exe="$1"; shift
+case " $* " in
+  *" --console "*|*" --console="*) ;;
+  *) [ -z "${VICTORY_CONSOLE:-}" ] || set -- "$@" --console "$VICTORY_CONSOLE" ;;
+esac
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d VICTORY_PATCH_MASKED all;        d VICTORY_FAULT_TRACKING 1
 d VICTORY_HALVES_LOCAL 1;          d VICTORY_HALVES_SHARED_LDS 1
