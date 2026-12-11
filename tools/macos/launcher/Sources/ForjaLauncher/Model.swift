@@ -1,4 +1,5 @@
 import AppKit
+import ForjaCore
 import Foundation
 import Observation
 import UniformTypeIdentifiers
@@ -30,8 +31,9 @@ final class LauncherModel {
     var lastExit: String?
     var snapshotMode = false
 
-    private var process: Process?
-    private var pending = ""
+    @ObservationIgnored private var process: Process?
+    @ObservationIgnored private var pending = ""
+    @ObservationIgnored private var locs: [Lang: Loc] = [:]
 
     static let profiles = ["recomendado", "balanceado", "baja", "ultra-calidad"]
     static let modes = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"]
@@ -47,6 +49,32 @@ final class LauncherModel {
         if Settings.load() == nil || snapshot, let catalog, settings.flags.isEmpty {
             apply(preset: "recommended", catalog: catalog)
         }
+    }
+
+    // MARK: - Language
+
+    /// The interface language: the app's own setting, else the system's when it is one of the three, else en-GB.
+    var lang: Lang { Lang.resolve(settings.language) }
+
+    /// The strings of the interface language (the compiled Localizable.xcstrings in the app's Resources).
+    var t: Loc {
+        let l = lang
+        if let loc = locs[l] { return loc }
+        let loc = Loc(l, resources: LauncherModel.stringsFolder)
+        locs[l] = loc
+        return loc
+    }
+
+    /// Where the <lang>.lproj folders are: the app's Resources, else those of a build next to the sources.
+    static var stringsFolder: URL? {
+        if let r = Bundle.main.resourceURL, FileManager.default.fileExists(atPath: r.appendingPathComponent("en-GB.lproj").path) {
+            return r
+        }
+        if let repo = findRepo() {
+            let built = URL(fileURLWithPath: repo).appendingPathComponent("tools/macos/launcher/build/ForjaLauncher.app/Contents/Resources")
+            if FileManager.default.fileExists(atPath: built.appendingPathComponent("en-GB.lproj").path) { return built }
+        }
+        return nil
     }
 
     // MARK: - Repository and files
@@ -95,7 +123,7 @@ final class LauncherModel {
                 catalogError = "\(path): \(error)"
             }
         }
-        if catalogError == nil { catalogError = "flags.json не найден" }
+        if catalogError == nil { catalogError = "flags.json?" }
     }
 
     // MARK: - Switch values
@@ -109,10 +137,7 @@ final class LauncherModel {
     /// The value the scripts give a switch the launcher leaves alone (nil: not set at all).
     func scriptValue(_ f: Catalog.Flag) -> String? {
         guard profileSetsIt(f), let v = f.scriptDefault else { return nil }
-        if f.name == "VICTORY_METAL_BUDGET_GB" {
-            guard mac.memoryBytes <= 34_359_738_368 else { return nil }
-            return String(format: "%.1f", Double(mac.memoryBytes) / 1_073_741_824 * 0.45)
-        }
+        if f.name == "VICTORY_METAL_BUDGET_GB" { return EnvBuilder.scriptBudget(memoryBytes: mac.memoryBytes) }
         if f.name == "VICTORY_METAL_MEMLOG", mac.memoryBytes > 34_359_738_368 { return nil }
         return v
     }
@@ -140,8 +165,11 @@ final class LauncherModel {
         return !v.isEmpty && v != "0"
     }
 
+    /// Sets a switch; a number is kept as the environment takes it (a point, whatever was typed).
     func set(_ name: String, _ value: String?) {
-        if let value { settings.flags[name] = value } else { settings.flags.removeValue(forKey: name) }
+        guard let value else { settings.flags.removeValue(forKey: name); return }
+        let numeric = catalog?.flag(name)?.isNumeric ?? false
+        settings.flags[name] = numeric ? EnvNumber.normalize(value) : value
     }
 
     /// Turns a switch on or off: off is "0" (or its off value) where the scripts set it, else not setting it.
@@ -237,28 +265,15 @@ final class LauncherModel {
 
     /// The variables the launcher gives the script, sorted, as the terminal runs set them.
     var environment: [(String, String)] {
-        var env: [String: String] = settings.flags
-        if !settings.output.isEmpty { env["VICTORY_OUTPUT"] = settings.output }
-        if !settings.uiSize.isEmpty { env["VICTORY_UI_SIZE"] = settings.uiSize }
-        if !settings.renderSize.isEmpty, renderOptions.contains(settings.renderSize) { env["VICTORY_RENDER_SIZE"] = settings.renderSize }
-        if !settings.mipDrop.isEmpty { env["VICTORY_METAL_TEX_MIP_DROP"] = settings.mipDrop }
-        if !settings.dataDir.isEmpty { env["VICTORY_DATA_DIR"] = Wine.path(settings.dataDir, prefix: prefix) }
-        if !settings.cacheDir.isEmpty { env["VICTORY_CACHE_DIR"] = Wine.path(settings.cacheDir, prefix: prefix) }
-        var out = env.sorted { $0.key < $1.key }
-        if !settings.logDir.isEmpty { out.insert(("FORJA_LOG_DIR", settings.logDir), at: 0) }
-        if !settings.tag.isEmpty { out.insert(("FORJA_TAG", settings.tag), at: 0) }
-        return out
+        EnvBuilder.build(settings, prefix: prefix, numeric: catalog?.numericNames ?? [],
+                         renderSizeOK: renderOptions.contains(settings.renderSize))
     }
 
     var exeWine: String { settings.exePath.isEmpty ? "" : Wine.path(settings.exePath, prefix: prefix) }
 
     /// The command for a terminal in the repository root, in the form the A/B runs are started with.
     var command: String {
-        var parts = environment.map { "\($0.0)=\(Wine.shellQuote($0.1))" }
-        parts.append("tools/macos/forjavi-play.sh")
-        parts.append(settings.profile)
-        parts.append(Wine.shellQuote(exeWine.isEmpty ? "<exe игры>" : exeWine))
-        return parts.joined(separator: " ")
+        EnvBuilder.command(environment, profile: settings.profile, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
     }
 
     // MARK: - Checks
@@ -267,40 +282,34 @@ final class LauncherModel {
         let fm = FileManager.default
         var out: [Check] = []
         let repoOK = !repo.isEmpty && fm.fileExists(atPath: scriptPath)
-        out.append(Check(name: "Репозиторий ForjaVI", ok: repoOK,
-                         detail: repoOK ? repo : "нет tools/macos/forjavi-play.sh: укажите папку репозитория"))
+        out.append(Check(name: t("check.repo"), ok: repoOK, detail: repoOK ? repo : t("check.repo.missing")))
         guard repoOK else { return out }
-        if wine != nil {
-            out.append(Check(name: "Wine", ok: true, detail: "target/wine-cx/bin/wine"))
-        } else {
-            out.append(Check(name: "Wine", ok: false, detail: "нет target/wine-cx/bin/wine (forjavi-play.sh берёт отсюда wineserver и libmetalirconverter)"))
-        }
+        out.append(Check(name: "Wine", ok: wine != nil,
+                         detail: wine != nil ? "target/wine-cx/bin/wine" : t("check.wine.missing")))
         let msc = "target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
-        out.append(Check(name: "Metal Shader Converter", ok: fm.fileExists(atPath: inRepo(msc)),
-                         detail: fm.fileExists(atPath: inRepo(msc)) ? "libmetalirconverter.dylib" : "нет \(msc)"))
+        let mscOK = fm.fileExists(atPath: inRepo(msc))
+        out.append(Check(name: "Metal Shader Converter", ok: mscOK, detail: mscOK ? "libmetalirconverter.dylib" : t("check.missing_file", msc)))
         let dll = "target/metal-forja/x86_64-windows/victory_metal.dll"
         let so = "target/metal-forja/x86_64-unix/victory_metal.so"
         let bridgeOK = fm.fileExists(atPath: inRepo(dll)) && fm.fileExists(atPath: inRepo(so))
         out.append(Check(name: "victory_metal.dll", ok: bridgeOK,
-                         detail: bridgeOK ? "собран \(modified(inRepo(dll)))" : "нет \(dll) или \(so): соберите мост (docs/USAGE.md)"))
+                         detail: bridgeOK ? t("check.built", modified(inRepo(dll))) : t("check.bridge.missing", dll, so)))
         let vexe = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
-        out.append(Check(name: "victory.exe", ok: fm.fileExists(atPath: inRepo(vexe)),
-                         detail: fm.fileExists(atPath: inRepo(vexe)) ? "собран \(modified(inRepo(vexe)))" : "нет \(vexe)"))
+        let vexeOK = fm.fileExists(atPath: inRepo(vexe))
+        out.append(Check(name: "victory.exe", ok: vexeOK, detail: vexeOK ? t("check.built", modified(inRepo(vexe))) : t("check.missing_file", vexe)))
         if settings.exePath.isEmpty {
-            out.append(Check(name: "exe игры", ok: false, detail: "не выбран"))
+            out.append(Check(name: t("check.exe"), ok: false, detail: t("check.exe.none")))
         } else {
             let ok = fm.fileExists(atPath: settings.exePath)
-            out.append(Check(name: "exe игры", ok: ok, detail: ok ? exeWine : "нет файла \(settings.exePath)"))
+            out.append(Check(name: t("check.exe"), ok: ok, detail: ok ? exeWine : t("check.missing_file", settings.exePath)))
         }
-        for (label, path) in [("Папка данных", settings.dataDir), ("Папка кэшей", settings.cacheDir)] where !path.isEmpty {
+        for (label, path) in [(t("check.data_dir"), settings.dataDir), (t("check.cache_dir"), settings.cacheDir)] where !path.isEmpty {
             var dir: ObjCBool = false
             let ok = fm.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
-            out.append(Check(name: label, ok: ok, detail: ok ? Wine.path(path, prefix: prefix) : "нет папки \(path)"))
+            out.append(Check(name: label, ok: ok, detail: ok ? Wine.path(path, prefix: prefix) : t("check.missing_dir", path)))
         }
         if !running, let others = otherRun() {
-            out.append(Check(name: "Прошлый запуск", ok: false,
-                             detail: "живы victory.exe/wineserver (pid \(others)): скрипт велит wineserver закончить и ждёт их до 180 с",
-                             warning: true))
+            out.append(Check(name: t("check.previous"), ok: false, detail: t("check.previous.alive", others), warning: true))
         }
         return out
     }
@@ -337,7 +346,7 @@ final class LauncherModel {
         guard let catalog else { return [] }
         var out: [Warning] = []
         for rule in catalog.rules where rule.when.allSatisfy(holds) {
-            out.append(Warning(message: rule.message, info: rule.level == "info"))
+            out.append(Warning(message: rule.message(lang), info: rule.level == "info"))
         }
         for f in catalog.flags where isActive(f.name) && !["dead", "empty"].contains(f.status) {
             for r in f.requires {
@@ -345,15 +354,14 @@ final class LauncherModel {
                 let v = programValue(r.flag)
                 let ok = r.isValue.map { v == $0 } ?? r.notValue.map { v != $0 } ?? true
                 if !ok {
-                    let need = r.isValue.map { "=\($0)" } ?? r.notValue.map { " не \($0)" } ?? ""
+                    let need = r.isValue.map { "=\($0)" } ?? r.notValue.map { " ≠ \($0)" } ?? ""
                     let short = catalog.flag(r.flag)?.shortName ?? r.flag
-                    out.append(Warning(message: "\(f.shortName): нужен \(short)\(need) — \(r.why)."))
+                    out.append(Warning(message: t("warning.requires", f.shortName, short + need, r.why(lang))))
                 }
             }
         }
-        if !settings.cacheDir.isEmpty {
-            out.append(Warning(message: "Своя папка кэшей: кэш шейдеров и пайплайнов в ней пуст, первый забег будет холодным (компиляция). Мост при этом включает свой кэш Metal-архивов."))
-        }
+        if !settings.cacheDir.isEmpty { out.append(Warning(message: t("warning.cache_dir"))) }
+        if settings.console == "series-x" { out.append(Warning(message: t("warning.series_x"), info: true)) }
         return out
     }
 
@@ -392,10 +400,11 @@ final class LauncherModel {
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 pipe.fileHandleForReading.readabilityHandler = nil
-                self?.running = false
-                self?.process = nil
-                self?.lastExit = "Скрипт закончил: код \(proc.terminationStatus)"
-                self?.append("\n[код выхода \(proc.terminationStatus)]\n")
+                guard let self else { return }
+                self.running = false
+                self.process = nil
+                self.lastExit = self.t("run.exit", Int(proc.terminationStatus))
+                self.append("\n[exit \(proc.terminationStatus)]\n")
             }
         }
         do {
@@ -403,7 +412,7 @@ final class LauncherModel {
             process = p
             running = true
         } catch {
-            output.append("Не удалось запустить: \(error)")
+            output.append(t("run.failed", "\(error)"))
         }
     }
 
@@ -428,7 +437,7 @@ final class LauncherModel {
             try? k.run()
         }
         process?.terminate()
-        append("\n[Остановить: wineserver -k для \(prefix)]\n")
+        append("\n[wineserver -k: \(prefix)]\n")
     }
 
     func openLogs() {

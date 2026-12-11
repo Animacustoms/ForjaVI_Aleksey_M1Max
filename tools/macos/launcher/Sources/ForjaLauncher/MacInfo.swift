@@ -35,7 +35,7 @@ struct MacInfo {
             gpuCores: gpuCoreCount(),
             memoryBytes: UInt64(sysctlInt("hw.memsize") ?? 0),
             macOS: os,
-            metalName: device?.name ?? "нет Metal-устройства",
+            metalName: device?.name ?? "—",
             workingSetBytes: device.map { $0.recommendedMaxWorkingSetSize }
         )
     }
@@ -51,10 +51,6 @@ struct MacInfo {
         }
         if !raw.isEmpty { return "\(raw), \(shortChip)" }
         return "\(identifier), \(shortChip)"
-    }
-
-    static func gb(_ bytes: UInt64) -> String {
-        String(format: "%.1f ГиБ", Double(bytes) / 1_073_741_824)
     }
 }
 

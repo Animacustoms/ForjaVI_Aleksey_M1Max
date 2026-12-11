@@ -1,1060 +1,2781 @@
 {
-  "version": 1,
-  "updated": "2026-12-11",
-  "provisional_note": "Каталог и пресеты предварительные: серия A/B на M1 Max ещё идёт. Цифры — только измеренные, с источником; «A/B 11.12» — ~/Desktop/forja_logs/ab_results.md (база base_plus6 ×2, шум ~1,7 мс кадра и ~1,9 мс gpu_ms на забег), «легенда» — m1max-legend.md (старые сборки, с текущими числами не сравнивать).",
-  "categories": [
-    {"id": "gpu", "title": "GPU"},
-    {"id": "cpu", "title": "CPU-стриминг"},
-    {"id": "shaders", "title": "Шейдеры"},
-    {"id": "stability", "title": "Стабильность"},
-    {"id": "picture", "title": "Картинка"},
-    {"id": "input", "title": "Ввод"},
-    {"id": "diag", "title": "Диагностика"}
-  ],
-  "statuses": [
-    {"id": "proven", "title": "доказан", "hidden": false},
-    {"id": "unproven", "title": "не доказан", "hidden": false},
-    {"id": "risky", "title": "рискованный", "hidden": false},
-    {"id": "diag", "title": "диагностика", "hidden": false},
-    {"id": "empty", "title": "пустой", "hidden": true},
-    {"id": "dead", "title": "мёртв на Metal", "hidden": true}
-  ],
-  "groups": [
+ "version": 2,
+ "updated": "2026-12-11",
+ "provisional_note": {
+  "ru": "Каталог и пресеты предварительные: серия A/B на M1 Max ещё идёт. Цифры — только измеренные, с источником; «A/B 11.12» — ab_results.md (база base_plus6 ×2, шум ~1,7 мс кадра и ~1,9 мс gpu_ms на забег), «легенда» — m1max-legend.md (старые сборки, с текущими числами не сравнивать).",
+  "pt-BR": "Catálogo e predefinições provisórios: a série A/B no M1 Max ainda está em andamento. Só números medidos, com fonte; «A/B 11/12» — ab_results.md (base base_plus6 ×2, ruído ~1,7 ms de quadro e ~1,9 ms de gpu_ms por execução), «legenda» — m1max-legend.md (builds antigos, não comparar com os números atuais).",
+  "en-GB": "Catalogue and presets are provisional: the A/B series on the M1 Max is still running. Measured numbers only, with their source; «A/B 11 Dec» — ab_results.md (base base_plus6 ×2, noise ~1.7 ms of frame and ~1.9 ms of gpu_ms a run), «legend» — m1max-legend.md (older builds, not comparable with today's numbers)."
+ },
+ "categories": [
+  {
+   "id": "gpu",
+   "title": {
+    "ru": "GPU",
+    "pt-BR": "GPU",
+    "en-GB": "GPU"
+   }
+  },
+  {
+   "id": "cpu",
+   "title": {
+    "ru": "CPU-стриминг",
+    "pt-BR": "Streaming (CPU)",
+    "en-GB": "CPU streaming"
+   }
+  },
+  {
+   "id": "shaders",
+   "title": {
+    "ru": "Шейдеры",
+    "pt-BR": "Shaders",
+    "en-GB": "Shaders"
+   }
+  },
+  {
+   "id": "stability",
+   "title": {
+    "ru": "Стабильность",
+    "pt-BR": "Estabilidade",
+    "en-GB": "Stability"
+   }
+  },
+  {
+   "id": "picture",
+   "title": {
+    "ru": "Картинка",
+    "pt-BR": "Imagem",
+    "en-GB": "Picture"
+   }
+  },
+  {
+   "id": "input",
+   "title": {
+    "ru": "Ввод",
+    "pt-BR": "Entrada",
+    "en-GB": "Input"
+   }
+  },
+  {
+   "id": "diag",
+   "title": {
+    "ru": "Диагностика",
+    "pt-BR": "Diagnóstico",
+    "en-GB": "Diagnostics"
+   }
+  }
+ ],
+ "statuses": [
+  {
+   "id": "proven",
+   "title": {
+    "ru": "доказан",
+    "pt-BR": "comprovado",
+    "en-GB": "proven"
+   },
+   "hidden": false
+  },
+  {
+   "id": "unproven",
+   "title": {
+    "ru": "не доказан",
+    "pt-BR": "não comprovado",
+    "en-GB": "unproven"
+   },
+   "hidden": false
+  },
+  {
+   "id": "risky",
+   "title": {
+    "ru": "рискованный",
+    "pt-BR": "arriscado",
+    "en-GB": "risky"
+   },
+   "hidden": false
+  },
+  {
+   "id": "diag",
+   "title": {
+    "ru": "диагностика",
+    "pt-BR": "diagnóstico",
+    "en-GB": "diagnostics"
+   },
+   "hidden": false
+  },
+  {
+   "id": "empty",
+   "title": {
+    "ru": "пустой",
+    "pt-BR": "vazio",
+    "en-GB": "empty"
+   },
+   "hidden": true
+  },
+  {
+   "id": "dead",
+   "title": {
+    "ru": "мёртв на Metal",
+    "pt-BR": "morto no Metal",
+    "en-GB": "dead on Metal"
+   },
+   "hidden": true
+  }
+ ],
+ "groups": [
+  {
+   "id": "mesh_pull",
+   "title": {
+    "ru": "Mesh pull",
+    "pt-BR": "Mesh pull",
+    "en-GB": "Mesh pull"
+   },
+   "master": "VICTORY_METAL_MESH_PULL",
+   "note": {
+    "ru": "MESH_PULL_AHEAD без MESH_PULL ничего не делает; включаются вместе.",
+    "pt-BR": "MESH_PULL_AHEAD sem MESH_PULL não faz nada; ligam juntos.",
+    "en-GB": "MESH_PULL_AHEAD does nothing without MESH_PULL; they are switched together."
+   }
+  },
+  {
+   "id": "stream_fast",
+   "title": {
+    "ru": "STREAM_FAST и его части",
+    "pt-BR": "STREAM_FAST e as suas partes",
+    "en-GB": "STREAM_FAST and its parts"
+   },
+   "master": "VICTORY_METAL_STREAM_FAST",
+   "note": {
+    "ru": "STREAM_FAST включает пять частей; своя переменная части (=0) сильнее общей (streaming.rs). TAKE_DIRTY_BATCH, DETILE_FAST, DIRECT_READ, VIEWED_FAST в эти пять не входят.",
+    "pt-BR": "STREAM_FAST liga cinco partes; a variável própria de uma parte (=0) vence a geral (streaming.rs). TAKE_DIRTY_BATCH, DETILE_FAST, DIRECT_READ, VIEWED_FAST não estão entre as cinco.",
+    "en-GB": "STREAM_FAST turns on five parts; a part's own variable (=0) wins over it (streaming.rs). TAKE_DIRTY_BATCH, DETILE_FAST, DIRECT_READ, VIEWED_FAST are not among the five."
+   }
+  },
+  {
+   "id": "serial_only",
+   "title": {
+    "ru": "Только в серийном режиме compute",
+    "pt-BR": "Só no modo serial de compute",
+    "en-GB": "Serial compute mode only"
+   },
+   "master": "VICTORY_METAL_SERIAL_COMPUTE",
+   "master_on": "1",
+   "note": {
+    "ru": "Действуют только при SERIAL_COMPUTE не 0 (мост: `serial_compute &&`). При SERIAL_COMPUTE=0 мертвы, мост пишет WARNING.",
+    "pt-BR": "Só agem com SERIAL_COMPUTE diferente de 0 (ponte: `serial_compute &&`). Com SERIAL_COMPUTE=0 estão mortos e a ponte escreve WARNING.",
+    "en-GB": "They act only with SERIAL_COMPUTE not 0 (bridge: `serial_compute &&`). With SERIAL_COMPUTE=0 they are dead and the bridge writes a WARNING."
+   }
+  },
+  {
+   "id": "heap_sync",
+   "title": {
+    "ru": "Синхронизация кучи",
+    "pt-BR": "Sincronização do heap",
+    "en-GB": "Heap sync"
+   },
+   "master": "VICTORY_HEAP_LOCKS",
+   "note": {
+    "ru": "HEAP_SYNC_THREADS без HEAP_LOCKS=1 остаётся выключенным (pool.rs пишет об этом в лог).",
+    "pt-BR": "HEAP_SYNC_THREADS sem HEAP_LOCKS=1 fica desligado (pool.rs avisa no log).",
+    "en-GB": "HEAP_SYNC_THREADS stays off without HEAP_LOCKS=1 (pool.rs says so in the log)."
+   }
+  },
+  {
+   "id": "d3d12_async",
+   "title": {
+    "ru": "Дефолты D3D12-пути (play-main-mac.sh)",
+    "pt-BR": "Padrões do caminho D3D12 (play-main-mac.sh)",
+    "en-GB": "D3D12 path defaults (play-main-mac.sh)"
+   },
+   "note": {
+    "ru": "На Metal очередь уходит в metal::queue раньше, чем их читают (легенда 5.4).",
+    "pt-BR": "No Metal a fila vai para metal::queue antes de serem lidos (legenda 5.4).",
+    "en-GB": "On Metal the queue goes to metal::queue before they are read (legend 5.4)."
+   }
+  }
+ ],
+ "flags": [
+  {
+   "name": "VICTORY_METAL_SERIAL_COMPUTE",
+   "type": "enum",
+   "default": "1",
+   "category": "gpu",
+   "status": "proven",
+   "values": [
     {
-      "id": "mesh_pull",
-      "title": "Mesh pull",
-      "master": "VICTORY_METAL_MESH_PULL",
-      "note": "MESH_PULL_AHEAD без MESH_PULL ничего не делает; включаются вместе."
+     "value": "0",
+     "label": {
+      "ru": "0 — параллельные compute-энкодеры",
+      "pt-BR": "0 — encoders de compute concorrentes",
+      "en-GB": "0 — concurrent compute encoders"
+     }
     },
     {
-      "id": "stream_fast",
-      "title": "STREAM_FAST и его части",
-      "master": "VICTORY_METAL_STREAM_FAST",
-      "note": "STREAM_FAST включает пять частей; своя переменная части (=0) сильнее общей (streaming.rs). TAKE_DIRTY_BATCH, DETILE_FAST, DIRECT_READ, VIEWED_FAST в эти пять не входят."
-    },
-    {
-      "id": "serial_only",
-      "title": "Только в серийном режиме compute",
-      "master": "VICTORY_METAL_SERIAL_COMPUTE",
-      "master_on": "1",
-      "note": "Действуют только при SERIAL_COMPUTE не 0 (мост: `serial_compute &&`). При SERIAL_COMPUTE=0 мертвы, мост пишет WARNING."
-    },
-    {
-      "id": "heap_sync",
-      "title": "Синхронизация кучи",
-      "master": "VICTORY_HEAP_LOCKS",
-      "note": "HEAP_SYNC_THREADS без HEAP_LOCKS=1 остаётся выключенным (pool.rs пишет об этом в лог)."
-    },
-    {
-      "id": "d3d12_async",
-      "title": "Дефолты D3D12-пути (play-main-mac.sh)",
-      "note": "На Metal очередь уходит в metal::queue раньше, чем их читают (легенда 5.4)."
+     "value": "1",
+     "label": {
+      "ru": "1 — серийные (умолчание моста)",
+      "pt-BR": "1 — em série (padrão da ponte)",
+      "en-GB": "1 — serial (the bridge's default)"
+     }
     }
-  ],
-  "flags": [
+   ],
+   "ru": {
+    "title": "Режим compute-энкодеров",
+    "what": "Как мост открывает compute-энкодеры: серийно (каждый dispatch после предыдущего) или параллельно (барьеры игры отправляются как есть).",
+    "gives": "0 быстрее серийного режима. A/B 11.12: серийный режим кадр +14,4 мс (+19,9%), gpu_ms +19,5 мс, compute +20,3 мс; больше шума (1 забег против 2).",
+    "not_gives": "Не трогает render и стриминг.",
+    "risks": "При 0 мертвы CONCURRENT_PIPES, CONCURRENT_RUN, SERIAL_NO_BARRIER. В серийном забеге 11.12 было 2 × code 3 (9,1 мин, 18,2 ГиБ).",
+    "source": "A/B 11.12 (serial); легенда 5.3 п.1"
+   },
+   "pt-BR": {
+    "title": "Modo dos encoders de compute",
+    "what": "Como a ponte abre os encoders de compute: em série (cada dispatch após o anterior) ou concorrentes (as barreiras do jogo são enviadas como estão).",
+    "gives": "0 é mais rápido que o modo serial. A/B 11/12: modo serial quadro +14,4 ms (+19,9%), gpu_ms +19,5 ms, compute +20,3 ms; acima do ruído (1 execução contra 2).",
+    "not_gives": "Não mexe no render nem no streaming.",
+    "risks": "Com 0, CONCURRENT_PIPES, CONCURRENT_RUN e SERIAL_NO_BARRIER não fazem nada. A execução serial de 11/12 teve 2 × code 3 (9,1 min, 18,2 GiB).",
+    "source": "A/B 11/12 (serial); legenda 5.3.1"
+   },
+   "en-GB": {
+    "title": "Compute encoder mode",
+    "what": "How the bridge opens compute encoders: serial (each dispatch after the one before) or concurrent (the game's barriers are sent as they are).",
+    "gives": "0 is faster than serial mode. A/B 11 Dec: serial mode frame +14.4 ms (+19.9%), gpu_ms +19.5 ms, compute +20.3 ms; beyond the noise (1 run against 2).",
+    "not_gives": "Does not touch render or streaming.",
+    "risks": "With 0, CONCURRENT_PIPES, CONCURRENT_RUN and SERIAL_NO_BARRIER do nothing. The serial run of 11 Dec had 2 × code 3 (9.1 min, 18.2 GiB).",
+    "source": "A/B 11 Dec (serial); legend 5.3.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MESH_PULL",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "proven",
+   "group": "mesh_pull",
+   "requires": [
     {
-      "name": "VICTORY_METAL_SERIAL_COMPUTE",
-      "type": "enum",
-      "default": "1",
-      "values": [
-        {"value": "0", "label": "0 — параллельные compute-энкодеры"},
-        {"value": "1", "label": "1 — серийные (умолчание моста)"}
-      ],
-      "category": "gpu",
-      "status": "proven",
-      "what": "Как мост открывает compute-энкодеры: серийно (каждый dispatch после предыдущего) или параллельно (барьеры игры отправляются как есть).",
-      "gives": "0 быстрее серийного режима. A/B 11.12: серийный режим кадр +14,4 мс (+19,9%), gpu_ms +19,5 мс, compute +20,3 мс; больше шума (1 забег против 2).",
-      "not_gives": "Не трогает render и стриминг.",
-      "risks": "При 0 мертвы CONCURRENT_PIPES, CONCURRENT_RUN, SERIAL_NO_BARRIER. В серийном забеге 11.12 было 2 × code 3 (9,1 мин, 18,2 ГиБ).",
-      "source": "A/B 11.12 (serial); легенда 5.3 п.1"
-    },
-    {
-      "name": "VICTORY_METAL_MESH_PULL",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "proven",
-      "group": "mesh_pull",
-      "requires": [{"flag": "VICTORY_METAL_MSC_FLAGS", "is": "0x487", "why": "без бита 16 в маске (0x487) тянет все проходы; без MSC_FLAGS — только depth-цели"}],
-      "what": "Mesh-программы игры выполняются как compute с вытягиванием вершин (у M1 нет mesh shading).",
-      "gives": "A/B 11.12, без MESH_PULL и AHEAD: кадр +7,4 мс (+10,2%), gpu_ms +8,8 мс, больше шума. Легенда: 71,30 → 66,00 (ab_01/ab_02).",
-      "not_gives": "Не всё в плюс: без него compute −6,9 мс, а render +5,9 мс (A/B 11.12).",
-      "risks": "Требует MSC_FLAGS=0x487. Затеняет MERGE_DRAWS и мешает MERGE_PASSES (легенда 5.3).",
-      "source": "A/B 11.12 (no_mesh_pull); легенда 1, 5.1"
-    },
-    {
-      "name": "VICTORY_METAL_MESH_PULL_AHEAD",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "unproven",
-      "group": "mesh_pull",
-      "requires": [{"flag": "VICTORY_METAL_MESH_PULL", "is": "1", "why": "без MESH_PULL ничего не делает"}],
-      "what": "Кольцо mesh pull 1 ГиБ вместо 512 МиБ, вытягивание наперёд.",
-      "gives": "Отдельно не измерен в A/B 11.12 (снимался только вместе с MESH_PULL). Легенда: 66,00 = 66,00 (9 дек.), 59,70 против 61,10 (10 дек., холодный кэш).",
-      "not_gives": "Переполнений кольца 0 и при 512 МиБ не видели.",
-      "risks": "Подозреваемый по code 3; +0,5 ГиБ памяти.",
-      "source": "легенда 1, 5.1; ab_results раздел 8"
-    },
-    {
-      "name": "VICTORY_METAL_MESH_PULL_SORT",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "empty",
-      "group": "mesh_pull",
-      "requires": [{"flag": "VICTORY_METAL_MESH_PULL", "is": "1", "why": "без MESH_PULL ничего не делает"}],
-      "what": "Сортировка вытянутых отрисовок.",
-      "gives": "Легенда: 66,15 против 66,00 — выигрыша нет. =0 совпадает с умолчанием.",
-      "not_gives": "Скорости.",
-      "risks": "—",
-      "source": "легенда 2, 5.1"
-    },
-    {
-      "name": "VICTORY_MERGE_DRAWS",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "unproven",
-      "what": "Серии indirect mesh-отрисовок одного пайплайна идут одной отрисовкой merged-пайплайна.",
-      "gives": "Без MESH_PULL сливает 3 239 отрисовок за кадр (3 889 → 1 127 команд; A/B 11.12, no_mesh_pull). С MESH_PULL — 243–329 за кадр.",
-      "not_gives": "A/B 11.12 при MESH_PULL=1: кадр −0,9 мс, gpu_ms 0,0 — шум. Вердикт: убрать.",
-      "risks": "Строит третий вариант каждого mesh-пайплайна: ~2 050 лишних пайплайнов (4 152–4 256 mesh-пайплайнов против 2 145 без него).",
-      "source": "A/B 11.12 (no_merge_draws); легенда 5.1, 5.4"
-    },
-    {
-      "name": "VICTORY_METAL_MERGE_PASSES",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "unproven",
-      "what": "Проход, продолжающий предыдущий (те же цели, без очистки, только барьеры между), остаётся в его энкодере.",
-      "gives": "Измерен только группой из пяти флагов (no_shader_extras, A/B 11.12): кадр +3,1 мс, gpu_ms −0,2 — шум. Отдельно не измерен.",
-      "not_gives": "Проход с нашей подготовкой (pass prep) не сливается; при MESH_PULL таких большинство.",
-      "risks": "Низкий.",
-      "source": "A/B 11.12; легенда 2, 5.3 п.3"
-    },
-    {
-      "name": "VICTORY_METAL_RR_FRAG_WAIT",
-      "type": "enum",
-      "default": "0",
-      "values": [
-        {"value": "0", "label": "0 — выкл. (умолчание)"},
-        {"value": "1", "label": "1 — проход сразу за проходом"},
-        {"value": "2", "label": "2 — и с барьерами между"},
-        {"value": "3", "label": "3 — и после нашей подготовки (нужен MESH_PULL)"}
-      ],
-      "category": "gpu",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_METAL_MESH_PULL", "is": "1", "when_value": "3", "why": "уровень 3 без gfence (MESH_PULL) работает как 2"}],
-      "what": "Render pass ждёт забор только перед фрагментной стадией, а не перед вершинной.",
-      "gives": "Легенда: −1,9 мс при выводе 720p (71e49fce).",
-      "not_gives": "Легенда, 1080p: уровень 3 хуже — 74,60 против 71,25 и 78,80 против 71,70 (старая сборка). В текущей базе стоит 3; A/B 0 против 3 — первый в очереди.",
-      "risks": "Выключение безопасно (это умолчание).",
-      "source": "легенда 2, 5.3 п.10; ab_results раздел 9"
-    },
-    {
-      "name": "VICTORY_METAL_CLAMP_NO_SPLIT",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "risky",
-      "what": "Indirect dispatch с ограничением без разрыва compute-энкодера (барьер вместо нового энкодера).",
-      "gives": "Меньше разрывов энкодеров (в логе: splits 0). Скорость не измерена.",
-      "not_gives": "—",
-      "risks": "Опирается на то, что барьер упорядочивает чтение indirect-аргументов; комментарий моста говорит обратное. Подозреваемый по code 3 и по корректности.",
-      "source": "легенда 5.1, 5.6"
-    },
-    {
-      "name": "VICTORY_HALVES_GROUP_SKIP",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "proven",
-      "requires": [{"flag": "VICTORY_HALVES_WALK", "is": "1", "why": "без HALVES_WALK ничего не делает (его ставит play-main-mac.sh)"}],
-      "what": "Пропуски в обходе половин ветвятся всей группой (тайловые каскады теней).",
-      "gives": "Легенда: compute 32,44 → 26,50, кадр 69,1 → 64,6.",
-      "not_gives": "—",
-      "risks": "Низкий. Смена — холодный кэш шейдеров.",
-      "source": "легенда 1, 5.1"
-    },
-    {
-      "name": "VICTORY_HALVES_WALK",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "shaders",
-      "status": "unproven",
-      "what": "Обход половин (wave64 в две половины). Ставит play-main-mac.sh.",
-      "gives": "Нужен для HALVES_GROUP_SKIP.",
-      "not_gives": "Отдельно не измерялся.",
-      "risks": "Смена — холодный кэш.",
-      "source": "легенда 5.3 п.4"
-    },
-    {
-      "name": "VICTORY_HALVES_WHOLE_WAVE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "picture",
-      "status": "proven",
-      "what": "Обход всей волной; исправляет блоки в дальних отражениях и воде. Ставит play-main-mac.sh.",
-      "gives": "Корректная картинка.",
-      "not_gives": "Легенда: =0 быстрее (62,60 против 75,60), но с артефактами — не годится.",
-      "risks": "=0 даёт блоки в отражениях.",
-      "source": "легенда 2"
-    },
-    {
-      "name": "VICTORY_HOST_DAZ",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "proven",
-      "what": "Переводы шейдеров полагаются на то, что GPU Apple читает денормали как ноль.",
-      "gives": "Легенда: 64,50 → 61,50 (тёплый кэш, daz_02 → daz_03).",
-      "not_gives": "Fragment-время не сдвинул.",
-      "risks": "Смена — холодный кэш (нужен второй забег).",
-      "source": "легенда 1, 5.1"
-    },
-    {
-      "name": "VICTORY_FAST_MINMAX",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_HOST_DAZ", "is": "1", "why": "без HOST_DAZ=1 ничего не делает"}],
-      "what": "Упрощённые min/max/med3 в переводах.",
-      "gives": "Легенда: пирамида дальней глубины 1 758 → 1 212 инструкций (−31%); в игре 59,75 против 61,10. A/B 11.12 группой из пяти: шум.",
-      "not_gives": "1–2 мс не воспроизведены в длинном забеге.",
-      "risks": "Смена — холодный кэш.",
-      "source": "легенда 1, 2, 5.1; A/B 11.12 (no_shader_extras)"
-    },
-    {
-      "name": "VICTORY_HALVES_FAST_FIRST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_HALVES_WHOLE_WAVE", "is": "1", "why": "без HALVES_WHOLE_WAVE ничего не делает"}],
-      "what": "Быстрый первый проход обхода половин.",
-      "gives": "Легенда: 59,90 против 61,10 (холодный). A/B 11.12 группой из пяти: шум.",
-      "not_gives": "—",
-      "risks": "Смена — холодный кэш.",
-      "source": "легенда 2, 5.1; A/B 11.12"
-    },
-    {
-      "name": "VICTORY_MSC_STAGE_FLAGS",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "unproven",
-      "what": "Флаги конвертера по стадиям; при 0x487 снимает только бит 2.",
-      "gives": "Легенда: 60,20 против 61,10. A/B 11.12 группой из пяти: шум.",
-      "not_gives": "—",
-      "risks": "Своя папка кэша (-s1): смена — холодный кэш Metal.",
-      "source": "легенда 2, 5.1, 5.3 п.11"
-    },
-    {
-      "name": "VICTORY_METAL_RT_LAZY_USAGE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "gpu",
-      "status": "unproven",
-      "what": "Одновыборочные цветовые render target создаются без shader write и view другого формата (сжатие без потерь), с повышением до копии при первой нужде.",
-      "gives": "Легенда: 112 кандидатов, 466 МБ. A/B 11.12 группой из пяти: шум.",
-      "not_gives": "Легенда: 76,70 против 77,00.",
-      "risks": "Подозреваемый по code 3 (повышение до копии).",
-      "source": "легенда 2, 5.1; A/B 11.12"
-    },
-    {
-      "name": "VICTORY_F16_HOST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "proven",
-      "what": "16-битные результаты через преобразование хоста; fused f16 multiply-add через f32.",
-      "gives": "A/B 11.12, без F16_HOST и LEGACY_MUL вместе: кадр +10,0 мс (+13,8%), gpu_ms +12,1 мс (compute +7,0, render +7,1), больше шума. Всего 2,2 тёплых минуты; флаги не разделены.",
-      "not_gives": "—",
-      "risks": "Картинка: комментарий кода — конвертер округляет f32→f16 усечением, «must stay off». Риск для картинки не оценивался. Смена — холодный кэш (первый забег уходит в прогрев).",
-      "source": "A/B 11.12 (no_f16_mul_r2); легенда 5.1"
-    },
-    {
-      "name": "VICTORY_LEGACY_MUL",
-      "type": "enum",
-      "default": "",
-      "values": [
-        {"value": "", "label": "точное (умолчание)"},
-        {"value": "plain", "label": "plain — простое произведение"}
-      ],
-      "category": "shaders",
-      "status": "proven",
-      "what": "Legacy-умножения DXIL как простые произведения.",
-      "gives": "Измерен только вместе с F16_HOST (см. F16_HOST).",
-      "not_gives": "—",
-      "risks": "Картинка: не точен (0 × inf = NaN), лог пишет WARN; маска 0x487 без бита 32 — NaN нигде не гасится. Смена — холодный кэш.",
-      "source": "A/B 11.12; легенда 5.1"
-    },
-    {
-      "name": "VICTORY_METAL_MSC_FLAGS",
-      "type": "enum",
-      "default": "",
-      "values": [
-        {"value": "", "label": "не задано (маска скрипта)"},
-        {"value": "0x487", "label": "0x487"}
-      ],
-      "category": "shaders",
-      "status": "proven",
-      "what": "Маска флагов конвертера Metal Shader Converter.",
-      "gives": "Нужна MESH_PULL на всех проходах (без бита 16).",
-      "not_gives": "Не рычаг настройки.",
-      "risks": "Смена — холодный кэш Metal (своя папка -m487). FAST_IR запрещён.",
-      "source": "легенда 2, 5.1, 5.3 п.2, 11"
-    },
-    {
-      "name": "VICTORY_METAL_MSC_APPLE10_FLAGS",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "shaders",
-      "status": "unproven",
-      "what": "Маска конвертера для Apple10; ставит forjavi-play.sh. MSC_FLAGS перекрывает её.",
-      "gives": "—",
-      "not_gives": "При MSC_FLAGS=0x487 сама по себе мало что решает.",
-      "risks": "Своя папка кэша (-a10): смена — холодный кэш.",
-      "source": "легенда 5.1, 5.3 п.11"
-    },
-    {
-      "name": "VICTORY_SHADER_OPT",
-      "type": "string",
-      "default": "",
-      "script_default": "64",
-      "category": "shaders",
-      "status": "empty",
-      "what": "Проходы оптимизации переводов; на Metal 64 включено и без переменной.",
-      "gives": "Ничего сверх умолчания.",
-      "not_gives": "Легенда: =65 (opt.rs) — DXIL на 25% меньше, время GPU то же. 65 запрещён правилами владельца.",
-      "risks": "—",
-      "source": "легенда 2, 5.1"
-    },
-    {
-      "name": "VICTORY_FAST_MATH",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "shaders",
-      "status": "unproven",
-      "what": "Быстрая математика в переводах.",
-      "gives": "Легенда: с HOST_DAZ 61,20 против 61,50 (daz_05).",
-      "not_gives": "В текущей базе не стоит.",
-      "risks": "Картинка; смена — холодный кэш.",
-      "source": "легенда 1, 4"
-    },
-    {
-      "name": "VICTORY_PIPELINE_WAIT_MS",
-      "type": "int",
-      "default": "500",
-      "script_default": "50",
-      "min": 0,
-      "max": 500,
-      "category": "shaders",
-      "status": "proven",
-      "what": "Сколько мс отрисовка ждёт свой пайплайн, прежде чем её пропустить. Пайплайн, не сделанный вовремя, второй раз не ждётся (9dabe448).",
-      "gives": "5: в игре pipeline_wait 0,00. При 50 в легенде пайплайн, который не делается никогда, стоил 102 мс ожидания за кадр.",
-      "not_gives": "На тёплом кэше в игре почти не влияет.",
-      "risks": "Малое значение: отрисовка без готового пайплайна пропускается (объекты пропадают, пока он не сделан).",
-      "source": "легенда 3, 5.1, 5.5 п.1"
-    },
-    {
-      "name": "VICTORY_PIPELINE_WAITED_FAST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "script_profiles": ["recomendado"],
-      "category": "shaders",
-      "status": "unproven",
-      "what": "Пайплайны, которых ждёт отрисовка, делаются с THREAD_PRIORITY_HIGHEST. Ставит профиль recomendado.",
-      "gives": "Не измерено.",
-      "not_gives": "—",
-      "risks": "Нет.",
-      "source": "легенда 5.2"
-    },
-    {
-      "name": "VICTORY_METAL_STREAM_FAST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "stream_fast",
-      "what": "Включает пять частей стриминга: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
-      "gives": "Не измерен отдельно; ожидается в upload_ms и heap_sync, в кадре скорее шум.",
-      "not_gives": "—",
-      "risks": "WRAP_CACHE — подозреваемый по code 3. Без UPLOAD_QUEUE слабеет VIEWED_FAST.",
-      "source": "легенда 5.1, 5.3 п.5, 7"
-    },
-    {
-      "name": "VICTORY_METAL_WRAP_DIR",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "inherits": "VICTORY_METAL_STREAM_FAST",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "stream_fast",
-      "what": "Обёртки памяти ищутся через каталог страниц.",
-      "gives": "Не измерено отдельно.",
-      "not_gives": "—",
-      "risks": "—",
-      "source": "streaming.rs (лог STREAM_FAST)"
-    },
-    {
-      "name": "VICTORY_METAL_WRAP_CACHE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "inherits": "VICTORY_METAL_STREAM_FAST",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "stream_fast",
-      "what": "Больший кэш обёрток.",
-      "gives": "Не измерено отдельно.",
-      "not_gives": "—",
-      "risks": "Подозреваемый по code 3 (легенда 5.6).",
-      "source": "streaming.rs; легенда 5.6"
-    },
-    {
-      "name": "VICTORY_METAL_UPLOAD_QUEUE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "inherits": "VICTORY_METAL_STREAM_FAST",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "stream_fast",
-      "what": "Первые загрузки ставятся в очередь один раз; новые видимые текстуры собираются в просмотре кадра.",
-      "gives": "Не измерено отдельно. Нужна VIEWED_FAST, чтобы снять ожидание потоков heap sync.",
-      "not_gives": "—",
-      "risks": "—",
-      "source": "streaming.rs; легенда 5.3 п.7"
-    },
-    {
-      "name": "VICTORY_METAL_HASH_ONE_PASS",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "inherits": "VICTORY_METAL_STREAM_FAST",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "stream_fast",
-      "what": "Первые загрузки хешируются за один проход.",
-      "gives": "Не измерено отдельно.",
-      "not_gives": "—",
-      "risks": "—",
-      "source": "streaming.rs"
-    },
-    {
-      "name": "VICTORY_METAL_DETILE_MACRO",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "inherits": "VICTORY_METAL_STREAM_FAST",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "stream_fast",
-      "what": "Детайлинг макротайлами.",
-      "gives": "Не измерено отдельно.",
-      "not_gives": "—",
-      "risks": "—",
-      "source": "streaming.rs"
-    },
-    {
-      "name": "VICTORY_METAL_TAKE_DIRTY_BATCH",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "cpu",
-      "status": "unproven",
-      "what": "Грязные страницы текстур берутся пачками (912 текстур за кадр в 2,7 пачки в логе 10.12).",
-      "gives": "Измерен вместе с HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo против base_plus4): шум.",
-      "not_gives": "—",
-      "risks": "Молча откатывается к одиночным взятиям при VICTORY_HOT_OPEN или VICTORY_NMT_PAGES.",
-      "source": "легенда 5.1, 5.3 п.6; compare.py 10–11.12"
-    },
-    {
-      "name": "VICTORY_METAL_DETILE_FAST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "cpu",
-      "status": "proven",
-      "what": "Текстура без части мипов (TEX_MIP_DROP) следится только по своим уровням; нулевая страница сравнивается с нулями до хеша; просмотр без изменений ничего не планирует; вторая фаза делится по байтам.",
-      "gives": "A/B 11.12 вместе с BG_REFRESH (по 2 забега): upload_ms −5,1 мс, больше шума (в CPU-окнах −5,5).",
-      "not_gives": "Кадр −1,4 мс — шум; выигрыш в кадре не доказан.",
-      "risks": "Низкий.",
-      "source": "A/B 11.12 (base_plus4 против base_plus6)"
-    },
-    {
-      "name": "VICTORY_METAL_BG_REFRESH",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "cpu",
-      "status": "proven",
-      "what": "Вторая фаза просмотра текстур в фоне, в своём пуле из 4 потоков.",
-      "gives": "Измерен вместе с DETILE_FAST: upload_ms −5,1 мс, больше шума.",
-      "not_gives": "Кадр — шум. Легенда 10.12: submit всё равно ждал фоновый просмотр 7,1 мс за кадр.",
-      "risks": "С DIRECT_READ освобождение памяти игрой ждёт выхода читателей (смотреть «frees that waited»).",
-      "source": "A/B 11.12; легенда 5.1, 5.3 п.8–9"
-    },
-    {
-      "name": "VICTORY_METAL_DIRECT_READ",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "cpu",
-      "status": "unproven",
-      "what": "Просмотренные текстуры читаются на месте, а не через ядро.",
-      "gives": "Измерен только в связке четырёх флагов: шум.",
-      "not_gives": "—",
-      "risks": "С BG_REFRESH: см. BG_REFRESH.",
-      "source": "легенда 5.1; compare.py"
-    },
-    {
-      "name": "VICTORY_METAL_VIEWED_FAST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "cpu",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_METAL_UPLOAD_QUEUE", "is": "1", "why": "без UPLOAD_QUEUE (STREAM_FAST) add_slot берёт VIEWED на запись — ожидание heap sync не снимается"}],
-      "what": "Пропускает просмотр текстур без изменившихся страниц.",
-      "gives": "Измерен только в связке четырёх флагов: шум.",
-      "not_gives": "—",
-      "risks": "—",
-      "source": "легенда 5.1, 5.3 п.7"
-    },
-    {
-      "name": "VICTORY_HEAP_LOCKS",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "heap_sync",
-      "what": "Слоты кучи дескрипторов под своими замками. Ставит play-main-mac.sh.",
-      "gives": "Не измерено. heap_sync — 8–10 мс за кадр, крупнейшая статья CPU (A/B 11.12).",
-      "not_gives": "—",
-      "risks": "Гонки в куче: средний.",
-      "source": "slots.rs; ab_results раздел 8"
-    },
-    {
-      "name": "VICTORY_HEAP_SYNC_THREADS",
-      "type": "int",
-      "default": "0",
-      "script_default": "4",
-      "min": 0,
-      "max": 16,
-      "category": "cpu",
-      "status": "unproven",
-      "group": "heap_sync",
-      "requires": [{"flag": "VICTORY_HEAP_LOCKS", "is": "1", "why": "без HEAP_LOCKS=1 остаётся выключенным"}],
-      "what": "Изменённые слоты прохода делаются на нескольких потоках. Ставит play-main-mac.sh (4).",
-      "gives": "Не измерено; судить по heap_sync_ms.",
-      "not_gives": "—",
-      "risks": "Средний.",
-      "source": "pool.rs; ab_results раздел 8"
-    },
-    {
-      "name": "VICTORY_HEAP_SYNC_FAST",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "cpu",
-      "status": "unproven",
-      "group": "heap_sync",
-      "what": "Heap sync пачками грязных страниц, CopyDescriptorsSimple через буфер, обновление слотов на месте. Ставит play-main-mac.sh. Не путать с удалённым VICTORY_METAL_HEAP_SYNC_FAST.",
-      "gives": "Не измерено.",
-      "not_gives": "—",
-      "risks": "Средний.",
-      "source": "mac_switches.rs (строка лога); легенда 5.4"
-    },
-    {
-      "name": "VICTORY_VIEW_INLINE",
-      "type": "enum",
-      "default": "",
-      "script_default": "all",
-      "values": [
-        {"value": "", "label": "выкл."},
-        {"value": "1", "label": "1 — константные буферы"},
-        {"value": "all", "label": "all — и представления размещённой памяти"}
-      ],
-      "category": "cpu",
-      "status": "unproven",
-      "what": "Представления записываются целиком в записи, без таблицы и её замка. Ставит play-main-mac.sh.",
-      "gives": "Комментарий скрипта: M5 Pro 24 ГБ, сцена с лодкой 91,6 → 45,9 мс (не наш Mac).",
-      "not_gives": "На M1 Max не измерено.",
-      "risks": "Низкий.",
-      "source": "play-main-mac.sh"
-    },
-    {
-      "name": "VICTORY_MWAITX_WAKE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "script_profiles": ["recomendado"],
-      "category": "cpu",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_PATCH_AMD", "is": "wait", "why": "работает на пропатченных ожиданиях PATCH_AMD"}],
-      "what": "Пропатченные ожидания забора спят до записи вместо опроса. Ставит профиль recomendado.",
-      "gives": "Не измерено.",
-      "not_gives": "—",
-      "risks": "Низкий.",
-      "source": "victory-loader amd; легенда 5.2"
-    },
-    {
-      "name": "VICTORY_MWAITX_US",
-      "type": "int",
-      "default": "50",
-      "script_default": "250",
-      "script_profiles": ["recomendado"],
-      "min": 0,
-      "max": 10000,
-      "category": "cpu",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_MWAITX_WAKE", "is": "1", "why": "имеет смысл с MWAITX_WAKE"}],
-      "what": "Сколько мкс спит пропатченное ожидание (0 — один yield).",
-      "gives": "Не измерено.",
-      "not_gives": "—",
-      "risks": "Низкий.",
-      "source": "victory-loader amd"
-    },
-    {
-      "name": "VICTORY_PATCH_AMD",
-      "type": "enum",
-      "default": "",
-      "script_default": "wait",
-      "values": [
-        {"value": "", "label": "не задано"},
-        {"value": "wait", "label": "wait"}
-      ],
-      "category": "stability",
-      "status": "unproven",
-      "what": "Патч AMD-инструкций ожидания (mwaitx) игры. Ставит forjavi-play.sh.",
-      "gives": "В логе 11.12: 2 ожидания забора.",
-      "not_gives": "—",
-      "risks": "Без него под Rosetta инструкция недоступна.",
-      "source": "легенда 5.2"
-    },
-    {
-      "name": "VICTORY_METAL_HIGH_PRIORITY",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "script_profiles": ["recomendado"],
-      "category": "cpu",
-      "status": "unproven",
-      "what": "Потоки отправки и завершения (и пул текстур) с THREAD_PRIORITY_HIGHEST. Ставит профиль recomendado.",
-      "gives": "Не измерено; судить по submit.",
-      "not_gives": "—",
-      "risks": "Нет.",
-      "source": "легенда 5.2"
-    },
-    {
-      "name": "VICTORY_METAL_ASYNC_RESIDENCY",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "script_profiles": ["recomendado"],
-      "category": "stability",
-      "status": "unproven",
-      "requires": [{"flag": "VICTORY_METAL_RESIDENCY_BATCH", "is": "1", "why": "RESIDENCY_BATCH чинит его ошибку: без него фоновая фиксация могла не запросить резидентность новых выделений"}],
-      "what": "Новые выделения вносятся в набор резидентности фоновым потоком через ~2 мс. Ставит профиль recomendado.",
-      "gives": "Ожидается меньше submit в смене сцены. На M1 Max не измерено.",
-      "not_gives": "—",
-      "risks": "Гонка резидентности даёт именно page fault (code 3): подозреваемый.",
-      "source": "metal-bridge.sh; ab_results раздел 8"
-    },
-    {
-      "name": "VICTORY_METAL_RESIDENCY_BATCH",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "stability",
-      "status": "unproven",
-      "what": "Освобождённые выделения уходят из набора резидентности пачками (до 2 раз в секунду); фиксация сразу запрашивает резидентность. Ставит forjavi-play.sh.",
-      "gives": "Чинит пропуск запроса резидентности при ASYNC_RESIDENCY.",
-      "not_gives": "—",
-      "risks": "Снимать не рекомендуется.",
-      "source": "metal-bridge.sh"
-    },
-    {
-      "name": "VICTORY_METAL_HOLD_RELEASE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "category": "stability",
-      "status": "proven",
-      "what": "Освобождённые объекты держатся, пока GPU их не пройдёт (command buffer без удержания ссылок).",
-      "gives": "Защита от обращения GPU к освобождённому (легенда: НУЖЕН, стабильность).",
-      "not_gives": "Скорость ~0. Code 3 случался и с ним (10.12).",
-      "risks": "Снимать опасно.",
-      "source": "легенда 5.1, 5.4, 5.6"
-    },
-    {
-      "name": "VICTORY_METAL_WRITABLE_ALIAS",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "stability",
-      "status": "unproven",
-      "what": "Память игры отображается второй раз на запись, и Metal оборачивает этот алиас. Ставит forjavi-play.sh.",
-      "gives": "Комментарий моста: без него Metal молча теряет записи GPU в страницы только для чтения (измерено на M2 Pro).",
-      "not_gives": "Скорости.",
-      "risks": "Без него мусор на экране. Не тестировать.",
-      "source": "metal-bridge.sh"
-    },
-    {
-      "name": "VICTORY_METAL_BUDGET_GB",
-      "type": "float",
-      "default": "",
-      "script_default": "auto",
-      "category": "stability",
-      "status": "unproven",
-      "what": "Выше этого размера устройства пустые кучи Metal отдаются сразу. play-main-mac.sh ставит 45% памяти Mac (на 32 ГБ — 14,4).",
-      "gives": "A/B 11.12: в игре устройство держит 17–19 ГиБ, бюджет превышен всегда. Порога по памяти для code 3 нет (сбои при 13,8–18,2 ГиБ, без сбоев до 19,1).",
-      "not_gives": "Память не ограничивает.",
-      "risks": "Скрипт пишет «14,4» с запятой при русской локали; мост читает atof → 14.",
-      "source": "metal-bridge.sh; ab_results раздел 7"
-    },
-    {
-      "name": "VICTORY_METAL_CONCURRENT_PIPES",
-      "type": "string",
-      "default": "",
-      "off": "",
-      "script_default": "c52d2de583aa484a,e09a85fc9ec0122c",
-      "script_profiles": ["recomendado", "ultra-calidad"],
-      "category": "gpu",
-      "status": "empty",
-      "group": "serial_only",
-      "requires": [{"flag": "VICTORY_METAL_SERIAL_COMPUTE", "not": "0", "why": "при SERIAL_COMPUTE=0 мёртв"}],
-      "what": "Пайплайны (fnv) из списка получают свой параллельный энкодер в серийном режиме. Ставит профиль recomendado.",
-      "gives": "Только в серийном режиме. A/B 11.12 (serial): в параллельных энкодерах 11 барьеров за кадр.",
-      "not_gives": "Сам серийный режим с ним на 19,5 мс gpu_ms хуже.",
-      "risks": "Нет. Вердикт: убрать из профиля.",
-      "source": "A/B 11.12; легенда 5.3 п.1"
-    },
-    {
-      "name": "VICTORY_METAL_CONCURRENT_RUN",
-      "type": "int",
-      "default": "0",
-      "off": "0",
-      "script_default": "256",
-      "min": 0,
-      "max": 100000,
-      "category": "gpu",
-      "status": "empty",
-      "group": "serial_only",
-      "requires": [{"flag": "VICTORY_METAL_SERIAL_COMPUTE", "not": "0", "why": "при SERIAL_COMPUTE=0 мёртв"}],
-      "what": "Серия из n и более dispatch уходит в параллельный энкодер (серийный режим). Ставит play-main-mac.sh (256).",
-      "gives": "Только в серийном режиме; отдельного счётчика нет.",
-      "not_gives": "—",
-      "risks": "Нет. Вердикт: убрать из профиля.",
-      "source": "A/B 11.12; play-main-mac.sh"
-    },
-    {
-      "name": "VICTORY_METAL_SERIAL_NO_BARRIER",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "0",
-      "script_default": "1",
-      "category": "gpu",
-      "status": "empty",
-      "group": "serial_only",
-      "requires": [{"flag": "VICTORY_METAL_SERIAL_COMPUTE", "not": "0", "why": "при SERIAL_COMPUTE=0 мёртв"}],
-      "what": "В серийном энкодере лишний барьер памяти не отправляется. Ставит forjavi-play.sh.",
-      "gives": "A/B 11.12 (serial): пропущено 533 барьера за кадр, отправлено 11.",
-      "not_gives": "Серийный режим целиком медленнее.",
-      "risks": "Нет. Вердикт: убрать из профиля.",
-      "source": "A/B 11.12"
-    },
-    {
-      "name": "VICTORY_ASYNC_SUBMIT",
-      "type": "bool", "on": "1", "off": "0", "default": "0", "script_default": "1",
-      "category": "cpu", "status": "dead", "group": "d3d12_async",
-      "what": "D3D12-путь: асинхронная отправка.", "gives": "На Metal ничего.", "not_gives": "—", "risks": "—",
-      "source": "легенда 5.4"
-    },
-    {
-      "name": "VICTORY_ASYNC_PREWARM",
-      "type": "bool", "on": "1", "off": "0", "default": "0", "script_default": "1",
-      "category": "cpu", "status": "dead", "group": "d3d12_async",
-      "what": "D3D12-путь: прогрев.", "gives": "На Metal ничего.", "not_gives": "—", "risks": "—",
-      "source": "легенда 5.4"
-    },
-    {
-      "name": "VICTORY_ASYNC_HEAP_SYNC",
-      "type": "bool", "on": "1", "off": "0", "default": "0", "script_default": "1",
-      "category": "cpu", "status": "dead", "group": "d3d12_async",
-      "what": "D3D12-путь: heap sync впереди отправки.", "gives": "На Metal ничего.", "not_gives": "—", "risks": "—",
-      "source": "легенда 5.4"
-    },
-    {
-      "name": "VICTORY_ASYNC_SIGNALS",
-      "type": "bool", "on": "1", "off": "0", "default": "0", "script_default": "1",
-      "category": "cpu", "status": "dead", "group": "d3d12_async",
-      "what": "D3D12-путь: асинхронные сигналы.", "gives": "На Metal ничего.", "not_gives": "—", "risks": "—",
-      "source": "легенда 5.4"
-    },
-    {
-      "name": "VICTORY_ASYNC_SETTLE_ALL",
-      "type": "bool", "on": "1", "off": "0", "default": "0", "script_default": "1",
-      "category": "cpu", "status": "dead", "group": "d3d12_async",
-      "what": "D3D12-путь: settle all.", "gives": "На Metal ничего.", "not_gives": "—", "risks": "—",
-      "source": "легенда 5.4"
-    },
-    {
-      "name": "VICTORY_TIME_STEP_MAX",
-      "type": "float",
-      "default": "0.0667",
-      "script_default": "0.25",
-      "category": "stability",
-      "status": "unproven",
-      "what": "Наибольший шаг таймеров игры за кадр, с. Принимается только > 1/15 и ≤ 2; иначе молча отбрасывается (с 9dabe448 — с предупреждением).",
-      "gives": "Ниже 15 fps таймеры игры не отстают от часов (при 0,25).",
-      "not_gives": "Скорости.",
-      "risks": "0,05 отбрасывается — остаются штатные 1/15 с.",
-      "source": "легенда 5.1, 5.5 п.2"
-    },
-    {
-      "name": "VICTORY_EXPOSURE_REALTIME",
-      "type": "enum",
-      "default": "",
-      "script_default": "0",
-      "values": [
-        {"value": "0", "label": "0 — выкл."},
-        {"value": "1", "label": "1 — по часам"}
-      ],
-      "category": "picture",
-      "status": "unproven",
-      "what": "Адаптация экспозиции (PS_CalculateExposure) по реальному времени кадра. forjavi-play.sh ставит 0, перебивая 1 из play-main-mac.sh.",
-      "gives": "Не измерено.",
-      "not_gives": "—",
-      "risks": "Картинка: скорость привыкания глаза при низком fps.",
-      "source": "легенда 5.2"
-    },
-    {
-      "name": "VICTORY_AUTO_DRIVE",
-      "type": "bool",
-      "on": "1",
-      "off": "0",
-      "default": "1",
-      "category": "input",
-      "status": "proven",
-      "what": "Режим вождения с мыши: включается сам после 0,8 с вибрации курка без стрельбы. 0 — выключено.",
-      "gives": "В базе 0 (легенда: НУЖЕН, ввод).",
-      "not_gives": "На GPU не влияет.",
-      "risks": "—",
-      "source": "gameinput.rs; легенда 5.1"
-    },
-    {
-      "name": "VICTORY_METAL_CPU_TIMES",
-      "type": "bool",
-      "on": "1",
-      "off": null,
-      "default": "0",
-      "category": "diag",
-      "status": "diag",
-      "what": "Строка «cpu in calls» каждые 5 с.",
-      "gives": "Счётчики CPU моста (барьеры, submit, резидентность) для разбора.",
-      "not_gives": "—",
-      "risks": "Включается любым значением, и =0 тоже: выключить можно только не задавая.",
-      "source": "легенда 5.1"
-    },
-    {
-      "name": "VICTORY_METAL_GPU_TIMES",
-      "type": "bool",
-      "on": "1",
-      "off": null,
-      "default": "0",
-      "category": "diag",
-      "status": "diag",
-      "what": "Счётчики GPU на каждый command buffer (compute, render, проходы).",
-      "gives": "comp_ms / rend_ms для compare.py.",
-      "not_gives": "—",
-      "risks": "Лишний blit и буфер при mesh-отрисовке. Включается любым значением.",
-      "source": "легенда 5.1"
-    },
-    {
-      "name": "VICTORY_METAL_QUEUE_STATS",
-      "type": "bool",
-      "on": "1",
-      "off": null,
-      "default": "0",
-      "category": "diag",
-      "status": "diag",
-      "what": "Строка «metal queue stats» каждые 5 с (draws, dispatches, проходы).",
-      "gives": "Нагрузка сцены для поправки в compare.py.",
-      "not_gives": "—",
-      "risks": "Дёшево.",
-      "source": "легенда 5.1"
-    },
-    {
-      "name": "VICTORY_METAL_MEMLOG",
-      "type": "bool",
-      "on": "1",
-      "off": null,
-      "default": "0",
-      "script_default": "1",
-      "category": "diag",
-      "status": "diag",
-      "what": "Память устройства в лог каждые 5 с. Ставит play-main-mac.sh на Mac с 32 ГБ и меньше.",
-      "gives": "Пиковая память и память при сбое.",
-      "not_gives": "—",
-      "risks": "Нет.",
-      "source": "play-main-mac.sh"
+     "flag": "VICTORY_METAL_MSC_FLAGS",
+     "is": "0x487",
+     "why": {
+      "ru": "без бита 16 в маске (0x487) тянет все проходы; без MSC_FLAGS — только depth-цели",
+      "pt-BR": "sem o bit 16 na máscara (0x487) lê todos os passes; sem MSC_FLAGS, só alvos de profundidade",
+      "en-GB": "without bit 16 in the mask (0x487) it pulls every pass; without MSC_FLAGS only depth targets"
+     }
     }
-  ],
-  "rules": [
+   ],
+   "ru": {
+    "title": "Mesh pull (mesh как compute)",
+    "what": "Mesh-программы игры выполняются как compute с вытягиванием вершин (у M1 нет mesh shading).",
+    "gives": "A/B 11.12, без MESH_PULL и AHEAD: кадр +7,4 мс (+10,2%), gpu_ms +8,8 мс, больше шума. Легенда: 71,30 → 66,00 (ab_01/ab_02).",
+    "not_gives": "Не всё в плюс: без него compute −6,9 мс, а render +5,9 мс (A/B 11.12).",
+    "risks": "Требует MSC_FLAGS=0x487. Затеняет MERGE_DRAWS и мешает MERGE_PASSES (легенда 5.3).",
+    "source": "A/B 11.12 (no_mesh_pull); легенда 1, 5.1"
+   },
+   "pt-BR": {
+    "title": "Mesh pull (mesh como compute)",
+    "what": "Os programas mesh do jogo rodam como compute com leitura de vértices (o M1 não tem mesh shading).",
+    "gives": "A/B 11/12, sem MESH_PULL e AHEAD: quadro +7,4 ms (+10,2%), gpu_ms +8,8 ms, acima do ruído. Legenda: 71,30 → 66,00 (ab_01/ab_02).",
+    "not_gives": "Nem tudo é ganho: sem ele compute −6,9 ms, mas render +5,9 ms (A/B 11/12).",
+    "risks": "Exige MSC_FLAGS=0x487. Ofusca MERGE_DRAWS e limita MERGE_PASSES (legenda 5.3).",
+    "source": "A/B 11/12 (no_mesh_pull); legenda 1, 5.1"
+   },
+   "en-GB": {
+    "title": "Mesh pull (mesh as compute)",
+    "what": "The game's mesh programs run as compute with vertex pulling (the M1 has no mesh shading).",
+    "gives": "A/B 11 Dec, without MESH_PULL and AHEAD: frame +7.4 ms (+10.2%), gpu_ms +8.8 ms, beyond the noise. Legend: 71.30 → 66.00 (ab_01/ab_02).",
+    "not_gives": "Not all gain: without it compute −6.9 ms but render +5.9 ms (A/B 11 Dec).",
+    "risks": "Needs MSC_FLAGS=0x487. Overshadows MERGE_DRAWS and limits MERGE_PASSES (legend 5.3).",
+    "source": "A/B 11 Dec (no_mesh_pull); legend 1, 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MESH_PULL_AHEAD",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "unproven",
+   "group": "mesh_pull",
+   "requires": [
     {
-      "when": [{"flag": "VICTORY_METAL_SERIAL_COMPUTE", "is": "0"}, {"any_active": ["VICTORY_METAL_CONCURRENT_PIPES", "VICTORY_METAL_CONCURRENT_RUN", "VICTORY_METAL_SERIAL_NO_BARRIER"]}],
-      "message": "SERIAL_COMPUTE=0 глушит CONCURRENT_PIPES, CONCURRENT_RUN и SERIAL_NO_BARRIER: они ничего не делают (мост пишет WARNING). Их ставят forjavi-play.sh и play-main-mac.sh."
-    },
-    {
-      "when": [{"flag": "VICTORY_MERGE_DRAWS", "is": "1"}, {"flag": "VICTORY_METAL_MESH_PULL", "is": "1"}],
-      "message": "MERGE_DRAWS при MESH_PULL=1: выигрыша нет (A/B 11.12, шум), а ~2 050 лишних пайплайнов."
-    },
-    {
-      "when": [{"flag": "VICTORY_METAL_SERIAL_COMPUTE", "not": "0"}],
-      "message": "Серийный режим compute: A/B 11.12 — кадр +14,4 мс, gpu_ms +19,5 мс; в забеге было 2 × code 3."
-    },
-    {
-      "when": [{"flag": "VICTORY_METAL_DIRECT_READ", "is": "1"}, {"flag": "VICTORY_METAL_BG_REFRESH", "is": "1"}],
-      "level": "info",
-      "message": "DIRECT_READ + BG_REFRESH: освобождение памяти игрой ждёт, пока читатели выйдут (легенда 5.3 п.9)."
+     "flag": "VICTORY_METAL_MESH_PULL",
+     "is": "1",
+     "why": {
+      "ru": "без MESH_PULL ничего не делает",
+      "pt-BR": "sem MESH_PULL não faz nada",
+      "en-GB": "does nothing without MESH_PULL"
+     }
     }
-  ],
-  "presets": [
+   ],
+   "ru": {
+    "title": "Mesh pull наперёд",
+    "what": "Кольцо mesh pull 1 ГиБ вместо 512 МиБ, вытягивание наперёд.",
+    "gives": "Отдельно не измерен в A/B 11.12 (снимался только вместе с MESH_PULL). Легенда: 66,00 = 66,00 (9 дек.), 59,70 против 61,10 (10 дек., холодный кэш).",
+    "not_gives": "Переполнений кольца 0 и при 512 МиБ не видели.",
+    "risks": "Подозреваемый по code 3; +0,5 ГиБ памяти.",
+    "source": "легенда 1, 5.1; ab_results раздел 8"
+   },
+   "pt-BR": {
+    "title": "Mesh pull antecipado",
+    "what": "Anel de mesh pull de 1 GiB em vez de 512 MiB, lendo adiante.",
+    "gives": "Não medido sozinho no A/B 11/12 (só junto com MESH_PULL). Legenda: 66,00 = 66,00 (9/12), 59,70 contra 61,10 (10/12, cache frio).",
+    "not_gives": "Nenhum estouro do anel foi visto com 512 MiB.",
+    "risks": "Suspeito de code 3; +0,5 GiB de memória.",
+    "source": "legenda 1, 5.1; ab_results seção 8"
+   },
+   "en-GB": {
+    "title": "Mesh pull ahead",
+    "what": "A 1 GiB mesh pull ring instead of 512 MiB, pulling ahead.",
+    "gives": "Not measured on its own in A/B 11 Dec (only together with MESH_PULL). Legend: 66.00 = 66.00 (9 Dec), 59.70 against 61.10 (10 Dec, cold cache).",
+    "not_gives": "No ring overflow was seen at 512 MiB either.",
+    "risks": "A code 3 suspect; +0.5 GiB of memory.",
+    "source": "legend 1, 5.1; ab_results section 8"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MESH_PULL_SORT",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "empty",
+   "group": "mesh_pull",
+   "requires": [
     {
-      "id": "recommended",
-      "title": "Рекомендованный",
-      "description": "Утверждённая база ab_results.md: base_plus6 без MERGE_DRAWS. Без диагностики (A/B мерились с CPU_TIMES, GPU_TIMES, QUEUE_STATS).",
-      "provisional": true,
-      "graphics": {"VICTORY_OUTPUT": "1920x1080", "VICTORY_UI_SIZE": "1920x1080", "VICTORY_METAL_TEX_MIP_DROP": "1"},
-      "values": {
-        "VICTORY_AUTO_DRIVE": "0",
-        "VICTORY_PIPELINE_WAIT_MS": "5",
-        "VICTORY_METAL_MSC_FLAGS": "0x487",
-        "VICTORY_METAL_SERIAL_COMPUTE": "0",
-        "VICTORY_METAL_MESH_PULL": "1",
-        "VICTORY_METAL_MESH_PULL_AHEAD": "1",
-        "VICTORY_F16_HOST": "1",
-        "VICTORY_LEGACY_MUL": "plain",
-        "VICTORY_HOST_DAZ": "1",
-        "VICTORY_HALVES_GROUP_SKIP": "1",
-        "VICTORY_METAL_CLAMP_NO_SPLIT": "1",
-        "VICTORY_METAL_RR_FRAG_WAIT": "3",
-        "VICTORY_METAL_HOLD_RELEASE": "1",
-        "VICTORY_METAL_STREAM_FAST": "1",
-        "VICTORY_METAL_TAKE_DIRTY_BATCH": "1",
-        "VICTORY_METAL_DIRECT_READ": "1",
-        "VICTORY_METAL_VIEWED_FAST": "1",
-        "VICTORY_METAL_DETILE_FAST": "1",
-        "VICTORY_METAL_BG_REFRESH": "1",
-        "VICTORY_FAST_MINMAX": "1",
-        "VICTORY_HALVES_FAST_FIRST": "1",
-        "VICTORY_MSC_STAGE_FLAGS": "1",
-        "VICTORY_METAL_MERGE_PASSES": "1",
-        "VICTORY_METAL_RT_LAZY_USAGE": "1"
-      }
-    },
-    {
-      "id": "stable",
-      "title": "Стабильный",
-      "description": "Пока равен рекомендованному. Отличия (снятие подозреваемых по code 3) заполним после серии A/B.",
-      "provisional": true,
-      "base": "recommended",
-      "values": {}
-    },
-    {
-      "id": "diagnostic",
-      "title": "Диагностика",
-      "description": "Рекомендованный + CPU_TIMES, GPU_TIMES, QUEUE_STATS: так снимались забеги A/B, их читает compare.py.",
-      "provisional": true,
-      "base": "recommended",
-      "values": {
-        "VICTORY_METAL_CPU_TIMES": "1",
-        "VICTORY_METAL_GPU_TIMES": "1",
-        "VICTORY_METAL_QUEUE_STATS": "1"
-      }
-    },
-    {
-      "id": "custom",
-      "title": "Пользовательский",
-      "description": "Свои значения: любая правка флага переводит сюда.",
-      "provisional": false,
-      "values": {}
+     "flag": "VICTORY_METAL_MESH_PULL",
+     "is": "1",
+     "why": {
+      "ru": "без MESH_PULL ничего не делает",
+      "pt-BR": "sem MESH_PULL não faz nada",
+      "en-GB": "does nothing without MESH_PULL"
+     }
     }
-  ]
+   ],
+   "ru": {
+    "title": "Сортировка mesh pull",
+    "what": "Сортировка вытянутых отрисовок.",
+    "gives": "Легенда: 66,15 против 66,00 — выигрыша нет. =0 совпадает с умолчанием.",
+    "not_gives": "Скорости.",
+    "risks": "—",
+    "source": "легенда 2, 5.1"
+   },
+   "pt-BR": {
+    "title": "Ordenação do mesh pull",
+    "what": "Ordena os draws lidos.",
+    "gives": "Legenda: 66,15 contra 66,00 — sem ganho. =0 é o padrão.",
+    "not_gives": "Velocidade.",
+    "risks": "—",
+    "source": "legenda 2, 5.1"
+   },
+   "en-GB": {
+    "title": "Mesh pull sort",
+    "what": "Sorts the pulled draws.",
+    "gives": "Legend: 66.15 against 66.00 — no gain. =0 is the default.",
+    "not_gives": "Speed.",
+    "risks": "—",
+    "source": "legend 2, 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_MERGE_DRAWS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "unproven",
+   "ru": {
+    "title": "Слияние отрисовок",
+    "what": "Серии indirect mesh-отрисовок одного пайплайна идут одной отрисовкой merged-пайплайна.",
+    "gives": "Без MESH_PULL сливает 3 239 отрисовок за кадр (3 889 → 1 127 команд; A/B 11.12, no_mesh_pull). С MESH_PULL — 243–329 за кадр.",
+    "not_gives": "A/B 11.12 при MESH_PULL=1: кадр −0,9 мс, gpu_ms 0,0 — шум. Вердикт: убрать.",
+    "risks": "Строит третий вариант каждого mesh-пайплайна: ~2 050 лишних пайплайнов (4 152–4 256 mesh-пайплайнов против 2 145 без него).",
+    "source": "A/B 11.12 (no_merge_draws); легенда 5.1, 5.4"
+   },
+   "pt-BR": {
+    "title": "Fusão de draws",
+    "what": "Sequências de draws mesh indiretos de um pipeline viram um draw de um pipeline fundido.",
+    "gives": "Sem MESH_PULL funde 3.239 draws por quadro (3.889 → 1.127 comandos; A/B 11/12, no_mesh_pull). Com MESH_PULL, 243–329 por quadro.",
+    "not_gives": "A/B 11/12 com MESH_PULL=1: quadro −0,9 ms, gpu_ms 0,0 — ruído. Veredito: remover.",
+    "risks": "Cria uma terceira variante de cada pipeline mesh: ~2.050 pipelines a mais (4.152–4.256 pipelines mesh contra 2.145 sem ele).",
+    "source": "A/B 11/12 (no_merge_draws); legenda 5.1, 5.4"
+   },
+   "en-GB": {
+    "title": "Draw merging",
+    "what": "Runs of indirect mesh draws of one pipeline go as one draw of a merged pipeline.",
+    "gives": "Without MESH_PULL it merges 3,239 draws a frame (3,889 → 1,127 commands; A/B 11 Dec, no_mesh_pull). With MESH_PULL, 243–329 a frame.",
+    "not_gives": "A/B 11 Dec at MESH_PULL=1: frame −0.9 ms, gpu_ms 0.0 — noise. Verdict: remove.",
+    "risks": "Builds a third variant of every mesh pipeline: ~2,050 extra pipelines (4,152–4,256 mesh pipelines against 2,145 without it).",
+    "source": "A/B 11 Dec (no_merge_draws); legend 5.1, 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MERGE_PASSES",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "unproven",
+   "ru": {
+    "title": "Слияние проходов",
+    "what": "Проход, продолжающий предыдущий (те же цели, без очистки, только барьеры между), остаётся в его энкодере.",
+    "gives": "Измерен только группой из пяти флагов (no_shader_extras, A/B 11.12): кадр +3,1 мс, gpu_ms −0,2 — шум. Отдельно не измерен.",
+    "not_gives": "Проход с нашей подготовкой (pass prep) не сливается; при MESH_PULL таких большинство.",
+    "risks": "Низкий.",
+    "source": "A/B 11.12; легенда 2, 5.3 п.3"
+   },
+   "pt-BR": {
+    "title": "Fusão de passes",
+    "what": "Um pass que continua o anterior (mesmos alvos, sem clear, só barreiras entre eles) fica no mesmo encoder.",
+    "gives": "Medido só junto com cinco chaves (no_shader_extras, A/B 11/12): quadro +3,1 ms, gpu_ms −0,2 — ruído. Não medido sozinho.",
+    "not_gives": "Um pass com a nossa preparação não é fundido; com MESH_PULL a maioria é assim.",
+    "risks": "Baixo.",
+    "source": "A/B 11/12; legenda 2, 5.3.3"
+   },
+   "en-GB": {
+    "title": "Pass merging",
+    "what": "A pass that continues the one before (same targets, no clear, only barriers between) stays in its encoder.",
+    "gives": "Measured only as part of five switches (no_shader_extras, A/B 11 Dec): frame +3.1 ms, gpu_ms −0.2 — noise. Not measured alone.",
+    "not_gives": "A pass with our pass prep is not merged; with MESH_PULL most are like that.",
+    "risks": "Low.",
+    "source": "A/B 11 Dec; legend 2, 5.3.3"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_RR_FRAG_WAIT",
+   "type": "enum",
+   "default": "0",
+   "category": "gpu",
+   "status": "unproven",
+   "values": [
+    {
+     "value": "0",
+     "label": {
+      "ru": "0 — выкл. (умолчание)",
+      "pt-BR": "0 — desligado (padrão)",
+      "en-GB": "0 — off (default)"
+     }
+    },
+    {
+     "value": "1",
+     "label": {
+      "ru": "1 — проход сразу за проходом",
+      "pt-BR": "1 — pass logo após pass",
+      "en-GB": "1 — pass right after pass"
+     }
+    },
+    {
+     "value": "2",
+     "label": {
+      "ru": "2 — и с барьерами между",
+      "pt-BR": "2 — também com barreiras entre eles",
+      "en-GB": "2 — also with barriers between"
+     }
+    },
+    {
+     "value": "3",
+     "label": {
+      "ru": "3 — и после нашей подготовки (нужен MESH_PULL)",
+      "pt-BR": "3 — também após a nossa preparação (precisa de MESH_PULL)",
+      "en-GB": "3 — also after our pass prep (needs MESH_PULL)"
+     }
+    }
+   ],
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_MESH_PULL",
+     "is": "1",
+     "when_value": "3",
+     "why": {
+      "ru": "уровень 3 без gfence (MESH_PULL) работает как 2",
+      "pt-BR": "o nível 3 sem gfence (MESH_PULL) funciona como 2",
+      "en-GB": "level 3 without gfence (MESH_PULL) works as 2"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Ожидание только перед фрагментами",
+    "what": "Render pass ждёт забор только перед фрагментной стадией, а не перед вершинной.",
+    "gives": "Легенда: −1,9 мс при выводе 720p (71e49fce).",
+    "not_gives": "Легенда, 1080p: уровень 3 хуже — 74,60 против 71,25 и 78,80 против 71,70 (старая сборка). В текущей базе стоит 3; A/B 0 против 3 — первый в очереди.",
+    "risks": "Выключение безопасно (это умолчание).",
+    "source": "легенда 2, 5.3 п.10; ab_results раздел 9"
+   },
+   "pt-BR": {
+    "title": "Espera só antes dos fragmentos",
+    "what": "Um render pass espera o fence só antes do estágio de fragmentos, não antes dos vértices.",
+    "gives": "Legenda: −1,9 ms com saída 720p (71e49fce).",
+    "not_gives": "Legenda, 1080p: nível 3 pior — 74,60 contra 71,25 e 78,80 contra 71,70 (build antigo). A base atual usa 3; o A/B 0 contra 3 é o primeiro da fila.",
+    "risks": "Desligar é seguro (é o padrão).",
+    "source": "legenda 2, 5.3.10; ab_results seção 9"
+   },
+   "en-GB": {
+    "title": "Wait before fragments only",
+    "what": "A render pass waits for the fence only before its fragment stage, not before its vertex stage.",
+    "gives": "Legend: −1.9 ms at a 720p output (71e49fce).",
+    "not_gives": "Legend, 1080p: level 3 worse — 74.60 against 71.25 and 78.80 against 71.70 (older build). The current base has 3; A/B 0 against 3 is first in the queue.",
+    "risks": "Turning it off is safe (it is the default).",
+    "source": "legend 2, 5.3.10; ab_results section 9"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_CLAMP_NO_SPLIT",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "risky",
+   "ru": {
+    "title": "Clamp без разрыва энкодера",
+    "what": "Indirect dispatch с ограничением без разрыва compute-энкодера (барьер вместо нового энкодера).",
+    "gives": "Меньше разрывов энкодеров (в логе: splits 0). Скорость не измерена.",
+    "not_gives": "—",
+    "risks": "Опирается на то, что барьер упорядочивает чтение indirect-аргументов; комментарий моста говорит обратное. Подозреваемый по code 3 и по корректности.",
+    "source": "легенда 5.1, 5.6"
+   },
+   "pt-BR": {
+    "title": "Clamp sem quebrar o encoder",
+    "what": "Um dispatch indireto com clamp não quebra o encoder de compute (uma barreira em vez de um encoder novo).",
+    "gives": "Menos quebras de encoder (log: splits 0). Velocidade não medida.",
+    "not_gives": "—",
+    "risks": "Depende de a barreira ordenar a leitura dos argumentos indiretos; o comentário da própria ponte diz o contrário. Suspeito de code 3 e de correção.",
+    "source": "legenda 5.1, 5.6"
+   },
+   "en-GB": {
+    "title": "Clamp without encoder split",
+    "what": "An indirect dispatch with a clamp does not break the compute encoder (a barrier instead of a new encoder).",
+    "gives": "Fewer encoder splits (log: splits 0). Speed not measured.",
+    "not_gives": "—",
+    "risks": "Relies on a barrier ordering the read of indirect arguments; the bridge's own comment says otherwise. A code 3 and correctness suspect.",
+    "source": "legend 5.1, 5.6"
+   }
+  },
+  {
+   "name": "VICTORY_HALVES_GROUP_SKIP",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "proven",
+   "requires": [
+    {
+     "flag": "VICTORY_HALVES_WALK",
+     "is": "1",
+     "why": {
+      "ru": "без HALVES_WALK ничего не делает (его ставит play-main-mac.sh)",
+      "pt-BR": "sem HALVES_WALK não faz nada (o play-main-mac.sh o define)",
+      "en-GB": "does nothing without HALVES_WALK (play-main-mac.sh sets it)"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Пропуск группой в обходе половин",
+    "what": "Пропуски в обходе половин ветвятся всей группой (тайловые каскады теней).",
+    "gives": "Легенда: compute 32,44 → 26,50, кадр 69,1 → 64,6.",
+    "not_gives": "—",
+    "risks": "Низкий. Смена — холодный кэш шейдеров.",
+    "source": "легенда 1, 5.1"
+   },
+   "pt-BR": {
+    "title": "Salto em grupo na travessia das metades",
+    "what": "Os saltos na travessia das metades ramificam o grupo inteiro (cascatas de sombra em tiles).",
+    "gives": "Legenda: compute 32,44 → 26,50, quadro 69,1 → 64,6.",
+    "not_gives": "—",
+    "risks": "Baixo. Mudar significa cache de shaders frio.",
+    "source": "legenda 1, 5.1"
+   },
+   "en-GB": {
+    "title": "Group skip in the halves walk",
+    "what": "Skips in the halves walk branch as a whole group (tiled shadow cascades).",
+    "gives": "Legend: compute 32.44 → 26.50, frame 69.1 → 64.6.",
+    "not_gives": "—",
+    "risks": "Low. Changing it means a cold shader cache.",
+    "source": "legend 1, 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_HALVES_WALK",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "shaders",
+   "status": "unproven",
+   "ru": {
+    "title": "Обход половин",
+    "what": "Обход половин (wave64 в две половины). Ставит play-main-mac.sh.",
+    "gives": "Нужен для HALVES_GROUP_SKIP.",
+    "not_gives": "Отдельно не измерялся.",
+    "risks": "Смена — холодный кэш.",
+    "source": "легенда 5.3 п.4"
+   },
+   "pt-BR": {
+    "title": "Travessia das metades",
+    "what": "A travessia das metades (wave64 em duas metades). Definida pelo play-main-mac.sh.",
+    "gives": "Necessária para HALVES_GROUP_SKIP.",
+    "not_gives": "Não medida sozinha.",
+    "risks": "Mudar significa cache frio.",
+    "source": "legenda 5.3.4"
+   },
+   "en-GB": {
+    "title": "Halves walk",
+    "what": "The halves walk (wave64 in two halves). Set by play-main-mac.sh.",
+    "gives": "Needed by HALVES_GROUP_SKIP.",
+    "not_gives": "Not measured on its own.",
+    "risks": "Changing it means a cold cache.",
+    "source": "legend 5.3.4"
+   }
+  },
+  {
+   "name": "VICTORY_HALVES_WHOLE_WAVE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "picture",
+   "status": "proven",
+   "ru": {
+    "title": "Обход всей волной",
+    "what": "Обход всей волной; исправляет блоки в дальних отражениях и воде. Ставит play-main-mac.sh.",
+    "gives": "Корректная картинка.",
+    "not_gives": "Легенда: =0 быстрее (62,60 против 75,60), но с артефактами — не годится.",
+    "risks": "=0 даёт блоки в отражениях.",
+    "source": "легенда 2"
+   },
+   "pt-BR": {
+    "title": "Travessia com a wave inteira",
+    "what": "A travessia com a wave inteira; corrige blocos em reflexos distantes e na água. Definida pelo play-main-mac.sh.",
+    "gives": "Imagem correta.",
+    "not_gives": "Legenda: =0 é mais rápido (62,60 contra 75,60), mas com artefatos — não serve.",
+    "risks": "=0 dá blocos nos reflexos.",
+    "source": "legenda 2"
+   },
+   "en-GB": {
+    "title": "Whole-wave walk",
+    "what": "The walk with the whole wave; fixes blocks in far reflections and water. Set by play-main-mac.sh.",
+    "gives": "A correct picture.",
+    "not_gives": "Legend: =0 is faster (62.60 against 75.60) but with artefacts — not usable.",
+    "risks": "=0 gives blocks in reflections.",
+    "source": "legend 2"
+   }
+  },
+  {
+   "name": "VICTORY_HOST_DAZ",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "proven",
+   "ru": {
+    "title": "Денормали как ноль (хост)",
+    "what": "Переводы шейдеров полагаются на то, что GPU Apple читает денормали как ноль.",
+    "gives": "Легенда: 64,50 → 61,50 (тёплый кэш, daz_02 → daz_03).",
+    "not_gives": "Fragment-время не сдвинул.",
+    "risks": "Смена — холодный кэш (нужен второй забег).",
+    "source": "легенда 1, 5.1"
+   },
+   "pt-BR": {
+    "title": "Denormais como zero (host)",
+    "what": "As traduções de shaders contam com as GPUs da Apple lendo denormais como zero.",
+    "gives": "Legenda: 64,50 → 61,50 (cache quente, daz_02 → daz_03).",
+    "not_gives": "Não mexeu no tempo de fragmentos.",
+    "risks": "Mudar significa cache frio (precisa de uma segunda execução).",
+    "source": "legenda 1, 5.1"
+   },
+   "en-GB": {
+    "title": "Host denormals as zero",
+    "what": "Shader translations rely on Apple GPUs reading denormals as zero.",
+    "gives": "Legend: 64.50 → 61.50 (warm cache, daz_02 → daz_03).",
+    "not_gives": "Did not move fragment time.",
+    "risks": "Changing it means a cold cache (a second run is needed).",
+    "source": "legend 1, 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_FAST_MINMAX",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_HOST_DAZ",
+     "is": "1",
+     "why": {
+      "ru": "без HOST_DAZ=1 ничего не делает",
+      "pt-BR": "sem HOST_DAZ=1 não faz nada",
+      "en-GB": "does nothing without HOST_DAZ=1"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Быстрые min/max",
+    "what": "Упрощённые min/max/med3 в переводах.",
+    "gives": "Легенда: пирамида дальней глубины 1 758 → 1 212 инструкций (−31%); в игре 59,75 против 61,10. A/B 11.12 группой из пяти: шум.",
+    "not_gives": "1–2 мс не воспроизведены в длинном забеге.",
+    "risks": "Смена — холодный кэш.",
+    "source": "легенда 1, 2, 5.1; A/B 11.12 (no_shader_extras)"
+   },
+   "pt-BR": {
+    "title": "Min/max rápidos",
+    "what": "min/max/med3 mais simples nas traduções.",
+    "gives": "Legenda: pirâmide de profundidade distante 1.758 → 1.212 instruções (−31%); no jogo 59,75 contra 61,10. A/B 11/12 junto com cinco: ruído.",
+    "not_gives": "1–2 ms não reproduzidos numa execução longa.",
+    "risks": "Mudar significa cache frio.",
+    "source": "legenda 1, 2, 5.1; A/B 11/12 (no_shader_extras)"
+   },
+   "en-GB": {
+    "title": "Fast min/max",
+    "what": "Simpler min/max/med3 in translations.",
+    "gives": "Legend: far depth pyramid 1,758 → 1,212 instructions (−31%); in game 59.75 against 61.10. A/B 11 Dec as part of five: noise.",
+    "not_gives": "1–2 ms not reproduced in a long run.",
+    "risks": "Changing it means a cold cache.",
+    "source": "legend 1, 2, 5.1; A/B 11 Dec (no_shader_extras)"
+   }
+  },
+  {
+   "name": "VICTORY_HALVES_FAST_FIRST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_HALVES_WHOLE_WAVE",
+     "is": "1",
+     "why": {
+      "ru": "без HALVES_WHOLE_WAVE ничего не делает",
+      "pt-BR": "sem HALVES_WHOLE_WAVE não faz nada",
+      "en-GB": "does nothing without HALVES_WHOLE_WAVE"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Быстрый первый проход половин",
+    "what": "Быстрый первый проход обхода половин.",
+    "gives": "Легенда: 59,90 против 61,10 (холодный). A/B 11.12 группой из пяти: шум.",
+    "not_gives": "—",
+    "risks": "Смена — холодный кэш.",
+    "source": "легенда 2, 5.1; A/B 11.12"
+   },
+   "pt-BR": {
+    "title": "Primeira passada rápida das metades",
+    "what": "Uma primeira passada rápida da travessia das metades.",
+    "gives": "Legenda: 59,90 contra 61,10 (frio). A/B 11/12 junto com cinco: ruído.",
+    "not_gives": "—",
+    "risks": "Mudar significa cache frio.",
+    "source": "legenda 2, 5.1; A/B 11/12"
+   },
+   "en-GB": {
+    "title": "Fast first halves pass",
+    "what": "A fast first pass of the halves walk.",
+    "gives": "Legend: 59.90 against 61.10 (cold). A/B 11 Dec as part of five: noise.",
+    "not_gives": "—",
+    "risks": "Changing it means a cold cache.",
+    "source": "legend 2, 5.1; A/B 11 Dec"
+   }
+  },
+  {
+   "name": "VICTORY_MSC_STAGE_FLAGS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "unproven",
+   "ru": {
+    "title": "Флаги конвертера по стадиям",
+    "what": "Флаги конвертера по стадиям; при 0x487 снимает только бит 2.",
+    "gives": "Легенда: 60,20 против 61,10. A/B 11.12 группой из пяти: шум.",
+    "not_gives": "—",
+    "risks": "Своя папка кэша (-s1): смена — холодный кэш Metal.",
+    "source": "легенда 2, 5.1, 5.3 п.11"
+   },
+   "pt-BR": {
+    "title": "Flags do conversor por estágio",
+    "what": "Flags do conversor por estágio do shader; com 0x487 só remove o bit 2.",
+    "gives": "Legenda: 60,20 contra 61,10. A/B 11/12 junto com cinco: ruído.",
+    "not_gives": "—",
+    "risks": "Pasta de cache própria (-s1): mudar significa cache Metal frio.",
+    "source": "legenda 2, 5.1, 5.3.11"
+   },
+   "en-GB": {
+    "title": "Converter flags per stage",
+    "what": "Converter flags per shader stage; with 0x487 it only drops bit 2.",
+    "gives": "Legend: 60.20 against 61.10. A/B 11 Dec as part of five: noise.",
+    "not_gives": "—",
+    "risks": "Its own cache folder (-s1): changing it means a cold Metal cache.",
+    "source": "legend 2, 5.1, 5.3.11"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_RT_LAZY_USAGE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "gpu",
+   "status": "unproven",
+   "ru": {
+    "title": "Ленивые режимы render target",
+    "what": "Одновыборочные цветовые render target создаются без shader write и view другого формата (сжатие без потерь), с повышением до копии при первой нужде.",
+    "gives": "Легенда: 112 кандидатов, 466 МБ. A/B 11.12 группой из пяти: шум.",
+    "not_gives": "Легенда: 76,70 против 77,00.",
+    "risks": "Подозреваемый по code 3 (повышение до копии).",
+    "source": "легенда 2, 5.1; A/B 11.12"
+   },
+   "pt-BR": {
+    "title": "Uso preguiçoso de render targets",
+    "what": "Render targets de cor de uma amostra são criados sem escrita por shader nem views de outro formato (compressão sem perdas), promovidos a uma cópia quando preciso.",
+    "gives": "Legenda: 112 candidatos, 466 MB. A/B 11/12 junto com cinco: ruído.",
+    "not_gives": "Legenda: 76,70 contra 77,00.",
+    "risks": "Suspeito de code 3 (promoção a cópia).",
+    "source": "legenda 2, 5.1; A/B 11/12"
+   },
+   "en-GB": {
+    "title": "Lazy render target usage",
+    "what": "Single-sample colour render targets are made without shader write or other-format views (lossless compression), promoted to a copy when first needed.",
+    "gives": "Legend: 112 candidates, 466 MB. A/B 11 Dec as part of five: noise.",
+    "not_gives": "Legend: 76.70 against 77.00.",
+    "risks": "A code 3 suspect (promotion to a copy).",
+    "source": "legend 2, 5.1; A/B 11 Dec"
+   }
+  },
+  {
+   "name": "VICTORY_F16_HOST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "proven",
+   "ru": {
+    "title": "16-битная арифметика через хост",
+    "what": "16-битные результаты через преобразование хоста; fused f16 multiply-add через f32.",
+    "gives": "A/B 11.12, без F16_HOST и LEGACY_MUL вместе: кадр +10,0 мс (+13,8%), gpu_ms +12,1 мс (compute +7,0, render +7,1), больше шума. Всего 2,2 тёплых минуты; флаги не разделены.",
+    "not_gives": "—",
+    "risks": "Картинка: комментарий кода — конвертер округляет f32→f16 усечением, «must stay off». Риск для картинки не оценивался. Смена — холодный кэш (первый забег уходит в прогрев).",
+    "source": "A/B 11.12 (no_f16_mul_r2); легенда 5.1"
+   },
+   "pt-BR": {
+    "title": "Aritmética de 16 bits pelo host",
+    "what": "Resultados de 16 bits pela conversão do host; multiply-add f16 fundido via f32.",
+    "gives": "A/B 11/12, sem F16_HOST e LEGACY_MUL juntos: quadro +10,0 ms (+13,8%), gpu_ms +12,1 ms (compute +7,0, render +7,1), acima do ruído. Só 2,2 minutos quentes; as duas chaves não foram separadas.",
+    "not_gives": "—",
+    "risks": "Imagem: o comentário do código diz que o conversor arredonda f32→f16 por truncamento, «must stay off». Risco para a imagem não avaliado. Mudar significa cache frio.",
+    "source": "A/B 11/12 (no_f16_mul_r2); legenda 5.1"
+   },
+   "en-GB": {
+    "title": "16-bit maths through the host",
+    "what": "16-bit results through the host's conversion; fused f16 multiply-add through f32.",
+    "gives": "A/B 11 Dec, without F16_HOST and LEGACY_MUL together: frame +10.0 ms (+13.8%), gpu_ms +12.1 ms (compute +7.0, render +7.1), beyond the noise. Only 2.2 warm minutes; the two switches are not separated.",
+    "not_gives": "—",
+    "risks": "Picture: the code comment says the converter rounds f32→f16 by truncation, «must stay off». Picture risk not assessed. Changing it means a cold cache.",
+    "source": "A/B 11 Dec (no_f16_mul_r2); legend 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_LEGACY_MUL",
+   "type": "enum",
+   "default": "",
+   "category": "shaders",
+   "status": "proven",
+   "values": [
+    {
+     "value": "",
+     "label": {
+      "ru": "точное (умолчание)",
+      "pt-BR": "exato (padrão)",
+      "en-GB": "exact (default)"
+     }
+    },
+    {
+     "value": "plain",
+     "label": {
+      "ru": "plain — простое произведение",
+      "pt-BR": "plain — produto simples",
+      "en-GB": "plain — plain product"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Простые legacy-умножения",
+    "what": "Legacy-умножения DXIL как простые произведения.",
+    "gives": "Измерен только вместе с F16_HOST (см. F16_HOST).",
+    "not_gives": "—",
+    "risks": "Картинка: не точен (0 × inf = NaN), лог пишет WARN; маска 0x487 без бита 32 — NaN нигде не гасится. Смена — холодный кэш.",
+    "source": "A/B 11.12; легенда 5.1"
+   },
+   "pt-BR": {
+    "title": "Multiplicações legacy simples",
+    "what": "Multiplicações legacy do DXIL como produtos simples.",
+    "gives": "Medido só junto com F16_HOST (veja F16_HOST).",
+    "not_gives": "—",
+    "risks": "Imagem: não é exato (0 × inf = NaN), o log escreve WARN; a máscara 0x487 não tem o bit 32, então um NaN nunca é zerado. Mudar significa cache frio.",
+    "source": "A/B 11/12; legenda 5.1"
+   },
+   "en-GB": {
+    "title": "Plain legacy multiplies",
+    "what": "DXIL legacy multiplies as plain products.",
+    "gives": "Measured only together with F16_HOST (see F16_HOST).",
+    "not_gives": "—",
+    "risks": "Picture: not exact (0 × inf = NaN), the log writes WARN; mask 0x487 has no bit 32, so a NaN is never cleared. Changing it means a cold cache.",
+    "source": "A/B 11 Dec; legend 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MSC_FLAGS",
+   "type": "enum",
+   "default": "",
+   "category": "shaders",
+   "status": "proven",
+   "values": [
+    {
+     "value": "",
+     "label": {
+      "ru": "не задано (маска скрипта)",
+      "pt-BR": "não definido (máscara do script)",
+      "en-GB": "not set (the script's mask)"
+     }
+    },
+    {
+     "value": "0x487",
+     "label": {
+      "ru": "0x487",
+      "pt-BR": "0x487",
+      "en-GB": "0x487"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Маска Metal Shader Converter",
+    "what": "Маска флагов конвертера Metal Shader Converter.",
+    "gives": "Нужна MESH_PULL на всех проходах (без бита 16).",
+    "not_gives": "Не рычаг настройки.",
+    "risks": "Смена — холодный кэш Metal (своя папка -m487). FAST_IR запрещён.",
+    "source": "легенда 2, 5.1, 5.3 п.2, 11"
+   },
+   "pt-BR": {
+    "title": "Máscara do Metal Shader Converter",
+    "what": "A máscara de flags do Metal Shader Converter.",
+    "gives": "MESH_PULL precisa dela em todos os passes (sem o bit 16).",
+    "not_gives": "Não é uma alavanca de ajuste.",
+    "risks": "Mudar significa cache Metal frio (pasta própria -m487). FAST_IR é proibido.",
+    "source": "legenda 2, 5.1, 5.3.2, 5.3.11"
+   },
+   "en-GB": {
+    "title": "Metal Shader Converter mask",
+    "what": "The flag mask of Metal Shader Converter.",
+    "gives": "MESH_PULL needs it on all passes (no bit 16).",
+    "not_gives": "Not a tuning lever.",
+    "risks": "Changing it means a cold Metal cache (own folder -m487). FAST_IR is forbidden.",
+    "source": "legend 2, 5.1, 5.3.2, 5.3.11"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MSC_APPLE10_FLAGS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "shaders",
+   "status": "unproven",
+   "ru": {
+    "title": "Маска конвертера Apple10",
+    "what": "Маска конвертера для Apple10; ставит forjavi-play.sh. MSC_FLAGS перекрывает её.",
+    "gives": "—",
+    "not_gives": "При MSC_FLAGS=0x487 сама по себе мало что решает.",
+    "risks": "Своя папка кэша (-a10): смена — холодный кэш.",
+    "source": "легенда 5.1, 5.3 п.11"
+   },
+   "pt-BR": {
+    "title": "Máscara do conversor Apple10",
+    "what": "Máscara do conversor para Apple10; definida pelo forjavi-play.sh. MSC_FLAGS a substitui.",
+    "gives": "—",
+    "not_gives": "Com MSC_FLAGS=0x487 decide pouco sozinha.",
+    "risks": "Pasta de cache própria (-a10): mudar significa cache frio.",
+    "source": "legenda 5.1, 5.3.11"
+   },
+   "en-GB": {
+    "title": "Apple10 converter mask",
+    "what": "Converter mask for Apple10; set by forjavi-play.sh. MSC_FLAGS overrides it.",
+    "gives": "—",
+    "not_gives": "With MSC_FLAGS=0x487 it decides little by itself.",
+    "risks": "Own cache folder (-a10): changing it means a cold cache.",
+    "source": "legend 5.1, 5.3.11"
+   }
+  },
+  {
+   "name": "VICTORY_SHADER_OPT",
+   "type": "string",
+   "default": "",
+   "script_default": "64",
+   "category": "shaders",
+   "status": "empty",
+   "ru": {
+    "title": "Оптимизация переводов",
+    "what": "Проходы оптимизации переводов; на Metal 64 включено и без переменной.",
+    "gives": "Ничего сверх умолчания.",
+    "not_gives": "Легенда: =65 (opt.rs) — DXIL на 25% меньше, время GPU то же. 65 запрещён правилами владельца.",
+    "risks": "—",
+    "source": "легенда 2, 5.1"
+   },
+   "pt-BR": {
+    "title": "Otimização das traduções",
+    "what": "Passes de otimização das traduções; no Metal o bit 64 fica ligado mesmo sem a variável.",
+    "gives": "Nada além do padrão.",
+    "not_gives": "Legenda: =65 (opt.rs) — DXIL 25% menor, mesmo tempo de GPU. 65 é proibido pelas regras do dono.",
+    "risks": "—",
+    "source": "legenda 2, 5.1"
+   },
+   "en-GB": {
+    "title": "Translation optimisation",
+    "what": "Optimisation passes of the translations; on Metal bit 64 is on even without the variable.",
+    "gives": "Nothing beyond the default.",
+    "not_gives": "Legend: =65 (opt.rs) — DXIL 25% smaller, GPU time the same. 65 is forbidden by the owner's rules.",
+    "risks": "—",
+    "source": "legend 2, 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_FAST_MATH",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "shaders",
+   "status": "unproven",
+   "ru": {
+    "title": "Быстрая математика",
+    "what": "Быстрая математика в переводах.",
+    "gives": "Легенда: с HOST_DAZ 61,20 против 61,50 (daz_05).",
+    "not_gives": "В текущей базе не стоит.",
+    "risks": "Картинка; смена — холодный кэш.",
+    "source": "легенда 1, 4"
+   },
+   "pt-BR": {
+    "title": "Matemática rápida",
+    "what": "Matemática rápida nas traduções.",
+    "gives": "Legenda: com HOST_DAZ 61,20 contra 61,50 (daz_05).",
+    "not_gives": "Não está na base atual.",
+    "risks": "Imagem; mudar significa cache frio.",
+    "source": "legenda 1, 4"
+   },
+   "en-GB": {
+    "title": "Fast maths",
+    "what": "Fast maths in translations.",
+    "gives": "Legend: with HOST_DAZ 61.20 against 61.50 (daz_05).",
+    "not_gives": "Not in the current base.",
+    "risks": "Picture; changing it means a cold cache.",
+    "source": "legend 1, 4"
+   }
+  },
+  {
+   "name": "VICTORY_PIPELINE_WAIT_MS",
+   "type": "int",
+   "default": "500",
+   "script_default": "50",
+   "min": 0,
+   "max": 500,
+   "category": "shaders",
+   "status": "proven",
+   "ru": {
+    "title": "Ожидание пайплайна, мс",
+    "what": "Сколько мс отрисовка ждёт свой пайплайн, прежде чем её пропустить. Пайплайн, не сделанный вовремя, второй раз не ждётся (9dabe448).",
+    "gives": "5: в игре pipeline_wait 0,00. При 50 в легенде пайплайн, который не делается никогда, стоил 102 мс ожидания за кадр.",
+    "not_gives": "На тёплом кэше в игре почти не влияет.",
+    "risks": "Малое значение: отрисовка без готового пайплайна пропускается (объекты пропадают, пока он не сделан).",
+    "source": "легенда 3, 5.1, 5.5 п.1"
+   },
+   "pt-BR": {
+    "title": "Espera por pipeline, ms",
+    "what": "Quantos ms um draw espera o seu pipeline antes de ser pulado. Um pipeline não feito a tempo não é esperado de novo (9dabe448).",
+    "gives": "5: pipeline_wait 0,00 no jogo. Com 50 a legenda viu um pipeline nunca feito custar 102 ms de espera por quadro.",
+    "not_gives": "Com cache quente quase não importa no jogo.",
+    "risks": "Valor pequeno: um draw sem pipeline é pulado (objetos somem até ele ficar pronto).",
+    "source": "legenda 3, 5.1, 5.5.1"
+   },
+   "en-GB": {
+    "title": "Pipeline wait, ms",
+    "what": "How many ms a draw waits for its pipeline before it is left out. A pipeline not made in time is not waited for again (9dabe448).",
+    "gives": "5: pipeline_wait 0.00 in game. At 50 the legend saw a never-made pipeline cost 102 ms of waiting a frame.",
+    "not_gives": "On a warm cache it barely matters in game.",
+    "risks": "A small value: a draw without its pipeline is left out (objects vanish until it is made).",
+    "source": "legend 3, 5.1, 5.5.1"
+   }
+  },
+  {
+   "name": "VICTORY_PIPELINE_WAITED_FAST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ],
+   "category": "shaders",
+   "status": "unproven",
+   "ru": {
+    "title": "Приоритет ожидаемых пайплайнов",
+    "what": "Пайплайны, которых ждёт отрисовка, делаются с THREAD_PRIORITY_HIGHEST. Ставит профиль recomendado.",
+    "gives": "Не измерено.",
+    "not_gives": "—",
+    "risks": "Нет.",
+    "source": "легенда 5.2"
+   },
+   "pt-BR": {
+    "title": "Prioridade dos pipelines esperados",
+    "what": "Pipelines que um draw espera são feitos com THREAD_PRIORITY_HIGHEST. Definido pelo perfil recomendado.",
+    "gives": "Não medido.",
+    "not_gives": "—",
+    "risks": "Nenhum.",
+    "source": "legenda 5.2"
+   },
+   "en-GB": {
+    "title": "Waited pipelines first",
+    "what": "Pipelines a draw waits for are made at THREAD_PRIORITY_HIGHEST. Set by the recomendado profile.",
+    "gives": "Not measured.",
+    "not_gives": "—",
+    "risks": "None.",
+    "source": "legend 5.2"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_STREAM_FAST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "stream_fast",
+   "ru": {
+    "title": "Быстрый стриминг (5 частей)",
+    "what": "Включает пять частей стриминга: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
+    "gives": "Не измерен отдельно; ожидается в upload_ms и heap_sync, в кадре скорее шум.",
+    "not_gives": "—",
+    "risks": "WRAP_CACHE — подозреваемый по code 3. Без UPLOAD_QUEUE слабеет VIEWED_FAST.",
+    "source": "легенда 5.1, 5.3 п.5, 7"
+   },
+   "pt-BR": {
+    "title": "Streaming rápido (5 partes)",
+    "what": "Liga cinco partes do streaming: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
+    "gives": "Não medido sozinho; esperado em upload_ms e heap_sync, no quadro provavelmente ruído.",
+    "not_gives": "—",
+    "risks": "WRAP_CACHE é suspeito de code 3. Sem UPLOAD_QUEUE, VIEWED_FAST faz menos.",
+    "source": "legenda 5.1, 5.3.5, 5.3.7"
+   },
+   "en-GB": {
+    "title": "Fast streaming (5 parts)",
+    "what": "Turns on five streaming parts: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
+    "gives": "Not measured alone; expected in upload_ms and heap_sync, the frame most likely noise.",
+    "not_gives": "—",
+    "risks": "WRAP_CACHE is a code 3 suspect. Without UPLOAD_QUEUE, VIEWED_FAST does less.",
+    "source": "legend 5.1, 5.3.5, 5.3.7"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_WRAP_DIR",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "inherits": "VICTORY_METAL_STREAM_FAST",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "stream_fast",
+   "ru": {
+    "title": "Каталог обёрток",
+    "what": "Обёртки памяти ищутся через каталог страниц.",
+    "gives": "Не измерено отдельно.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs (лог STREAM_FAST)"
+   },
+   "pt-BR": {
+    "title": "Diretório de wrappers",
+    "what": "Os wrappers de memória são achados por um diretório de páginas.",
+    "gives": "Não medido sozinho.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs (log do STREAM_FAST)"
+   },
+   "en-GB": {
+    "title": "Wrapper directory",
+    "what": "Memory wrappers are found through a page directory.",
+    "gives": "Not measured alone.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs (STREAM_FAST log)"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_WRAP_CACHE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "inherits": "VICTORY_METAL_STREAM_FAST",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "stream_fast",
+   "ru": {
+    "title": "Кэш обёрток",
+    "what": "Больший кэш обёрток.",
+    "gives": "Не измерено отдельно.",
+    "not_gives": "—",
+    "risks": "Подозреваемый по code 3 (легенда 5.6).",
+    "source": "streaming.rs; легенда 5.6"
+   },
+   "pt-BR": {
+    "title": "Cache de wrappers",
+    "what": "Um cache de wrappers maior.",
+    "gives": "Não medido sozinho.",
+    "not_gives": "—",
+    "risks": "Suspeito de code 3 (legenda 5.6).",
+    "source": "streaming.rs; legenda 5.6"
+   },
+   "en-GB": {
+    "title": "Wrapper cache",
+    "what": "A larger wrapper cache.",
+    "gives": "Not measured alone.",
+    "not_gives": "—",
+    "risks": "A code 3 suspect (legend 5.6).",
+    "source": "streaming.rs; legend 5.6"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_UPLOAD_QUEUE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "inherits": "VICTORY_METAL_STREAM_FAST",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "stream_fast",
+   "ru": {
+    "title": "Очередь первых загрузок",
+    "what": "Первые загрузки ставятся в очередь один раз; новые видимые текстуры собираются в просмотре кадра.",
+    "gives": "Не измерено отдельно. Нужна VIEWED_FAST, чтобы снять ожидание потоков heap sync.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs; легенда 5.3 п.7"
+   },
+   "pt-BR": {
+    "title": "Fila de primeiros uploads",
+    "what": "Os primeiros uploads entram na fila uma vez; texturas vistas pela primeira vez são reunidas na varredura do quadro.",
+    "gives": "Não medido sozinho. VIEWED_FAST precisa dele para tirar a espera das threads de heap sync.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs; legenda 5.3.7"
+   },
+   "en-GB": {
+    "title": "First-upload queue",
+    "what": "First uploads are queued once; newly viewed textures are gathered in the frame's look.",
+    "gives": "Not measured alone. VIEWED_FAST needs it to lift the heap sync threads' wait.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs; legend 5.3.7"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_HASH_ONE_PASS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "inherits": "VICTORY_METAL_STREAM_FAST",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "stream_fast",
+   "ru": {
+    "title": "Хеш за один проход",
+    "what": "Первые загрузки хешируются за один проход.",
+    "gives": "Не измерено отдельно.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs"
+   },
+   "pt-BR": {
+    "title": "Hash em uma passada",
+    "what": "Os primeiros uploads são hasheados em uma passada.",
+    "gives": "Não medido sozinho.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs"
+   },
+   "en-GB": {
+    "title": "One-pass hash",
+    "what": "First uploads are hashed in one pass.",
+    "gives": "Not measured alone.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_DETILE_MACRO",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "inherits": "VICTORY_METAL_STREAM_FAST",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "stream_fast",
+   "ru": {
+    "title": "Детайлинг макротайлами",
+    "what": "Детайлинг макротайлами.",
+    "gives": "Не измерено отдельно.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs"
+   },
+   "pt-BR": {
+    "title": "Detiling por macro-tiles",
+    "what": "Detiling por macro-tiles.",
+    "gives": "Não medido sozinho.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs"
+   },
+   "en-GB": {
+    "title": "Macro-tile detiling",
+    "what": "Detiling by macro tiles.",
+    "gives": "Not measured alone.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "streaming.rs"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_TAKE_DIRTY_BATCH",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "cpu",
+   "status": "unproven",
+   "ru": {
+    "title": "Грязные страницы пачками",
+    "what": "Грязные страницы текстур берутся пачками (912 текстур за кадр в 2,7 пачки в логе 10.12).",
+    "gives": "Измерен вместе с HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo против base_plus4): шум.",
+    "not_gives": "—",
+    "risks": "Молча откатывается к одиночным взятиям при VICTORY_HOT_OPEN или VICTORY_NMT_PAGES.",
+    "source": "легенда 5.1, 5.3 п.6; compare.py 10–11.12"
+   },
+   "pt-BR": {
+    "title": "Páginas sujas em lotes",
+    "what": "As páginas sujas das texturas são pegas em lotes (912 texturas por quadro em 2,7 lotes no log de 10/12).",
+    "gives": "Medido junto com HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo contra base_plus4): ruído.",
+    "not_gives": "—",
+    "risks": "Volta em silêncio para pegas uma a uma com VICTORY_HOT_OPEN ou VICTORY_NMT_PAGES.",
+    "source": "legenda 5.1, 5.3.6; compare.py 10–11/12"
+   },
+   "en-GB": {
+    "title": "Dirty pages in batches",
+    "what": "Dirty texture pages are taken in batches (912 textures a frame in 2.7 batches in the 10 Dec log).",
+    "gives": "Measured together with HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo against base_plus4): noise.",
+    "not_gives": "—",
+    "risks": "Silently falls back to single takes with VICTORY_HOT_OPEN or VICTORY_NMT_PAGES.",
+    "source": "legend 5.1, 5.3.6; compare.py 10–11 Dec"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_DETILE_FAST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "cpu",
+   "status": "proven",
+   "ru": {
+    "title": "Быстрый детайлинг",
+    "what": "Текстура без части мипов (TEX_MIP_DROP) следится только по своим уровням; нулевая страница сравнивается с нулями до хеша; просмотр без изменений ничего не планирует; вторая фаза делится по байтам.",
+    "gives": "A/B 11.12 вместе с BG_REFRESH (по 2 забега): upload_ms −5,1 мс, больше шума (в CPU-окнах −5,5).",
+    "not_gives": "Кадр −1,4 мс — шум; выигрыш в кадре не доказан.",
+    "risks": "Низкий.",
+    "source": "A/B 11.12 (base_plus4 против base_plus6)"
+   },
+   "pt-BR": {
+    "title": "Detiling rápido",
+    "what": "Uma textura sem alguns mips (TEX_MIP_DROP) é vigiada só pelos próprios níveis; uma página zerada é comparada com zeros antes do hash; uma varredura sem mudanças não planeja nada; a segunda fase é dividida por bytes.",
+    "gives": "A/B 11/12 junto com BG_REFRESH (2 execuções cada): upload_ms −5,1 ms, acima do ruído (−5,5 nas janelas de CPU).",
+    "not_gives": "Quadro −1,4 ms — ruído; ganho no quadro não provado.",
+    "risks": "Baixo.",
+    "source": "A/B 11/12 (base_plus4 contra base_plus6)"
+   },
+   "en-GB": {
+    "title": "Fast detiling",
+    "what": "A texture without some mips (TEX_MIP_DROP) is watched only by its own levels; a zero page is compared with zeros before hashing; a look with no changes plans nothing; the second phase is split by bytes.",
+    "gives": "A/B 11 Dec together with BG_REFRESH (2 runs each): upload_ms −5.1 ms, beyond the noise (−5.5 in CPU windows).",
+    "not_gives": "Frame −1.4 ms — noise; a frame gain is not proven.",
+    "risks": "Low.",
+    "source": "A/B 11 Dec (base_plus4 against base_plus6)"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_BG_REFRESH",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "cpu",
+   "status": "proven",
+   "ru": {
+    "title": "Фоновый просмотр текстур",
+    "what": "Вторая фаза просмотра текстур в фоне, в своём пуле из 4 потоков.",
+    "gives": "Измерен вместе с DETILE_FAST: upload_ms −5,1 мс, больше шума.",
+    "not_gives": "Кадр — шум. Легенда 10.12: submit всё равно ждал фоновый просмотр 7,1 мс за кадр.",
+    "risks": "С DIRECT_READ освобождение памяти игрой ждёт выхода читателей (смотреть «frees that waited»).",
+    "source": "A/B 11.12; легенда 5.1, 5.3 п.8–9"
+   },
+   "pt-BR": {
+    "title": "Varredura de texturas em segundo plano",
+    "what": "A segunda fase da varredura de texturas roda em segundo plano, num pool próprio de 4 threads.",
+    "gives": "Medido junto com DETILE_FAST: upload_ms −5,1 ms, acima do ruído.",
+    "not_gives": "Quadro — ruído. Legenda 10/12: o submit ainda esperou 7,1 ms por quadro pela varredura.",
+    "risks": "Com DIRECT_READ, a liberação de memória pelo jogo espera os leitores saírem (veja «frees that waited»).",
+    "source": "A/B 11/12; legenda 5.1, 5.3.8–9"
+   },
+   "en-GB": {
+    "title": "Background texture refresh",
+    "what": "The second phase of the texture look runs in the background, in its own pool of 4 threads.",
+    "gives": "Measured together with DETILE_FAST: upload_ms −5.1 ms, beyond the noise.",
+    "not_gives": "Frame — noise. Legend 10 Dec: submit still waited 7.1 ms a frame for the background look.",
+    "risks": "With DIRECT_READ, the game freeing memory waits for readers to leave (watch «frees that waited»).",
+    "source": "A/B 11 Dec; legend 5.1, 5.3.8–9"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_DIRECT_READ",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "cpu",
+   "status": "unproven",
+   "ru": {
+    "title": "Чтение текстур на месте",
+    "what": "Просмотренные текстуры читаются на месте, а не через ядро.",
+    "gives": "Измерен только в связке четырёх флагов: шум.",
+    "not_gives": "—",
+    "risks": "С BG_REFRESH: см. BG_REFRESH.",
+    "source": "легенда 5.1; compare.py"
+   },
+   "pt-BR": {
+    "title": "Leitura direta de texturas",
+    "what": "As texturas vistas são lidas no lugar, não pelo kernel.",
+    "gives": "Medido só junto com quatro chaves: ruído.",
+    "not_gives": "—",
+    "risks": "Com BG_REFRESH: veja BG_REFRESH.",
+    "source": "legenda 5.1; compare.py"
+   },
+   "en-GB": {
+    "title": "Direct texture reads",
+    "what": "Viewed textures are read in place, not through the kernel.",
+    "gives": "Measured only as part of four switches: noise.",
+    "not_gives": "—",
+    "risks": "With BG_REFRESH: see BG_REFRESH.",
+    "source": "legend 5.1; compare.py"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_VIEWED_FAST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "cpu",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_UPLOAD_QUEUE",
+     "is": "1",
+     "why": {
+      "ru": "без UPLOAD_QUEUE (STREAM_FAST) ожидание heap sync не снимается",
+      "pt-BR": "sem UPLOAD_QUEUE (STREAM_FAST) a espera do heap sync não sai",
+      "en-GB": "without UPLOAD_QUEUE (STREAM_FAST) the heap sync wait stays"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Пропуск неизменённых текстур",
+    "what": "Пропускает просмотр текстур без изменившихся страниц.",
+    "gives": "Измерен только в связке четырёх флагов: шум.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "легенда 5.1, 5.3 п.7"
+   },
+   "pt-BR": {
+    "title": "Pular texturas sem mudança",
+    "what": "Pula a varredura de texturas sem páginas alteradas.",
+    "gives": "Medido só junto com quatro chaves: ruído.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legenda 5.1, 5.3.7"
+   },
+   "en-GB": {
+    "title": "Skip unchanged textures",
+    "what": "Skips the look at textures with no changed pages.",
+    "gives": "Measured only as part of four switches: noise.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legend 5.1, 5.3.7"
+   }
+  },
+  {
+   "name": "VICTORY_HEAP_LOCKS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "heap_sync",
+   "ru": {
+    "title": "Замки слотов кучи",
+    "what": "Слоты кучи дескрипторов под своими замками. Ставит play-main-mac.sh.",
+    "gives": "Не измерено. heap_sync — 8–10 мс за кадр, крупнейшая статья CPU (A/B 11.12).",
+    "not_gives": "—",
+    "risks": "Гонки в куче: средний.",
+    "source": "slots.rs; ab_results раздел 8"
+   },
+   "pt-BR": {
+    "title": "Travas dos slots do heap",
+    "what": "Slots do heap de descritores com travas próprias. Definido pelo play-main-mac.sh.",
+    "gives": "Não medido. heap_sync leva 8–10 ms por quadro, o maior item de CPU (A/B 11/12).",
+    "not_gives": "—",
+    "risks": "Corridas no heap: médio.",
+    "source": "slots.rs; ab_results seção 8"
+   },
+   "en-GB": {
+    "title": "Heap slot locks",
+    "what": "Descriptor heap slots under their own locks. Set by play-main-mac.sh.",
+    "gives": "Not measured. heap_sync is 8–10 ms a frame, the largest CPU item (A/B 11 Dec).",
+    "not_gives": "—",
+    "risks": "Heap races: medium.",
+    "source": "slots.rs; ab_results section 8"
+   }
+  },
+  {
+   "name": "VICTORY_HEAP_SYNC_THREADS",
+   "type": "int",
+   "default": "0",
+   "script_default": "4",
+   "min": 0,
+   "max": 16,
+   "category": "cpu",
+   "status": "unproven",
+   "group": "heap_sync",
+   "requires": [
+    {
+     "flag": "VICTORY_HEAP_LOCKS",
+     "is": "1",
+     "why": {
+      "ru": "без HEAP_LOCKS=1 остаётся выключенным",
+      "pt-BR": "sem HEAP_LOCKS=1 fica desligado",
+      "en-GB": "stays off without HEAP_LOCKS=1"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Потоки синхронизации кучи",
+    "what": "Изменённые слоты прохода делаются на нескольких потоках. Ставит play-main-mac.sh (4).",
+    "gives": "Не измерено; судить по heap_sync_ms.",
+    "not_gives": "—",
+    "risks": "Средний.",
+    "source": "pool.rs; ab_results раздел 8"
+   },
+   "pt-BR": {
+    "title": "Threads de sincronização do heap",
+    "what": "Os slots alterados de um pass são feitos em várias threads. Definido pelo play-main-mac.sh (4).",
+    "gives": "Não medido; avalie por heap_sync_ms.",
+    "not_gives": "—",
+    "risks": "Médio.",
+    "source": "pool.rs; ab_results seção 8"
+   },
+   "en-GB": {
+    "title": "Heap sync threads",
+    "what": "A pass's changed slots are done on several threads. Set by play-main-mac.sh (4).",
+    "gives": "Not measured; judge by heap_sync_ms.",
+    "not_gives": "—",
+    "risks": "Medium.",
+    "source": "pool.rs; ab_results section 8"
+   }
+  },
+  {
+   "name": "VICTORY_HEAP_SYNC_FAST",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "unproven",
+   "group": "heap_sync",
+   "ru": {
+    "title": "Быстрая синхронизация кучи",
+    "what": "Heap sync пачками грязных страниц, CopyDescriptorsSimple через буфер, обновление слотов на месте. Ставит play-main-mac.sh. Не путать с удалённым VICTORY_METAL_HEAP_SYNC_FAST.",
+    "gives": "Не измерено.",
+    "not_gives": "—",
+    "risks": "Средний.",
+    "source": "mac_switches.rs (строка лога); легенда 5.4"
+   },
+   "pt-BR": {
+    "title": "Sincronização rápida do heap",
+    "what": "Heap sync em lotes de páginas sujas, CopyDescriptorsSimple por um buffer, slots atualizados no lugar. Definido pelo play-main-mac.sh. Não confundir com o removido VICTORY_METAL_HEAP_SYNC_FAST.",
+    "gives": "Não medido.",
+    "not_gives": "—",
+    "risks": "Médio.",
+    "source": "mac_switches.rs (linha do log); legenda 5.4"
+   },
+   "en-GB": {
+    "title": "Fast heap sync",
+    "what": "Heap sync in batches of dirty pages, CopyDescriptorsSimple through a buffer, slots updated in place. Set by play-main-mac.sh. Not to be confused with the removed VICTORY_METAL_HEAP_SYNC_FAST.",
+    "gives": "Not measured.",
+    "not_gives": "—",
+    "risks": "Medium.",
+    "source": "mac_switches.rs (log line); legend 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_VIEW_INLINE",
+   "type": "enum",
+   "default": "",
+   "script_default": "all",
+   "category": "cpu",
+   "status": "unproven",
+   "values": [
+    {
+     "value": "",
+     "label": {
+      "ru": "выкл.",
+      "pt-BR": "desligado",
+      "en-GB": "off"
+     }
+    },
+    {
+     "value": "1",
+     "label": {
+      "ru": "1 — константные буферы",
+      "pt-BR": "1 — buffers de constantes",
+      "en-GB": "1 — constant buffers"
+     }
+    },
+    {
+     "value": "all",
+     "label": {
+      "ru": "all — и представления размещённой памяти",
+      "pt-BR": "all — também views de memória posicionada",
+      "en-GB": "all — placed-memory views too"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Представления в записи",
+    "what": "Представления записываются целиком в записи, без таблицы и её замка. Ставит play-main-mac.sh.",
+    "gives": "Комментарий скрипта: M5 Pro 24 ГБ, сцена с лодкой 91,6 → 45,9 мс (не наш Mac).",
+    "not_gives": "На M1 Max не измерено.",
+    "risks": "Низкий.",
+    "source": "play-main-mac.sh"
+   },
+   "pt-BR": {
+    "title": "Views embutidas",
+    "what": "As views são gravadas inteiras nos registros, sem a tabela e a sua trava. Definido pelo play-main-mac.sh.",
+    "gives": "Comentário do script: M5 Pro 24 GB, cena do barco 91,6 → 45,9 ms (não é o nosso Mac).",
+    "not_gives": "Não medido no M1 Max.",
+    "risks": "Baixo.",
+    "source": "play-main-mac.sh"
+   },
+   "en-GB": {
+    "title": "Inline views",
+    "what": "Views are written whole into records, without the table and its lock. Set by play-main-mac.sh.",
+    "gives": "The script's comment: M5 Pro 24 GB, boat scene 91.6 → 45.9 ms (not our Mac).",
+    "not_gives": "Not measured on the M1 Max.",
+    "risks": "Low.",
+    "source": "play-main-mac.sh"
+   }
+  },
+  {
+   "name": "VICTORY_MWAITX_WAKE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ],
+   "category": "cpu",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_PATCH_AMD",
+     "is": "wait",
+     "why": {
+      "ru": "работает на пропатченных ожиданиях PATCH_AMD",
+      "pt-BR": "funciona nas esperas corrigidas pelo PATCH_AMD",
+      "en-GB": "works on the waits PATCH_AMD patches"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Сон пропатченных ожиданий",
+    "what": "Пропатченные ожидания забора спят до записи вместо опроса. Ставит профиль recomendado.",
+    "gives": "Не измерено.",
+    "not_gives": "—",
+    "risks": "Низкий.",
+    "source": "victory-loader amd; легенда 5.2"
+   },
+   "pt-BR": {
+    "title": "Esperas corrigidas dormem",
+    "what": "As esperas de fence corrigidas dormem até a escrita em vez de ficar consultando. Definido pelo perfil recomendado.",
+    "gives": "Não medido.",
+    "not_gives": "—",
+    "risks": "Baixo.",
+    "source": "victory-loader amd; legenda 5.2"
+   },
+   "en-GB": {
+    "title": "Patched waits sleep",
+    "what": "Patched fence waits sleep until the write instead of polling. Set by the recomendado profile.",
+    "gives": "Not measured.",
+    "not_gives": "—",
+    "risks": "Low.",
+    "source": "victory-loader amd; legend 5.2"
+   }
+  },
+  {
+   "name": "VICTORY_MWAITX_US",
+   "type": "int",
+   "default": "50",
+   "script_default": "250",
+   "script_profiles": [
+    "recomendado"
+   ],
+   "min": 0,
+   "max": 10000,
+   "category": "cpu",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_MWAITX_WAKE",
+     "is": "1",
+     "why": {
+      "ru": "имеет смысл с MWAITX_WAKE",
+      "pt-BR": "faz sentido com MWAITX_WAKE",
+      "en-GB": "makes sense with MWAITX_WAKE"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Длина сна ожидания, мкс",
+    "what": "Сколько мкс спит пропатченное ожидание (0 — один yield).",
+    "gives": "Не измерено.",
+    "not_gives": "—",
+    "risks": "Низкий.",
+    "source": "victory-loader amd"
+   },
+   "pt-BR": {
+    "title": "Duração do sono da espera, µs",
+    "what": "Quantos µs uma espera corrigida dorme (0 — um yield).",
+    "gives": "Não medido.",
+    "not_gives": "—",
+    "risks": "Baixo.",
+    "source": "victory-loader amd"
+   },
+   "en-GB": {
+    "title": "Wait sleep, µs",
+    "what": "How many µs a patched wait sleeps (0 — one yield).",
+    "gives": "Not measured.",
+    "not_gives": "—",
+    "risks": "Low.",
+    "source": "victory-loader amd"
+   }
+  },
+  {
+   "name": "VICTORY_PATCH_AMD",
+   "type": "enum",
+   "default": "",
+   "script_default": "wait",
+   "category": "stability",
+   "status": "unproven",
+   "values": [
+    {
+     "value": "",
+     "label": {
+      "ru": "не задано",
+      "pt-BR": "não definido",
+      "en-GB": "not set"
+     }
+    },
+    {
+     "value": "wait",
+     "label": {
+      "ru": "wait",
+      "pt-BR": "wait",
+      "en-GB": "wait"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Патч AMD-ожиданий",
+    "what": "Патч AMD-инструкций ожидания (mwaitx) игры. Ставит forjavi-play.sh.",
+    "gives": "В логе 11.12: 2 ожидания забора.",
+    "not_gives": "—",
+    "risks": "Без него под Rosetta инструкция недоступна.",
+    "source": "легенда 5.2"
+   },
+   "pt-BR": {
+    "title": "Patch das esperas AMD",
+    "what": "Corrige as instruções de espera AMD do jogo (mwaitx). Definido pelo forjavi-play.sh.",
+    "gives": "Legenda: 2 esperas de fence no log.",
+    "not_gives": "—",
+    "risks": "Sem ele a instrução não existe no Rosetta.",
+    "source": "legenda 5.2"
+   },
+   "en-GB": {
+    "title": "AMD wait patch",
+    "what": "Patches the game's AMD wait instructions (mwaitx). Set by forjavi-play.sh.",
+    "gives": "Legend: 2 fence waits in the log.",
+    "not_gives": "—",
+    "risks": "Without it the instruction is not available under Rosetta.",
+    "source": "legend 5.2"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_HIGH_PRIORITY",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ],
+   "category": "cpu",
+   "status": "unproven",
+   "ru": {
+    "title": "Высокий приоритет потоков моста",
+    "what": "Потоки отправки и завершения (и пул текстур) с THREAD_PRIORITY_HIGHEST. Ставит профиль recomendado.",
+    "gives": "Не измерено; судить по submit.",
+    "not_gives": "—",
+    "risks": "Нет.",
+    "source": "легенда 5.2"
+   },
+   "pt-BR": {
+    "title": "Threads da ponte com prioridade alta",
+    "what": "As threads de submit e de conclusão (e o pool de texturas) com THREAD_PRIORITY_HIGHEST. Definido pelo perfil recomendado.",
+    "gives": "Não medido; avalie pelo submit.",
+    "not_gives": "—",
+    "risks": "Nenhum.",
+    "source": "legenda 5.2"
+   },
+   "en-GB": {
+    "title": "High-priority bridge threads",
+    "what": "Submit and completion threads (and the texture pool) at THREAD_PRIORITY_HIGHEST. Set by the recomendado profile.",
+    "gives": "Not measured; judge by submit.",
+    "not_gives": "—",
+    "risks": "None.",
+    "source": "legend 5.2"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_ASYNC_RESIDENCY",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ],
+   "category": "stability",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_RESIDENCY_BATCH",
+     "is": "1",
+     "why": {
+      "ru": "RESIDENCY_BATCH чинит его ошибку: без него фоновая фиксация могла не запросить резидентность",
+      "pt-BR": "RESIDENCY_BATCH corrige o seu erro: sem ele o commit em segundo plano podia não pedir residência",
+      "en-GB": "RESIDENCY_BATCH fixes its bug: without it the background commit could miss the residency request"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Фоновая резидентность",
+    "what": "Новые выделения вносятся в набор резидентности фоновым потоком через ~2 мс. Ставит профиль recomendado.",
+    "gives": "Ожидается меньше submit в смене сцены. На M1 Max не измерено.",
+    "not_gives": "—",
+    "risks": "Гонка резидентности даёт именно page fault (code 3): подозреваемый.",
+    "source": "metal-bridge.sh; ab_results раздел 8"
+   },
+   "pt-BR": {
+    "title": "Residência em segundo plano",
+    "what": "Novas alocações entram no conjunto de residência por uma thread de fundo após ~2 ms. Definido pelo perfil recomendado.",
+    "gives": "Esperado: menos submit nas trocas de cena. Não medido no M1 Max.",
+    "not_gives": "—",
+    "risks": "Uma corrida de residência dá justamente page fault (code 3): suspeito.",
+    "source": "metal-bridge.sh; ab_results seção 8"
+   },
+   "en-GB": {
+    "title": "Background residency",
+    "what": "New allocations join the residency set from a background thread after ~2 ms. Set by the recomendado profile.",
+    "gives": "Expected: less submit time on scene changes. Not measured on the M1 Max.",
+    "not_gives": "—",
+    "risks": "A residency race gives exactly a page fault (code 3): a suspect.",
+    "source": "metal-bridge.sh; ab_results section 8"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_RESIDENCY_BATCH",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "stability",
+   "status": "unproven",
+   "ru": {
+    "title": "Резидентность пачками",
+    "what": "Освобождённые выделения уходят из набора резидентности пачками (до 2 раз в секунду); фиксация сразу запрашивает резидентность. Ставит forjavi-play.sh.",
+    "gives": "Чинит пропуск запроса резидентности при ASYNC_RESIDENCY.",
+    "not_gives": "—",
+    "risks": "Снимать не рекомендуется.",
+    "source": "metal-bridge.sh"
+   },
+   "pt-BR": {
+    "title": "Residência em lotes",
+    "what": "Alocações liberadas saem do conjunto de residência em lotes (até duas vezes por segundo); um commit pede residência na hora. Definido pelo forjavi-play.sh.",
+    "gives": "Corrige um pedido de residência perdido com ASYNC_RESIDENCY.",
+    "not_gives": "—",
+    "risks": "Não é recomendado remover.",
+    "source": "metal-bridge.sh"
+   },
+   "en-GB": {
+    "title": "Residency in batches",
+    "what": "Freed allocations leave the residency set in batches (up to twice a second); a commit asks for residency at once. Set by forjavi-play.sh.",
+    "gives": "Fixes a missed residency request with ASYNC_RESIDENCY.",
+    "not_gives": "—",
+    "risks": "Removing it is not advised.",
+    "source": "metal-bridge.sh"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_HOLD_RELEASE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "stability",
+   "status": "proven",
+   "ru": {
+    "title": "Удержание освобождённых объектов",
+    "what": "Освобождённые объекты держатся, пока GPU их не пройдёт (command buffer без удержания ссылок).",
+    "gives": "Защита от обращения GPU к освобождённому (легенда: НУЖЕН, стабильность).",
+    "not_gives": "Скорость ~0. Code 3 случался и с ним (10.12).",
+    "risks": "Снимать опасно.",
+    "source": "легенда 5.1, 5.4, 5.6"
+   },
+   "pt-BR": {
+    "title": "Segurar objetos liberados",
+    "what": "Objetos liberados ficam retidos até a GPU passar por eles (command buffers não guardam referências).",
+    "gives": "Protege contra a GPU acessar objetos liberados (legenda: NECESSÁRIO, estabilidade).",
+    "not_gives": "Velocidade ~0. Code 3 aconteceu com ele também (10/12).",
+    "risks": "Remover é perigoso.",
+    "source": "legenda 5.1, 5.4, 5.6"
+   },
+   "en-GB": {
+    "title": "Hold released objects",
+    "what": "Released objects are held until the GPU has passed them (command buffers keep no references).",
+    "gives": "Protects against the GPU touching freed objects (legend: NEEDED, stability).",
+    "not_gives": "Speed ~0. Code 3 happened with it too (10 Dec).",
+    "risks": "Removing it is dangerous.",
+    "source": "legend 5.1, 5.4, 5.6"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_WRITABLE_ALIAS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "stability",
+   "status": "unproven",
+   "ru": {
+    "title": "Алиас памяти на запись",
+    "what": "Память игры отображается второй раз на запись, и Metal оборачивает этот алиас. Ставит forjavi-play.sh.",
+    "gives": "Комментарий моста: без него Metal молча теряет записи GPU в страницы только для чтения (измерено на M2 Pro).",
+    "not_gives": "Скорости.",
+    "risks": "Без него мусор на экране. Не тестировать.",
+    "source": "metal-bridge.sh"
+   },
+   "pt-BR": {
+    "title": "Alias de memória gravável",
+    "what": "A memória do jogo é mapeada uma segunda vez como gravável, e o Metal embrulha esse alias. Definido pelo forjavi-play.sh.",
+    "gives": "Comentário da ponte: sem ele o Metal perde em silêncio escritas da GPU em páginas só de leitura (medido num M2 Pro).",
+    "not_gives": "Velocidade.",
+    "risks": "Sem ele, lixo na tela. Não testar.",
+    "source": "metal-bridge.sh"
+   },
+   "en-GB": {
+    "title": "Writable memory alias",
+    "what": "Game memory is mapped a second time as writable, and Metal wraps that alias. Set by forjavi-play.sh.",
+    "gives": "The bridge's comment: without it Metal silently loses GPU writes to read-only pages (measured on an M2 Pro).",
+    "not_gives": "Speed.",
+    "risks": "Without it, garbage on screen. Do not test.",
+    "source": "metal-bridge.sh"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_BUDGET_GB",
+   "type": "float",
+   "default": "",
+   "script_default": "auto",
+   "category": "stability",
+   "status": "unproven",
+   "ru": {
+    "title": "Бюджет памяти Metal, ГБ",
+    "what": "Выше этого размера устройства пустые кучи Metal отдаются сразу. play-main-mac.sh ставит 45% памяти Mac (на 32 ГБ — 14,4).",
+    "gives": "A/B 11.12: в игре устройство держит 17–19 ГиБ, бюджет превышен всегда. Порога по памяти для code 3 нет (сбои при 13,8–18,2 ГиБ, без сбоев до 19,1).",
+    "not_gives": "Память не ограничивает.",
+    "risks": "Скрипт пишет «14,4» с запятой при русской локали; мост читает atof → 14.",
+    "source": "metal-bridge.sh; ab_results раздел 7"
+   },
+   "pt-BR": {
+    "title": "Orçamento de memória Metal, GB",
+    "what": "Acima desse tamanho do dispositivo, heaps Metal vazios são devolvidos na hora. O play-main-mac.sh define 45% da memória do Mac (14,4 em 32 GB).",
+    "gives": "A/B 11/12: no jogo o dispositivo segura 17–19 GiB, o orçamento é sempre excedido. Sem limiar de memória para o code 3 (falhas com 13,8–18,2 GiB, nenhuma até 19,1).",
+    "not_gives": "Não limita a memória.",
+    "risks": "O script escreve «14,4» com vírgula numa localidade russa; o atof da ponte lê 14. O lançador sempre escreve com ponto.",
+    "source": "metal-bridge.sh; ab_results seção 7"
+   },
+   "en-GB": {
+    "title": "Metal memory budget, GB",
+    "what": "Above this device size, empty Metal heaps are returned at once. play-main-mac.sh sets 45% of the Mac's memory (14.4 on 32 GB).",
+    "gives": "A/B 11 Dec: in game the device holds 17–19 GiB, the budget is always exceeded. No memory threshold for code 3 (failures at 13.8–18.2 GiB, none up to 19.1).",
+    "not_gives": "Does not limit memory.",
+    "risks": "The script writes «14,4» with a comma in a Russian locale; the bridge's atof reads 14. The launcher always writes a point.",
+    "source": "metal-bridge.sh; ab_results section 7"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_CONCURRENT_PIPES",
+   "type": "string",
+   "default": "",
+   "off": "",
+   "script_default": "c52d2de583aa484a,e09a85fc9ec0122c",
+   "script_profiles": [
+    "recomendado",
+    "ultra-calidad"
+   ],
+   "category": "gpu",
+   "status": "empty",
+   "group": "serial_only",
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_SERIAL_COMPUTE",
+     "not": "0",
+     "why": {
+      "ru": "при SERIAL_COMPUTE=0 мёртв",
+      "pt-BR": "morto com SERIAL_COMPUTE=0",
+      "en-GB": "dead with SERIAL_COMPUTE=0"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Свои энкодеры для пайплайнов",
+    "what": "Пайплайны (fnv) из списка получают свой параллельный энкодер в серийном режиме. Ставит профиль recomendado.",
+    "gives": "Только в серийном режиме. A/B 11.12 (serial): в параллельных энкодерах 11 барьеров за кадр.",
+    "not_gives": "Сам серийный режим с ним на 19,5 мс gpu_ms хуже.",
+    "risks": "Нет. Вердикт: убрать из профиля.",
+    "source": "A/B 11.12; легенда 5.3 п.1"
+   },
+   "pt-BR": {
+    "title": "Encoders próprios para pipelines",
+    "what": "Os pipelines (fnv) da lista ganham um encoder concorrente próprio no modo serial. Definido pelo perfil recomendado.",
+    "gives": "Só no modo serial. A/B 11/12 (serial): 11 barreiras por quadro nos encoders concorrentes.",
+    "not_gives": "O próprio modo serial fica 19,5 ms de gpu_ms pior com ele.",
+    "risks": "Nenhum. Veredito: tirar do perfil.",
+    "source": "A/B 11/12; legenda 5.3.1"
+   },
+   "en-GB": {
+    "title": "Own encoders for pipelines",
+    "what": "Pipelines (fnv) on the list get their own concurrent encoder in serial mode. Set by the recomendado profile.",
+    "gives": "Serial mode only. A/B 11 Dec (serial): 11 barriers a frame in concurrent encoders.",
+    "not_gives": "Serial mode itself is 19.5 ms of gpu_ms worse with it.",
+    "risks": "None. Verdict: remove from the profile.",
+    "source": "A/B 11 Dec; legend 5.3.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_CONCURRENT_RUN",
+   "type": "int",
+   "default": "0",
+   "off": "0",
+   "script_default": "256",
+   "min": 0,
+   "max": 100000,
+   "category": "gpu",
+   "status": "empty",
+   "group": "serial_only",
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_SERIAL_COMPUTE",
+     "not": "0",
+     "why": {
+      "ru": "при SERIAL_COMPUTE=0 мёртв",
+      "pt-BR": "morto com SERIAL_COMPUTE=0",
+      "en-GB": "dead with SERIAL_COMPUTE=0"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Серии dispatch в параллельный энкодер",
+    "what": "Серия из n и более dispatch уходит в параллельный энкодер (серийный режим). Ставит play-main-mac.sh (256).",
+    "gives": "Только в серийном режиме; отдельного счётчика нет.",
+    "not_gives": "—",
+    "risks": "Нет. Вердикт: убрать из профиля.",
+    "source": "A/B 11.12; play-main-mac.sh"
+   },
+   "pt-BR": {
+    "title": "Sequências de dispatch para encoder concorrente",
+    "what": "Uma sequência de n ou mais dispatches vai para um encoder concorrente (modo serial). Definido pelo play-main-mac.sh (256).",
+    "gives": "Só no modo serial; não tem contador próprio.",
+    "not_gives": "—",
+    "risks": "Nenhum. Veredito: tirar do perfil.",
+    "source": "A/B 11/12; play-main-mac.sh"
+   },
+   "en-GB": {
+    "title": "Dispatch runs to a concurrent encoder",
+    "what": "A run of n or more dispatches goes to a concurrent encoder (serial mode). Set by play-main-mac.sh (256).",
+    "gives": "Serial mode only; it has no counter of its own.",
+    "not_gives": "—",
+    "risks": "None. Verdict: remove from the profile.",
+    "source": "A/B 11 Dec; play-main-mac.sh"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_SERIAL_NO_BARRIER",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "gpu",
+   "status": "empty",
+   "group": "serial_only",
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_SERIAL_COMPUTE",
+     "not": "0",
+     "why": {
+      "ru": "при SERIAL_COMPUTE=0 мёртв",
+      "pt-BR": "morto com SERIAL_COMPUTE=0",
+      "en-GB": "dead with SERIAL_COMPUTE=0"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Без лишних барьеров в серийном режиме",
+    "what": "В серийном энкодере лишний барьер памяти не отправляется. Ставит forjavi-play.sh.",
+    "gives": "A/B 11.12 (serial): пропущено 533 барьера за кадр, отправлено 11.",
+    "not_gives": "Серийный режим целиком медленнее.",
+    "risks": "Нет. Вердикт: убрать из профиля.",
+    "source": "A/B 11.12"
+   },
+   "pt-BR": {
+    "title": "Sem barreiras extras no modo serial",
+    "what": "Num encoder serial a barreira de memória extra não é enviada. Definido pelo forjavi-play.sh.",
+    "gives": "A/B 11/12 (serial): 533 barreiras por quadro puladas, 11 enviadas.",
+    "not_gives": "O modo serial como um todo é mais lento.",
+    "risks": "Nenhum. Veredito: tirar do perfil.",
+    "source": "A/B 11/12"
+   },
+   "en-GB": {
+    "title": "No extra barriers in serial mode",
+    "what": "In a serial encoder the extra memory barrier is not sent. Set by forjavi-play.sh.",
+    "gives": "A/B 11 Dec (serial): 533 barriers a frame left out, 11 sent.",
+    "not_gives": "Serial mode as a whole is slower.",
+    "risks": "None. Verdict: remove from the profile.",
+    "source": "A/B 11 Dec"
+   }
+  },
+  {
+   "name": "VICTORY_ASYNC_SUBMIT",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "dead",
+   "group": "d3d12_async",
+   "ru": {
+    "title": "D3D12: асинхронная отправка",
+    "what": "D3D12-путь: асинхронная отправка.",
+    "gives": "На Metal ничего.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "легенда 5.4"
+   },
+   "pt-BR": {
+    "title": "D3D12: submit assíncrono",
+    "what": "Caminho D3D12: submit assíncrono.",
+    "gives": "Nada no Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legenda 5.4"
+   },
+   "en-GB": {
+    "title": "D3D12: async submit",
+    "what": "D3D12 path: asynchronous submit.",
+    "gives": "Nothing on Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legend 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_ASYNC_PREWARM",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "dead",
+   "group": "d3d12_async",
+   "ru": {
+    "title": "D3D12: прогрев",
+    "what": "D3D12-путь: прогрев.",
+    "gives": "На Metal ничего.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "легенда 5.4"
+   },
+   "pt-BR": {
+    "title": "D3D12: pré-aquecimento",
+    "what": "Caminho D3D12: pré-aquecimento.",
+    "gives": "Nada no Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legenda 5.4"
+   },
+   "en-GB": {
+    "title": "D3D12: prewarm",
+    "what": "D3D12 path: prewarm.",
+    "gives": "Nothing on Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legend 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_ASYNC_HEAP_SYNC",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "dead",
+   "group": "d3d12_async",
+   "ru": {
+    "title": "D3D12: heap sync заранее",
+    "what": "D3D12-путь: heap sync впереди отправки.",
+    "gives": "На Metal ничего.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "легенда 5.4"
+   },
+   "pt-BR": {
+    "title": "D3D12: heap sync antecipado",
+    "what": "Caminho D3D12: heap sync antes do submit.",
+    "gives": "Nada no Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legenda 5.4"
+   },
+   "en-GB": {
+    "title": "D3D12: heap sync ahead",
+    "what": "D3D12 path: heap sync ahead of submit.",
+    "gives": "Nothing on Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legend 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_ASYNC_SIGNALS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "dead",
+   "group": "d3d12_async",
+   "ru": {
+    "title": "D3D12: асинхронные сигналы",
+    "what": "D3D12-путь: асинхронные сигналы.",
+    "gives": "На Metal ничего.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "легенда 5.4"
+   },
+   "pt-BR": {
+    "title": "D3D12: sinais assíncronos",
+    "what": "Caminho D3D12: sinais assíncronos.",
+    "gives": "Nada no Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legenda 5.4"
+   },
+   "en-GB": {
+    "title": "D3D12: async signals",
+    "what": "D3D12 path: asynchronous signals.",
+    "gives": "Nothing on Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legend 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_ASYNC_SETTLE_ALL",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "script_default": "1",
+   "category": "cpu",
+   "status": "dead",
+   "group": "d3d12_async",
+   "ru": {
+    "title": "D3D12: settle all",
+    "what": "D3D12-путь: settle all.",
+    "gives": "На Metal ничего.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "легенда 5.4"
+   },
+   "pt-BR": {
+    "title": "D3D12: settle all",
+    "what": "Caminho D3D12: settle all.",
+    "gives": "Nada no Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legenda 5.4"
+   },
+   "en-GB": {
+    "title": "D3D12: settle all",
+    "what": "D3D12 path: settle all.",
+    "gives": "Nothing on Metal.",
+    "not_gives": "—",
+    "risks": "—",
+    "source": "legend 5.4"
+   }
+  },
+  {
+   "name": "VICTORY_EXPOSURE_REALTIME",
+   "type": "enum",
+   "default": "",
+   "script_default": "0",
+   "category": "picture",
+   "status": "unproven",
+   "values": [
+    {
+     "value": "0",
+     "label": {
+      "ru": "0 — выкл.",
+      "pt-BR": "0 — desligado",
+      "en-GB": "0 — off"
+     }
+    },
+    {
+     "value": "1",
+     "label": {
+      "ru": "1 — по часам",
+      "pt-BR": "1 — pelo relógio",
+      "en-GB": "1 — by the clock"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Экспозиция по реальному времени",
+    "what": "Адаптация экспозиции (PS_CalculateExposure) по реальному времени кадра. forjavi-play.sh ставит 0, перебивая 1 из play-main-mac.sh.",
+    "gives": "Не измерено.",
+    "not_gives": "—",
+    "risks": "Картинка: скорость привыкания глаза при низком fps.",
+    "source": "легенда 5.2"
+   },
+   "pt-BR": {
+    "title": "Exposição em tempo real",
+    "what": "Adaptação de exposição (PS_CalculateExposure) pelo tempo real do quadro. O forjavi-play.sh define 0, por cima do 1 do play-main-mac.sh.",
+    "gives": "Não medido.",
+    "not_gives": "—",
+    "risks": "Imagem: a velocidade de adaptação do olho com fps baixo.",
+    "source": "legenda 5.2"
+   },
+   "en-GB": {
+    "title": "Real-time exposure",
+    "what": "Exposure adaptation (PS_CalculateExposure) by the real frame time. forjavi-play.sh sets 0, over play-main-mac.sh's 1.",
+    "gives": "Not measured.",
+    "not_gives": "—",
+    "risks": "Picture: how fast the eye adapts at low fps.",
+    "source": "legend 5.2"
+   }
+  },
+  {
+   "name": "VICTORY_AUTO_DRIVE",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "1",
+   "category": "input",
+   "status": "proven",
+   "ru": {
+    "title": "Автовождение с мыши",
+    "what": "Режим вождения с мыши: включается сам после 0,8 с вибрации курка без стрельбы. 0 — выключено.",
+    "gives": "В базе 0 (легенда: НУЖЕН, ввод).",
+    "not_gives": "На GPU не влияет.",
+    "risks": "—",
+    "source": "gameinput.rs; легенда 5.1"
+   },
+   "pt-BR": {
+    "title": "Direção automática pelo mouse",
+    "what": "Modo de direção pelo mouse: liga sozinho após 0,8 s de vibração do gatilho sem atirar. 0 — desligado.",
+    "gives": "0 na base (legenda: NECESSÁRIO, entrada).",
+    "not_gives": "Não afeta a GPU.",
+    "risks": "—",
+    "source": "gameinput.rs; legenda 5.1"
+   },
+   "en-GB": {
+    "title": "Auto drive from the mouse",
+    "what": "Mouse driving mode: switches itself on after 0.8 s of trigger rumble without firing. 0 — off.",
+    "gives": "0 in the base (legend: NEEDED, input).",
+    "not_gives": "No effect on the GPU.",
+    "risks": "—",
+    "source": "gameinput.rs; legend 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_CPU_TIMES",
+   "type": "bool",
+   "on": "1",
+   "off": null,
+   "default": "0",
+   "category": "diag",
+   "status": "diag",
+   "ru": {
+    "title": "Строка CPU моста",
+    "what": "Строка «cpu in calls» каждые 5 с.",
+    "gives": "Счётчики CPU моста (барьеры, submit, резидентность) для разбора.",
+    "not_gives": "—",
+    "risks": "Включается любым значением, и =0 тоже: выключить можно только не задавая.",
+    "source": "легенда 5.1"
+   },
+   "pt-BR": {
+    "title": "Linha de CPU da ponte",
+    "what": "Uma linha «cpu in calls» a cada 5 s.",
+    "gives": "Contadores de CPU da ponte (barreiras, submit, residência) para análise.",
+    "not_gives": "—",
+    "risks": "Qualquer valor liga, =0 também: só desliga sem definir.",
+    "source": "legenda 5.1"
+   },
+   "en-GB": {
+    "title": "Bridge CPU line",
+    "what": "A «cpu in calls» line every 5 s.",
+    "gives": "The bridge's CPU counters (barriers, submit, residency) for analysis.",
+    "not_gives": "—",
+    "risks": "Any value turns it on, =0 too: it can only be turned off by not setting it.",
+    "source": "legend 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_GPU_TIMES",
+   "type": "bool",
+   "on": "1",
+   "off": null,
+   "default": "0",
+   "category": "diag",
+   "status": "diag",
+   "ru": {
+    "title": "Счётчики GPU",
+    "what": "Счётчики GPU на каждый command buffer (compute, render, проходы).",
+    "gives": "comp_ms / rend_ms для compare.py.",
+    "not_gives": "—",
+    "risks": "Лишний blit и буфер при mesh-отрисовке. Включается любым значением.",
+    "source": "легенда 5.1"
+   },
+   "pt-BR": {
+    "title": "Contadores de GPU",
+    "what": "Contadores de GPU para cada command buffer (compute, render, passes).",
+    "gives": "comp_ms / rend_ms para o compare.py.",
+    "not_gives": "—",
+    "risks": "Um blit e um buffer extras nos draws mesh. Qualquer valor liga.",
+    "source": "legenda 5.1"
+   },
+   "en-GB": {
+    "title": "GPU counters",
+    "what": "GPU counters for every command buffer (compute, render, passes).",
+    "gives": "comp_ms / rend_ms for compare.py.",
+    "not_gives": "—",
+    "risks": "An extra blit and buffer on mesh draws. Any value turns it on.",
+    "source": "legend 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_QUEUE_STATS",
+   "type": "bool",
+   "on": "1",
+   "off": null,
+   "default": "0",
+   "category": "diag",
+   "status": "diag",
+   "ru": {
+    "title": "Статистика очередей",
+    "what": "Строка «metal queue stats» каждые 5 с (draws, dispatches, проходы).",
+    "gives": "Нагрузка сцены для поправки в compare.py.",
+    "not_gives": "—",
+    "risks": "Дёшево.",
+    "source": "легенда 5.1"
+   },
+   "pt-BR": {
+    "title": "Estatísticas das filas",
+    "what": "Uma linha «metal queue stats» a cada 5 s (draws, dispatches, passes).",
+    "gives": "Carga da cena para a correção do compare.py.",
+    "not_gives": "—",
+    "risks": "Barato.",
+    "source": "legenda 5.1"
+   },
+   "en-GB": {
+    "title": "Queue statistics",
+    "what": "A «metal queue stats» line every 5 s (draws, dispatches, passes).",
+    "gives": "Scene load for compare.py's correction.",
+    "not_gives": "—",
+    "risks": "Cheap.",
+    "source": "legend 5.1"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_MEMLOG",
+   "type": "bool",
+   "on": "1",
+   "off": null,
+   "default": "0",
+   "script_default": "1",
+   "category": "diag",
+   "status": "diag",
+   "ru": {
+    "title": "Лог памяти",
+    "what": "Память устройства в лог каждые 5 с. Ставит play-main-mac.sh на Mac с 32 ГБ и меньше.",
+    "gives": "Пиковая память и память при сбое.",
+    "not_gives": "—",
+    "risks": "Нет.",
+    "source": "play-main-mac.sh"
+   },
+   "pt-BR": {
+    "title": "Log de memória",
+    "what": "Memória do dispositivo no log a cada 5 s. Definido pelo play-main-mac.sh em Macs com 32 GB ou menos.",
+    "gives": "Memória de pico e memória na falha.",
+    "not_gives": "—",
+    "risks": "Nenhum.",
+    "source": "play-main-mac.sh"
+   },
+   "en-GB": {
+    "title": "Memory log",
+    "what": "Device memory to the log every 5 s. Set by play-main-mac.sh on Macs with 32 GB or less.",
+    "gives": "Peak memory and memory at a failure.",
+    "not_gives": "—",
+    "risks": "None.",
+    "source": "play-main-mac.sh"
+   }
+  }
+ ],
+ "rules": [
+  {
+   "when": [
+    {
+     "flag": "VICTORY_METAL_SERIAL_COMPUTE",
+     "is": "0"
+    },
+    {
+     "any_active": [
+      "VICTORY_METAL_CONCURRENT_PIPES",
+      "VICTORY_METAL_CONCURRENT_RUN",
+      "VICTORY_METAL_SERIAL_NO_BARRIER"
+     ]
+    }
+   ],
+   "message": {
+    "ru": "SERIAL_COMPUTE=0 глушит CONCURRENT_PIPES, CONCURRENT_RUN и SERIAL_NO_BARRIER: они ничего не делают (мост пишет WARNING). Их ставят forjavi-play.sh и play-main-mac.sh.",
+    "pt-BR": "SERIAL_COMPUTE=0 anula CONCURRENT_PIPES, CONCURRENT_RUN e SERIAL_NO_BARRIER: não fazem nada (a ponte escreve WARNING). O forjavi-play.sh e o play-main-mac.sh os definem.",
+    "en-GB": "SERIAL_COMPUTE=0 silences CONCURRENT_PIPES, CONCURRENT_RUN and SERIAL_NO_BARRIER: they do nothing (the bridge writes a WARNING). forjavi-play.sh and play-main-mac.sh set them."
+   }
+  },
+  {
+   "when": [
+    {
+     "flag": "VICTORY_MERGE_DRAWS",
+     "is": "1"
+    },
+    {
+     "flag": "VICTORY_METAL_MESH_PULL",
+     "is": "1"
+    }
+   ],
+   "message": {
+    "ru": "MERGE_DRAWS при MESH_PULL=1: выигрыша нет (A/B 11.12, шум), а ~2 050 лишних пайплайнов.",
+    "pt-BR": "MERGE_DRAWS com MESH_PULL=1: sem ganho (A/B 11/12, ruído) e ~2.050 pipelines a mais.",
+    "en-GB": "MERGE_DRAWS with MESH_PULL=1: no gain (A/B 11 Dec, noise) and ~2,050 extra pipelines."
+   }
+  },
+  {
+   "when": [
+    {
+     "flag": "VICTORY_METAL_SERIAL_COMPUTE",
+     "not": "0"
+    }
+   ],
+   "message": {
+    "ru": "Серийный режим compute: A/B 11.12 — кадр +14,4 мс, gpu_ms +19,5 мс; в забеге было 2 × code 3.",
+    "pt-BR": "Modo serial de compute: A/B 11/12 — quadro +14,4 ms, gpu_ms +19,5 ms; a execução teve 2 × code 3.",
+    "en-GB": "Serial compute mode: A/B 11 Dec — frame +14.4 ms, gpu_ms +19.5 ms; the run had 2 × code 3."
+   }
+  },
+  {
+   "when": [
+    {
+     "flag": "VICTORY_METAL_DIRECT_READ",
+     "is": "1"
+    },
+    {
+     "flag": "VICTORY_METAL_BG_REFRESH",
+     "is": "1"
+    }
+   ],
+   "level": "info",
+   "message": {
+    "ru": "DIRECT_READ + BG_REFRESH: освобождение памяти игрой ждёт, пока читатели выйдут (легенда 5.3 п.9).",
+    "pt-BR": "DIRECT_READ + BG_REFRESH: a liberação de memória pelo jogo espera os leitores saírem (legenda 5.3.9).",
+    "en-GB": "DIRECT_READ + BG_REFRESH: the game freeing memory waits for readers to leave (legend 5.3.9)."
+   }
+  }
+ ],
+ "presets": [
+  {
+   "id": "recommended",
+   "title": {
+    "ru": "Рекомендованный",
+    "pt-BR": "Recomendado",
+    "en-GB": "Recommended"
+   },
+   "description": {
+    "ru": "Утверждённая база ab_results.md: base_plus6 без MERGE_DRAWS. Без диагностики (A/B мерились с CPU_TIMES, GPU_TIMES, QUEUE_STATS).",
+    "pt-BR": "A base aprovada do ab_results.md: base_plus6 sem MERGE_DRAWS. Sem diagnóstico (os A/B foram medidos com CPU_TIMES, GPU_TIMES, QUEUE_STATS).",
+    "en-GB": "The approved base of ab_results.md: base_plus6 without MERGE_DRAWS. No diagnostics (the A/B runs were measured with CPU_TIMES, GPU_TIMES, QUEUE_STATS)."
+   },
+   "provisional": true,
+   "graphics": {
+    "VICTORY_OUTPUT": "1920x1080",
+    "VICTORY_UI_SIZE": "1920x1080",
+    "VICTORY_METAL_TEX_MIP_DROP": "1"
+   },
+   "values": {
+    "VICTORY_AUTO_DRIVE": "0",
+    "VICTORY_PIPELINE_WAIT_MS": "5",
+    "VICTORY_METAL_MSC_FLAGS": "0x487",
+    "VICTORY_METAL_SERIAL_COMPUTE": "0",
+    "VICTORY_METAL_MESH_PULL": "1",
+    "VICTORY_METAL_MESH_PULL_AHEAD": "1",
+    "VICTORY_F16_HOST": "1",
+    "VICTORY_LEGACY_MUL": "plain",
+    "VICTORY_HOST_DAZ": "1",
+    "VICTORY_HALVES_GROUP_SKIP": "1",
+    "VICTORY_METAL_CLAMP_NO_SPLIT": "1",
+    "VICTORY_METAL_RR_FRAG_WAIT": "3",
+    "VICTORY_METAL_HOLD_RELEASE": "1",
+    "VICTORY_METAL_STREAM_FAST": "1",
+    "VICTORY_METAL_TAKE_DIRTY_BATCH": "1",
+    "VICTORY_METAL_DIRECT_READ": "1",
+    "VICTORY_METAL_VIEWED_FAST": "1",
+    "VICTORY_METAL_DETILE_FAST": "1",
+    "VICTORY_METAL_BG_REFRESH": "1",
+    "VICTORY_FAST_MINMAX": "1",
+    "VICTORY_HALVES_FAST_FIRST": "1",
+    "VICTORY_MSC_STAGE_FLAGS": "1",
+    "VICTORY_METAL_MERGE_PASSES": "1",
+    "VICTORY_METAL_RT_LAZY_USAGE": "1"
+   }
+  },
+  {
+   "id": "stable",
+   "title": {
+    "ru": "Стабильный",
+    "pt-BR": "Estável",
+    "en-GB": "Stable"
+   },
+   "description": {
+    "ru": "Пока равен рекомендованному. Отличия (снятие подозреваемых по code 3) заполним после серии A/B.",
+    "pt-BR": "Por enquanto igual ao recomendado. As diferenças (tirar os suspeitos de code 3) virão depois da série A/B.",
+    "en-GB": "Equal to the recommended one for now. The differences (dropping the code 3 suspects) come after the A/B series."
+   },
+   "provisional": true,
+   "base": "recommended",
+   "values": {}
+  },
+  {
+   "id": "diagnostic",
+   "title": {
+    "ru": "Диагностика",
+    "pt-BR": "Diagnóstico",
+    "en-GB": "Diagnostics"
+   },
+   "description": {
+    "ru": "Рекомендованный + CPU_TIMES, GPU_TIMES, QUEUE_STATS: так снимались забеги A/B, их читает compare.py.",
+    "pt-BR": "Recomendado + CPU_TIMES, GPU_TIMES, QUEUE_STATS: assim foram feitas as execuções A/B, o compare.py as lê.",
+    "en-GB": "Recommended + CPU_TIMES, GPU_TIMES, QUEUE_STATS: the A/B runs were made like this, compare.py reads them."
+   },
+   "provisional": true,
+   "base": "recommended",
+   "values": {
+    "VICTORY_METAL_CPU_TIMES": "1",
+    "VICTORY_METAL_GPU_TIMES": "1",
+    "VICTORY_METAL_QUEUE_STATS": "1"
+   }
+  },
+  {
+   "id": "custom",
+   "title": {
+    "ru": "Пользовательский",
+    "pt-BR": "Personalizado",
+    "en-GB": "Custom"
+   },
+   "description": {
+    "ru": "Свои значения: любая правка флага переводит сюда.",
+    "pt-BR": "Valores próprios: qualquer mudança de flag vem para cá.",
+    "en-GB": "Your own values: any change to a flag lands here."
+   },
+   "provisional": false,
+   "values": {}
+  }
+ ]
 }

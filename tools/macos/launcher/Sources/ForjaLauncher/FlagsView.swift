@@ -1,3 +1,4 @@
+import ForjaCore
 import SwiftUI
 
 struct FlagsView: View {
@@ -21,23 +22,25 @@ struct FlagsView: View {
             }
         }
         .padding(14)
-        .frame(minWidth: 820, minHeight: 600)
+        .frame(minWidth: 900, minHeight: 600)
+        .environment(\.locale, model.lang.locale)
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let t = model.t
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Picker("Пресет", selection: Binding(get: { model.currentPreset }, set: { model.apply(preset: $0) })) {
-                    ForEach(model.catalog?.presets ?? [], id: \.id) { Text($0.title).tag($0.id) }
+                Picker(t("flags.preset"), selection: Binding(get: { model.currentPreset }, set: { model.apply(preset: $0) })) {
+                    ForEach(model.catalog?.presets ?? [], id: \.id) { Text($0.title(model.lang)).tag($0.id) }
                 }
-                .frame(width: 280)
-                TextField("Поиск", text: $search).textFieldStyle(.roundedBorder).frame(width: 200)
-                Toggle("Показать «мёртв на Metal» и «пустой»", isOn: $model.settings.showHidden)
+                .frame(width: 300)
+                TextField(t("flags.search"), text: $search).textFieldStyle(.roundedBorder).frame(width: 200)
+                Toggle(t("flags.show_hidden"), isOn: $model.settings.showHidden)
                 Spacer()
             }
-            Label(model.catalog?.provisionalNote ?? "Пресеты и каталог предварительные до конца A/B.", systemImage: "exclamationmark.triangle")
+            Label(model.catalog?.provisionalNote(model.lang) ?? t("preset.provisional"), systemImage: "exclamationmark.triangle")
                 .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-            Text("Флаг без значения лаунчера не передаётся: работает значение скрипта (серый текст) или программы. Каталог: \(model.catalogURL?.path ?? "—")")
+            Text(t("flags.unset_note", model.catalogURL?.path ?? "—"))
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
     }
@@ -61,7 +64,10 @@ struct FlagsView: View {
         return catalog.flags.filter { f in
             guard f.category == category else { return false }
             if !model.settings.showHidden, catalog.status(f.status)?.hidden == true, model.settings.flags[f.name] == nil { return false }
-            if !search.isEmpty, !f.name.localizedCaseInsensitiveContains(search), !f.what.localizedCaseInsensitiveContains(search) { return false }
+            if !search.isEmpty {
+                let text = f.text(model.lang)
+                if ![f.name, text.title, text.what].contains(where: { $0.localizedCaseInsensitiveContains(search) }) { return false }
+            }
             return true
         }
     }
@@ -69,8 +75,8 @@ struct FlagsView: View {
     @ViewBuilder
     private func categorySection(_ cat: Catalog.Category, _ flags: [Catalog.Flag]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(cat.title).font(.headline)
-            // Loose switches first, then each group in its own box, in catalog order.
+            Text(cat.title(model.lang)).font(.headline)
+            // Loose switches first, then each group in its own box, in catalogue order.
             let loose = flags.filter { $0.group == nil }
             ForEach(loose) { FlagRow(model: model, flag: $0) }
             let groupIDs = flags.compactMap(\.group).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
@@ -83,22 +89,23 @@ struct FlagsView: View {
     }
 
     private func groupBox(_ g: Catalog.Group, _ flags: [Catalog.Flag]) -> some View {
+        let t = model.t
         let dimmed = g.masterOn != nil && model.programValue(g.master ?? "") == "0"
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
-                Text(g.title).font(.subheadline.bold())
+                Text(g.title(model.lang)).font(.subheadline.bold())
                 if let master = g.master, g.masterOn == nil, let mf = model.catalog?.flag(master) {
-                    Toggle("вся группа", isOn: Binding(get: { model.isActive(mf.name) },
-                                                       set: { model.toggle(group: g, on: $0) }))
+                    Toggle(t("flags.group.all"), isOn: Binding(get: { model.isActive(mf.name) },
+                                                                set: { model.toggle(group: g, on: $0) }))
                         .toggleStyle(.switch).controlSize(.mini)
-                        .help("Включает и выключает вместе все флаги группы (кроме пустых и мёртвых)")
+                        .help(t("flags.group.all.help"))
                 }
                 if dimmed {
-                    Text("не действуют: SERIAL_COMPUTE=0").font(.caption.bold()).foregroundStyle(.red)
+                    Text(t("flags.group.dead")).font(.caption.bold()).foregroundStyle(.red)
                 }
             }
-            Text(g.note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(g.note(model.lang)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ForEach(flags) { FlagRow(model: model, flag: $0).padding(.leading, 12) }
                 .opacity(dimmed ? 0.5 : 1)
         }
@@ -114,23 +121,26 @@ struct FlagRow: View {
     @State private var info = false
 
     var body: some View {
+        let t = model.t
         HStack(alignment: .center, spacing: 8) {
             Button { info.toggle() } label: { Image(systemName: "info.circle") }
                 .buttonStyle(.borderless)
                 .popover(isPresented: $info, arrowEdge: .leading) { FlagInfo(flag: flag, model: model) }
-            Text(flag.shortName)
-                .font(.system(.callout, design: .monospaced))
-                .frame(width: 250, alignment: .leading)
-                .help(flag.name)
-            StatusBadge(status: flag.status, title: model.catalog?.status(flag.status)?.title ?? flag.status)
-                .frame(width: 110, alignment: .leading)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(flag.text(model.lang).title).font(.callout).lineLimit(1)
+                Text(flag.shortName).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(width: 270, alignment: .leading)
+            .help(flag.name)
+            StatusBadge(status: flag.status, title: model.catalog?.status(flag.status)?.title(model.lang) ?? flag.status)
+                .frame(width: 120, alignment: .leading)
             control.frame(width: 250, alignment: .leading)
-            origin
+            origin(t)
             Spacer(minLength: 0)
             if model.settings.flags[flag.name] != nil {
-                Button("сброс") { model.set(flag.name, nil) }
+                Button(t("flags.reset")) { model.set(flag.name, nil) }
                     .buttonStyle(.borderless).font(.caption)
-                    .help("Не передавать: остаётся значение скрипта или программы")
+                    .help(t("flags.reset.help"))
             }
         }
     }
@@ -143,7 +153,7 @@ struct FlagRow: View {
                 .disabled(flag.offIsNull && model.scriptValue(flag) != nil && model.settings.flags[flag.name] == nil)
         case "enum":
             Picker("", selection: Binding(get: { model.programValue(flag.name) }, set: { model.set(flag.name, $0) })) {
-                ForEach(flag.values ?? [], id: \.value) { Text($0.label).tag($0.value) }
+                ForEach(flag.values ?? [], id: \.value) { Text($0.label(model.lang)).tag($0.value) }
                 if !(flag.values ?? []).contains(where: { $0.value == model.programValue(flag.name) }) {
                     Text(model.programValue(flag.name)).tag(model.programValue(flag.name))
                 }
@@ -158,15 +168,16 @@ struct FlagRow: View {
         }
     }
 
-    @ViewBuilder private var origin: some View {
+    @ViewBuilder private func origin(_ t: Loc) -> some View {
         if let v = model.settings.flags[flag.name] {
             Text("=\(v.isEmpty ? "''" : v)").font(.caption.monospaced()).foregroundStyle(.blue).lineLimit(1)
         } else if let s = model.scriptValue(flag) {
-            Text("скрипт: \(s)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(t("flags.origin.script", s)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         } else if let parent = flag.inherits, model.isActive(parent) {
-            Text("от \(model.catalog?.flag(parent)?.shortName ?? parent)").font(.caption).foregroundStyle(.secondary)
+            Text(t("flags.origin.parent", model.catalog?.flag(parent)?.shortName ?? parent)).font(.caption).foregroundStyle(.secondary)
         } else {
-            Text(flag.defaultValue.isEmpty ? "не задан" : "умолч. \(flag.defaultValue)").font(.caption).foregroundStyle(.tertiary)
+            Text(flag.defaultValue.isEmpty ? t("flags.origin.unset") : t("flags.origin.default", flag.defaultValue))
+                .font(.caption).foregroundStyle(.tertiary)
         }
     }
 }
@@ -201,32 +212,42 @@ struct FlagInfo: View {
     var model: LauncherModel
 
     var body: some View {
+        let t = model.t
+        let text = flag.text(model.lang)
         VStack(alignment: .leading, spacing: 8) {
-            Text(flag.name).font(.system(.headline, design: .monospaced)).textSelection(.enabled)
+            Text(text.title).font(.headline)
+            Text(flag.name).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             HStack(spacing: 8) {
-                StatusBadge(status: flag.status, title: model.catalog?.status(flag.status)?.title ?? flag.status)
-                Text(typeLine).font(.caption).foregroundStyle(.secondary)
+                StatusBadge(status: flag.status, title: model.catalog?.status(flag.status)?.title(model.lang) ?? flag.status)
+                Text(typeLine(t)).font(.caption).foregroundStyle(.secondary)
             }
-            section("Что делает", flag.what)
-            section("Что даёт", flag.gives)
-            section("Что не даёт", flag.notGives)
-            section("Риски", flag.risks)
+            section(t("info.what"), text.what)
+            section(t("info.gives"), text.gives)
+            section(t("info.not_gives"), text.notGives)
+            section(t("info.risks"), text.risks)
             if !flag.requires.isEmpty {
-                section("Зависит от", flag.requires.map { r in
-                    let need = r.isValue.map { "=\($0)" } ?? r.notValue.map { " не \($0)" } ?? ""
-                    return "\(r.flag)\(need)" + (r.whenValue.map { " (при значении \($0))" } ?? "") + ": \(r.why)"
+                section(t("info.requires"), flag.requires.map { r in
+                    let need = r.isValue.map { "=\($0)" } ?? r.notValue.map { " ≠ \($0)" } ?? ""
+                    let when = r.whenValue.map { " " + t("info.requires.when", $0) } ?? ""
+                    return "\(r.flag)\(need)\(when): \(r.why(model.lang))"
                 }.joined(separator: "\n"))
             }
-            section("Источник", flag.source)
+            section(t("info.source"), text.source)
         }
         .padding(14)
-        .frame(width: 440)
+        .frame(width: 460)
+        .environment(\.locale, model.lang.locale)
     }
 
-    private var typeLine: String {
-        var s = ["тип \(flag.type)", "умолчание программы: \(flag.defaultValue.isEmpty ? "не задан" : flag.defaultValue)"]
-        if let sd = flag.scriptDefault { s.append("скрипты: \(sd)" + (flag.scriptProfiles.map { " (\($0.joined(separator: ", ")))" } ?? "")) }
-        if let lo = flag.min, let hi = flag.max { s.append("\(lo.formatted())…\(hi.formatted())") }
+    private func typeLine(_ t: Loc) -> String {
+        var s = [t("info.type", flag.type),
+                 t("info.program_default", flag.defaultValue.isEmpty ? t("flags.origin.unset") : flag.defaultValue)]
+        if let sd = flag.scriptDefault {
+            s.append(t("info.script_default", sd) + (flag.scriptProfiles.map { " (\($0.joined(separator: ", ")))" } ?? ""))
+        }
+        if let lo = flag.min, let hi = flag.max {
+            s.append("\(t.number(lo, fraction: 0))…\(t.number(hi, fraction: 0))")
+        }
         return s.joined(separator: " · ")
     }
 

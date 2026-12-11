@@ -1,3 +1,4 @@
+import ForjaCore
 import SwiftUI
 
 struct MainView: View {
@@ -5,42 +6,47 @@ struct MainView: View {
     var openFlags: () -> Void
 
     var body: some View {
+        let t = model.t
         VStack(alignment: .leading, spacing: 12) {
-            MacHeader(mac: model.mac)
+            MacHeader(mac: model.mac, t: t)
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 12) {
-                    consoleBox
-                    graphicsBox
+                    consoleBox(t)
+                    graphicsBox(t)
+                    TimeStepBox(model: model)
                 }
-                .frame(width: 430)
+                .frame(width: 450)
                 VStack(alignment: .leading, spacing: 12) {
-                    pathsBox
-                    presetBox
+                    pathsBox(t)
+                    presetBox(t)
                 }
             }
-            runBox
+            runBox(t)
         }
         .padding(16)
-        .frame(minWidth: 980)
+        .frame(minWidth: 1000)
+        .environment(\.locale, model.lang.locale)
     }
 
     // MARK: Console
 
-    private var consoleBox: some View {
-        GroupBox("Профиль консоли") {
+    private func consoleBox(_ t: Loc) -> some View {
+        GroupBox(t("console.title")) {
             VStack(alignment: .leading, spacing: 6) {
                 Picker("", selection: $model.settings.console) {
                     Text("Xbox Series S").tag("series-s")
-                    Text("Xbox Series X").tag("series-x").selectionDisabled()
+                    Text("Xbox Series X").tag("series-x")
                 }
                 .pickerStyle(.radioGroup)
+                .horizontalRadioGroupLayout()
                 .labelsHidden()
-                Text("Series X недоступна: victory.exe её поддерживает (`--console series-x`, его умолчание: 10 + 3,5 ГиБ памяти, 52 CU), но forjavi-play.sh всегда передаёт `--console series-s` (строка 80). Нужна правка скрипта.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Picker("Профиль forjavi-play", selection: $model.settings.profile) {
+                Text(t(model.settings.console == "series-x" ? "console.note.x" : "console.note.s"))
+                    .font(.caption).foregroundStyle(model.settings.console == "series-x" ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Picker(t("console.profile"), selection: $model.settings.profile) {
                     ForEach(LauncherModel.profiles, id: \.self) { Text($0).tag($0) }
                 }
-                .help("Первый аргумент tools/macos/forjavi-play.sh: свои значения по умолчанию у recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad.")
+                .help(t("console.profile.help"))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -48,52 +54,52 @@ struct MainView: View {
 
     // MARK: Graphics
 
-    private var graphicsBox: some View {
-        GroupBox("Графика") {
+    private func graphicsBox(_ t: Loc) -> some View {
+        GroupBox(t("graphics.title")) {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                 GridRow {
-                    Text("Выход (окно)")
+                    Text(t("graphics.output"))
                     Picker("", selection: $model.settings.output) {
-                        Text("скрипта (\(model.settings.profile == "ultra-calidad" ? "1920x1080" : "1280x720"))").tag("")
+                        Text(t("graphics.output.script", model.settings.profile == "ultra-calidad" ? "1920x1080" : "1280x720")).tag("")
                         ForEach(LauncherModel.modes, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .help("VICTORY_OUTPUT: только режимы игры (resolution.rs MODES).")
+                    .help(t("graphics.output.help"))
                 }
                 GridRow {
-                    Text("Интерфейс")
+                    Text(t("graphics.ui"))
                     Picker("", selection: $model.settings.uiSize) {
-                        Text("не задан (вёрстка под 3840x2160)").tag("")
+                        Text(t("graphics.ui.unset")).tag("")
                         ForEach(LauncherModel.modes, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .help("VICTORY_UI_SIZE: размер, под который игра верстает HUD и субтитры. Обычно равен выходу.")
+                    .help(t("graphics.ui.help"))
                 }
                 GridRow {
-                    Text("Рендер")
+                    Text(t("graphics.render"))
                     Picker("", selection: $model.settings.renderSize) {
-                        Text("игры (2/3 выхода)").tag("")
+                        Text(t("graphics.render.title_default")).tag("")
                         ForEach(model.renderOptions, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .help("VICTORY_RENDER_SIZE: форма выхода, 0,5–2,0 от него, не больше 3840x2160.")
+                    .help(t("graphics.render.help"))
                 }
                 GridRow {
                     Color.clear.frame(width: 1, height: 1)
-                    Text("⚠︎ Экспериментально: в забегах на M1 Max не измерялся. Проверять строку «render scale» в логе.")
+                    Text(t("graphics.render.experimental"))
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 GridRow {
-                    Text("Текстуры")
+                    Text(t("graphics.textures"))
                     Picker("", selection: $model.settings.mipDrop) {
-                        Text("скрипта (2)").tag("")
-                        Text("Полные (0)").tag("0")
-                        Text("Высокие (1) — без 1 детального мипа").tag("1")
-                        Text("Средние (2) — без 2 детальных").tag("2")
-                        Text("Низкие (3) — без 3 детальных").tag("3")
+                        Text(t("graphics.textures.script")).tag("")
+                        Text(t("graphics.textures.0")).tag("0")
+                        Text(t("graphics.textures.1")).tag("1")
+                        Text(t("graphics.textures.2")).tag("2")
+                        Text(t("graphics.textures.3")).tag("3")
                     }
                     .labelsHidden()
-                    .help("VICTORY_METAL_TEX_MIP_DROP (0–3): у больших (от 1024) 2D-текстур отбрасываются n самых детальных уровней; каждый уровень — ¾ памяти текстуры. Забеги A/B — на 1.")
+                    .help(t("graphics.textures.help"))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -102,60 +108,64 @@ struct MainView: View {
 
     // MARK: Paths
 
-    private var pathsBox: some View {
-        GroupBox("Пути") {
+    private func pathsBox(_ t: Loc) -> some View {
+        GroupBox(t("paths.title")) {
             VStack(alignment: .leading, spacing: 8) {
-                PathRow(title: "exe игры *", path: $model.settings.exePath, wine: model.exeWine,
-                        placeholder: "Путь к exe игры — обязательно") {
+                PathRow(t: t, title: t("paths.exe"), path: $model.settings.exePath, wine: model.exeWine,
+                        placeholder: t("paths.exe.placeholder")) {
                     model.choose(file: true, start: model.settings.exePath, types: ["exe"])
                 }
-                PathRow(title: "Данные", path: $model.settings.dataDir,
+                PathRow(t: t, title: t("paths.data"), path: $model.settings.dataDir,
                         wine: model.settings.dataDir.isEmpty ? "" : Wine.path(model.settings.dataDir, prefix: model.prefix),
-                        placeholder: "по умолчанию: %LOCALAPPDATA%\\victory\\data в префиксе") {
+                        placeholder: t("paths.data.placeholder")) {
                     model.choose(file: false, start: model.settings.dataDir)
                 }
-                Text(dataNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                PathRow(title: "Кэши", path: $model.settings.cacheDir,
+                Text(dataNote(t)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                PathRow(t: t, title: t("paths.cache"), path: $model.settings.cacheDir,
                         wine: model.settings.cacheDir.isEmpty ? "" : Wine.path(model.settings.cacheDir, prefix: model.prefix),
-                        placeholder: "по умолчанию: %LOCALAPPDATA%\\victory\\cache в префиксе") {
+                        placeholder: t("paths.cache.placeholder")) {
                     model.choose(file: false, start: model.settings.cacheDir)
                 }
-                Text("VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. Своя папка — первый забег холодный.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(t("paths.cache.note")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private var dataNote: String {
+    private func dataNote(_ t: Loc) -> String {
         let base = model.settings.dataDir.isEmpty ? (model.defaultLocalAppData as NSString).appendingPathComponent("data") : model.settings.dataDir
         let saves = (base as NSString).appendingPathComponent("<title id>/saves")
-        let n = (try? FileManager.default.contentsOfDirectory(atPath: saves))?.filter { !$0.hasPrefix(".") }.count
-        let found = n.map { "сохранений в <title id>/saves: \($0)" } ?? "папки <title id>/saves пока нет"
-        return "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; \(found)."
+        if let n = (try? FileManager.default.contentsOfDirectory(atPath: saves))?.filter({ !$0.hasPrefix(".") }).count {
+            return t("paths.data.saves", n)
+        }
+        return t("paths.data.no_saves")
     }
 
     // MARK: Preset
 
-    private var presetBox: some View {
-        GroupBox("Пресет флагов") {
+    private func presetBox(_ t: Loc) -> some View {
+        GroupBox(t("preset.title")) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Picker("", selection: Binding(get: { model.currentPreset }, set: { model.apply(preset: $0) })) {
-                        ForEach(model.catalog?.presets ?? [], id: \.id) { Text($0.title).tag($0.id) }
+                        ForEach(model.catalog?.presets ?? [], id: \.id) { Text($0.title(model.lang)).tag($0.id) }
                     }
                     .labelsHidden()
                     .frame(width: 220)
-                    Button("Extra flags…", action: openFlags)
+                    Button(t("preset.extra_flags"), action: openFlags)
                     Spacer()
-                    Text("\(model.settings.flags.count) флагов задано").font(.caption).foregroundStyle(.secondary)
+                    Text(t("preset.count", model.settings.flags.count)).font(.caption).foregroundStyle(.secondary)
                 }
                 if let p = model.catalog?.preset(model.currentPreset) {
-                    Text(p.description).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    Text(p.description(model.lang)).font(.caption).fixedSize(horizontal: false, vertical: true)
                 }
-                Label("Пресеты предварительные: серия A/B ещё идёт.", systemImage: "exclamationmark.triangle")
+                Label(t("preset.provisional"), systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
                 ForEach(model.warnings.filter { !$0.info }.prefix(3)) { w in
                     Label(w.message, systemImage: "exclamationmark.octagon").font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(model.warnings.filter { $0.info && $0.message == t("warning.series_x") }) { w in
+                    Label(w.message, systemImage: "info.circle").font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let err = model.catalogError { Text(err).font(.caption).foregroundStyle(.red) }
@@ -166,8 +176,8 @@ struct MainView: View {
 
     // MARK: Run
 
-    private var runBox: some View {
-        GroupBox("Запуск") {
+    private func runBox(_ t: Loc) -> some View {
+        GroupBox(t("run.title")) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 16) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -175,7 +185,7 @@ struct MainView: View {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Image(systemName: c.ok ? "checkmark.circle.fill" : (c.warning ? "exclamationmark.triangle.fill" : "xmark.circle.fill"))
                                     .foregroundStyle(c.ok ? .green : (c.warning ? .orange : .red))
-                                Text(c.name).frame(width: 170, alignment: .leading)
+                                Text(c.name).frame(width: 190, alignment: .leading)
                                 Text(c.detail).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             }
                             .font(.callout)
@@ -184,18 +194,18 @@ struct MainView: View {
                     Spacer()
                     VStack(alignment: .trailing, spacing: 6) {
                         HStack {
-                            Button(model.running ? "Идёт…" : "Играть") { model.play() }
+                            Button(model.running ? t("run.running") : t("run.play")) { model.play() }
                                 .keyboardShortcut(.defaultAction)
                                 .disabled(!model.canPlay)
-                            Button("Остановить") { model.stop() }.disabled(!model.running)
+                            Button(t("run.stop")) { model.stop() }.disabled(!model.running)
                         }
                         HStack {
-                            Button("Открыть папку логов") { model.openLogs() }
-                            Button("Скопировать команду") { model.copyCommand() }
+                            Button(t("run.open_logs")) { model.openLogs() }
+                            Button(t("run.copy_command")) { model.copyCommand() }
                         }
                         if let reason = model.blockers.first, !model.running {
-                            Text("Нельзя: \(reason.name) — \(reason.detail)").font(.caption).foregroundStyle(.red)
-                                .frame(maxWidth: 320, alignment: .trailing).multilineTextAlignment(.trailing)
+                            Text(t("run.blocked", reason.name, reason.detail)).font(.caption).foregroundStyle(.red)
+                                .frame(maxWidth: 340, alignment: .trailing).multilineTextAlignment(.trailing)
                         }
                         if let e = model.lastExit { Text(e).font(.caption).foregroundStyle(.secondary) }
                     }
@@ -227,6 +237,7 @@ struct MainView: View {
 }
 
 struct PathRow: View {
+    var t: Loc
     var title: String
     @Binding var path: String
     var wine: String
@@ -236,15 +247,15 @@ struct PathRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(title).frame(width: 70, alignment: .leading)
+                Text(title).frame(width: 80, alignment: .leading)
                 TextField(placeholder, text: $path).textFieldStyle(.roundedBorder)
-                Button("Выбрать…") { if let p = choose() { path = p } }
+                Button(t("paths.choose")) { if let p = choose() { path = p } }
                 Button { path = "" } label: { Image(systemName: "xmark.circle") }
-                    .buttonStyle(.borderless).disabled(path.isEmpty).help("Очистить: флаг не передаётся")
+                    .buttonStyle(.borderless).disabled(path.isEmpty).help(t("paths.clear"))
             }
             if !wine.isEmpty {
                 Text("Wine: \(wine)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                    .padding(.leading, 78).lineLimit(1).truncationMode(.middle)
+                    .padding(.leading, 88).lineLimit(1).truncationMode(.middle)
             }
         }
     }
@@ -252,6 +263,7 @@ struct PathRow: View {
 
 struct MacHeader: View {
     var mac: MacInfo
+    var t: Loc
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
@@ -269,15 +281,20 @@ struct MacHeader: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
+    private func gib(_ bytes: UInt64) -> String { t("mac.gib", t.number(Double(bytes) / 1_073_741_824, fraction: 1)) }
+
     private var line1: String {
-        var cpu = "CPU"
-        if let p = mac.performanceCores, let e = mac.efficiencyCores { cpu = "CPU \(p + e) ядер (\(p) произв. + \(e) энергоэфф.)" }
-        let gpu = mac.gpuCores.map { "GPU \($0) ядер" } ?? "GPU ? ядер"
-        return "\(mac.chip) · \(cpu) · \(gpu) · память \(MacInfo.gb(mac.memoryBytes)) · \(mac.macOS)"
+        let cpu: String
+        if let p = mac.performanceCores, let e = mac.efficiencyCores {
+            cpu = t("mac.cpu", p + e, p, e)
+        } else {
+            cpu = "CPU"
+        }
+        let gpu = mac.gpuCores.map { t("mac.gpu", $0) } ?? t("mac.gpu.unknown")
+        return [mac.chip, cpu, gpu, t("mac.memory", gib(mac.memoryBytes)), mac.macOS].joined(separator: " · ")
     }
 
     private var line2: String {
-        let ws = mac.workingSetBytes.map(MacInfo.gb) ?? "?"
-        return "Metal: \(mac.metalName) · recommendedMaxWorkingSetSize \(ws)"
+        t("mac.metal", mac.metalName, mac.workingSetBytes.map(gib) ?? "?")
     }
 }

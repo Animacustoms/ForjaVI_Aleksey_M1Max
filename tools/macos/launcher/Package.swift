@@ -6,6 +6,9 @@ let package = Package(
     name: "ForjaLauncher",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "ForjaLauncher", path: "Sources/ForjaLauncher")
+        // Everything that decides what the game gets (settings, Wine paths, numbers, the catalog), testable.
+        .target(name: "ForjaCore", path: "Sources/ForjaCore"),
+        .executableTarget(name: "ForjaLauncher", dependencies: ["ForjaCore"], path: "Sources/ForjaLauncher"),
+        .testTarget(name: "ForjaCoreTests", dependencies: ["ForjaCore"], path: "Tests/ForjaCoreTests"),
     ]
 )

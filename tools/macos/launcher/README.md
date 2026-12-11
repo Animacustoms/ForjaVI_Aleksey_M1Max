@@ -9,7 +9,15 @@ tools/macos/launcher/build.sh
 open tools/macos/launcher/build/ForjaLauncher.app
 ```
 
-Что нужно: Xcode или Command Line Tools (Swift 5.9+). Сторонних зависимостей нет. `build.sh` делает `swift build -c release --arch arm64`, собирает `build/ForjaLauncher.app` (Info.plist и копия `flags.json`) и подписывает его ad-hoc (`codesign -s -`), без аккаунта разработчика. `build/` и `.build/` в git не попадают.
+Что нужно: Xcode (Swift 5.9+, `xcstringstool` для строк). Сторонних зависимостей нет. `build.sh` делает `swift build -c release --arch arm64`, собирает `build/ForjaLauncher.app` (Info.plist, копия `flags.json`, строки из `Localizable.xcstrings`, скомпилированные `xcrun xcstringstool compile` в `ru.lproj`, `pt-BR.lproj`, `en-GB.lproj`) и подписывает его ad-hoc (`codesign -s -`), без аккаунта разработчика. `build/` и `.build/` в git не попадают.
+
+Пакет: библиотека `ForjaCore` (каталог, настройки, окружение, числа, языки, ползунок времени; без SwiftUI) и приложение `ForjaLauncher`. Тесты:
+
+```sh
+cd tools/macos/launcher && swift test
+```
+
+Тесты проверяют: числа в окружении всегда с точкой при любом языке и локали процесса (баг `METAL_BUDGET_GB=14,4`); `14,4` из поля ввода уходит как `14.4`; скорость времени при 10 fps (67% / 100% / 100% / 100%); выбор языка системы; полноту `Localizable.xcstrings` и `flags.json` на трёх языках; что каждый ключ, который спрашивает код, есть в каталоге строк; британскую орфографию в en-GB; загрузку старых настроек.
 
 Корень репозитория приложение находит само: поднимается от `.app` до папки с `tools/macos/forjavi-play.sh`. Каталог флагов читается из `tools/macos/launcher/flags.json` в репозитории, поэтому правка JSON не требует пересборки: достаточно перезапустить приложение. Копия внутри `.app` используется, только если файл в репозитории не найден.
 
@@ -18,6 +26,16 @@ open tools/macos/launcher/build/ForjaLauncher.app
 ```sh
 tools/macos/launcher/build/ForjaLauncher.app/Contents/MacOS/ForjaLauncher --snapshot <папка> [--snapshot-exe <путь к exe>]
 ```
+
+Пишет на каждом языке главное окно, справку ползунка времени, Extra flags и ⓘ одного флага, плюс главное окно на русском с шагом 0,1 с, Series X и бюджетом, введённым как «14,4».
+
+## Языки
+
+Русский, португальский (Бразилия) и английский (британский). Язык выбирается в настройках приложения (⌘,) независимо от языка системы; по умолчанию — язык системы, если он один из трёх (любой португальский — pt-BR, любой английский — en-GB), иначе en-GB.
+
+- Строки интерфейса — только в `Localizable.xcstrings`, в коде текста нет.
+- Описания флагов, пресетов, групп, правил и вариантов в `flags.json` — объекты `ru` / `pt-BR` / `en-GB`.
+- Числа на экране пишутся по языку (в ru и pt-BR — десятичная запятая), но всё, что уходит в окружение игры, пишется с точкой (`EnvNumber`), а введённое с запятой число флага приводится к точке.
 
 ## Что в окне
 
@@ -30,13 +48,17 @@ tools/macos/launcher/build/ForjaLauncher.app/Contents/MacOS/ForjaLauncher --snap
   - версия macOS;
   - Metal: `MTLCreateSystemDefaultDevice().name` и `recommendedMaxWorkingSetSize`.
 - **Профиль консоли.**
-  - Series S — так запускает `forjavi-play.sh`.
-  - Series X неактивна. victory.exe её поддерживает (`--console series-x`), но скрипт всегда передаёт `--console series-s`.
+  - Series S — так идут все забеги; лаунчер ничего не передаёт, скрипт сам ставит `--console series-s`.
+  - Series X передаётся как `VICTORY_CONSOLE=series-x` (`forjavi-play.sh` берёт консоль оттуда с 82dacd49). На M1 Max не проверялась: экспериментально.
   - Профиль `forjavi-play.sh`: recomendado / balanceado / baja / ultra-calidad.
 - **Графика.**
   - `VICTORY_OUTPUT` и `VICTORY_UI_SIZE`: только режимы игры (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160).
   - `VICTORY_RENDER_SIZE`: размеры той же формы, что выход, 0,5–2,0 от него, не больше 3840x2160. Экспериментально, в забегах не измерялся.
   - `VICTORY_METAL_TEX_MIP_DROP`: 0–3, число отбрасываемых самых детальных мипов у больших текстур.
+- **Замедление времени** (`VICTORY_TIME_STEP_MAX`, наибольший шаг игрового времени за кадр; скорость = min(1, шаг × fps)).
+  - 0,1 с и 0,2 с передаются; 0,25 с — значение `play-main-mac.sh`, лаунчер его не передаёт, и команда остаётся как в забегах A/B.
+  - «Как на консоли» (1/15 с) неактивна: загрузчик принимает только значения больше 1/15, а пустое значение `play-main-mac.sh` отдаёт игре как есть, и она отвергает его с WARNING. Появится после этапа B (B7 в `legacy_cleanup.md`).
+  - ⓘ: что делает, калькулятор (свой средний fps → скорость игрового времени на каждой позиции) и «на практике».
 - **Пути.**
   - exe игры — обязательно.
   - `VICTORY_DATA_DIR` — сохранения, `<title id>/saves`.
@@ -68,4 +90,4 @@ tools/macos/launcher/build/ForjaLauncher.app/Contents/MacOS/ForjaLauncher --snap
 
 ## Статус
 
-Этап 1: каркас. Каталог и пресеты предварительные до конца серии A/B. Этап 2: дозаполнить каталог и пресеты по итогам серии и перенести готовые конфигурации в профили.
+Этап 1: каркас, три языка, ползунок времени. Каталог и пресеты предварительные до конца серии A/B. Этап 2: дозаполнить каталог и пресеты по итогам серии и перенести готовые конфигурации в профили.
