@@ -7,9 +7,9 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
-if pgrep -fl "victory.exe|GTA" >/dev/null; then
+if pgrep -f 'victory\.exe run ' >/dev/null; then
     echo "the game (or victory.exe) is running; not starting Wine" >&2
-    pgrep -fl "victory.exe|GTA" >&2
+    pgrep -fl 'victory\.exe run ' >&2
     exit 3
 fi
 OUT=${MSC_SMOKE_OUT:-$ROOT/target/msc-smoke/out}; mkdir -p "$OUT"

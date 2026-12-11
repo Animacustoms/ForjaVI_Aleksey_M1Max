@@ -1,6 +1,6 @@
 # Status history
 
-The Status section of the README as it stood on four dates, newest first. The wording and figures are quoted from the README's git history. Two changes only: the picture embeds were left out (the pictures are linked from [gallery.md](gallery.md)), and relative links were adjusted so that they work from this folder. The current status is in the [README](../README.md).
+The Status section of the README as it stood on four dates, newest first. The wording and figures are quoted from the README's git history. Two changes only: the picture embeds were left out, and relative links were adjusted so that they work from this folder. The current status is in the [README](../README.md).
 
 Read the figures with care:
 

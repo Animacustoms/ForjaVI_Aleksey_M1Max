@@ -1,6 +1,6 @@
 # ApplePickerVI
 
-ApplePickerVI runs the Xbox Series build of GTA VI as a Windows program on Apple Silicon Macs. The program runs under CrossOver Wine (x86-64 code through Rosetta 2). The GPU work goes either through Apple's D3DMetal (the default path) or through our own **native Metal backend** (`VICTORY_GPU=metal`), which talks to Metal directly.
+ApplePickerVI runs the Xbox Series build of a console title as a Windows program on Apple Silicon Macs. The program runs under CrossOver Wine (x86-64 code through Rosetta 2). The GPU work goes either through Apple's D3DMetal (the default path) or through our own **native Metal backend** (`VICTORY_GPU=metal`), which talks to Metal directly.
 
 **Source code only. Nothing from the game is in this repository.** You need your own copy of the game.
 
@@ -57,7 +57,7 @@ Memory:
 3. Point `game_dir` in `victory.toml` at your game folder. `tools/macos/victory.sh config` shows what was read.
 4. Start the game with the default path:
    ```bash
-   tools/macos/play-main-mac.sh "Z:\Users\you\Games\gtavi\game_scarlett_master.exe"
+   tools/macos/play-main-mac.sh "Z:\Users\you\Games\<game folder>\<game executable>"
    ```
 
 ### Native Metal backend
