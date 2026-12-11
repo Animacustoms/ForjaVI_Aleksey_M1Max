@@ -97,6 +97,10 @@ pub(crate) struct MetalTexture {
     layout: Option<victory_formats::texture::Layout>,
     /// Per-subresource byte spans `(start, end)` in tiled memory (`slice * mips + mip`).
     spans: Vec<(usize, usize)>,
+    /// The memory a look asks the write watch about (or sums), start and
+    /// length: all of the layout's, or less of it with
+    /// `VICTORY_METAL_DETILE_FAST=1` ([`watched_span`]). Length 0 without a layout.
+    watched: (usize, usize),
     /// Per-subresource content hash last uploaded (0: never, 1: all zeros) and
     /// 64 KiB page numbers known unmapped from `take_split`.
     state: Mutex<RefreshState>,
@@ -162,6 +166,8 @@ pub(crate) struct MetalTexture {
 thread_local! {
     /// Tests make lazy render targets on their own thread without the switch.
     static TEST_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests leave out mip levels on their own thread without `VICTORY_METAL_TEX_MIP_DROP`.
+    static TEST_DROP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether candidates are made lazily (`super::rt_usage::lazy`).
@@ -245,9 +251,24 @@ impl Drop for MetalTexture {
 
 /// Textures by memory key and, for compressed ones, the format class: the
 /// title reads one memory in block formats Metal makes no views between.
-static TEXTURES: RwLock<Option<HashMap<(MemoryKey, u64), Arc<MetalTexture>>>> = RwLock::new(None);
+///
+/// mac (from macbox-gdk 68188b2): in [`TEXTURE_SHARDS`] maps, each with a
+/// lock of its own, by the 64 KiB page the memory starts in
+/// ([`texture_shard`]). A key holds its memory's address, so every key is in
+/// one map only, and what is in the maps together is what the one map held.
+/// The threads syncing a heap look textures up side by side
+/// ([`texture_of`]); with one lock each of them wrote the same lock word.
+static TEXTURES: [RwLock<Option<TextureMap>>; TEXTURE_SHARDS] = [const { RwLock::new(None) }; TEXTURE_SHARDS];
+const TEXTURE_SHARDS: usize = 64;
+type TextureMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>>;
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
+
+/// The map of [`TEXTURES`] with the textures of the memory at `memory`.
+#[inline]
+fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureMap>> {
+    &TEXTURES[(memory >> 16) & (TEXTURE_SHARDS - 1)]
+}
 
 /// Evicts non-target `MetalTexture`s at `memory` from `TEXTURES` when no live
 /// title `Resource` or placed texture remains at that address. Any live
@@ -265,7 +286,7 @@ pub(crate) fn forget_at(memory: u64) {
     let mut kept = Vec::new();
     let mut evicted = Vec::new();
     {
-        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = texture_shard(memory as usize).write().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = map.as_mut() {
             for k in keys {
                 if m.get(&k).is_some_and(|t| t.target) {
@@ -291,23 +312,31 @@ pub(crate) fn evict_unused(frame: u64) {
     const TOTAL_HIGH: u64 = 3 << 30;
     const MIN_AGE: u64 = 30;
     let (live_b, unused_b, mut cands) = {
-        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-        let Some(m) = map.as_ref() else { return };
         let (mut lb, mut ub) = (0u64, 0u64);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        for (&k, t) in m {
-            if t.target {
-                continue;
-            }
-            if t.live_slots.load(Ordering::Acquire) > 0 {
-                lb += t.est_bytes;
-            } else {
-                ub += t.est_bytes;
-                let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= MIN_AGE {
-                    cands.push((lu, k, t.memory, t.est_bytes));
+        // Map by map: a texture made or dropped meanwhile is counted in the next call.
+        let mut any = false;
+        for shard in &TEXTURES {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = map.as_ref() else { continue };
+            any = true;
+            for (&k, t) in m {
+                if t.target {
+                    continue;
+                }
+                if t.live_slots.load(Ordering::Acquire) > 0 {
+                    lb += t.est_bytes;
+                } else {
+                    ub += t.est_bytes;
+                    let lu = t.last_used.load(Ordering::Relaxed);
+                    if frame.saturating_sub(lu) >= MIN_AGE {
+                        cands.push((lu, k, t.memory, t.est_bytes));
+                    }
                 }
             }
+        }
+        if !any {
+            return;
         }
         (lb, ub, cands)
     };
@@ -319,24 +348,22 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
-        {
-            let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = map.as_mut() {
-                for (_, k, mem, sz) in cands {
-                    if rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH {
-                        break;
-                    }
-                    let ok = m.get(&k).is_some_and(|t| {
-                        !t.target
-                            && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
-                    });
-                    if ok && let Some(t) = m.remove(&k) {
-                        rem_unused = rem_unused.saturating_sub(sz);
-                        by_remove.push((mem, k));
-                        evicted.push(t);
-                    }
-                }
+        // In the order of their last use, each under the lock of its memory's map.
+        for (_, k, mem, sz) in cands {
+            if rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH {
+                break;
+            }
+            let mut map = texture_shard(mem).write().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = map.as_mut() else { continue };
+            let ok = m.get(&k).is_some_and(|t| {
+                !t.target
+                    && t.live_slots.load(Ordering::Acquire) == 0
+                    && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
+            });
+            if ok && let Some(t) = m.remove(&k) {
+                rem_unused = rem_unused.saturating_sub(sz);
+                by_remove.push((mem, k));
+                evicted.push(t);
             }
         }
         if !by_remove.is_empty() {
@@ -858,16 +885,9 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
         // LPT greedy bin-packing by estimated pixel count so large streamed
         // textures balance across workers instead of stacking on one core.
-        let mut order: Vec<(usize, u64)> = work
-            .iter()
-            .enumerate()
-            .map(|(i, dw)| {
-                let w = u64::from(dw.tex.width.max(1))
-                    * u64::from(dw.tex.height.max(1))
-                    * u64::from(dw.tex.depth_or_layers.max(1));
-                (i, w)
-            })
-            .collect();
+        // mac (`VICTORY_METAL_DETILE_FAST=1`): by the bytes to read ([`detile_weight`]).
+        let by_bytes = super::streaming::on(super::streaming::Switch::DetileFast);
+        let mut order: Vec<(usize, u64)> = work.iter().enumerate().map(|(i, dw)| (i, detile_weight(dw, by_bytes))).collect();
         order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; workers];
@@ -1122,9 +1142,11 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     // What `t` lacks of it: a lazily made texture gets pixel format views
     // only when a view needs them (`MetalTexture::view`).
     let missing = |t: &MetalTexture| needed & !t.usage & if t.lazy.is_some() { !0x10 } else { !0 };
+    // The key's memory is `memory`: its map.
+    let shard = texture_shard(memory);
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
     {
-        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = map.as_ref().and_then(|m| m.get(&key))
             && missing(t) == 0
         {
@@ -1141,7 +1163,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return Some(t.clone());
         }
     }
-    let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     let mut more = 0;
     // mac: a lazily made texture a resource needs more of is promoted, its
@@ -1296,6 +1318,13 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         .max(4096);
     let drop = mip_drop(memory, desc, kind, samples, more, target, mips);
     let est_bytes = est_bytes >> (2 * drop);
+    let watched = match layout.as_ref() {
+        Some(l) if drop > 0 && super::streaming::on(super::streaming::Switch::DetileFast) => {
+            watched_span(memory, l.size as usize, &spans, slices, mips.min(l.mips.len() as u32), drop)
+        }
+        Some(l) => (memory, l.size as usize),
+        None => (memory, 0),
+    };
     let made = m.texture(TextureArgs {
         kind,
         format,
@@ -1338,6 +1367,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         memory,
         layout,
         spans,
+        watched,
         state: Mutex::new(RefreshState::default()),
         tracked: Mutex::new(None),
         tracked_state: AtomicU8::new(0),
@@ -1371,6 +1401,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
 fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32) -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("VICTORY_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3));
+    #[cfg(test)]
+    let n = n.max(TEST_DROP.with(|c| c.get()));
     if n == 0 || target || more != 0 || samples != 1 || !matches!(kind, kind::TWO | kind::TWO_ARRAY) {
         return 0;
     }
@@ -1710,6 +1742,68 @@ fn hash_sub_and_pages(sub: &[u8], pages: &[(usize, usize, usize)], out: &mut Vec
     if nz == 0 { 1 } else { h | 4 }
 }
 
+/// [`hash_bytes`] of a page's bytes looked at again, `previous` its hash at
+/// the look before. mac (`fast`: `VICTORY_METAL_DETILE_FAST=1`, from
+/// macbox-gdk 5fc4f60): a page that was all zeros is compared with zeros
+/// first, and one that still is is not hashed (counted in `hits`). The
+/// value is [`hash_bytes`]' either way.
+#[inline]
+fn page_hash_again(bytes: &[u8], previous: u64, fast: bool, hits: &mut u64) -> u64 {
+    static ZERO: [u8; crate::watch::PAGE] = [0; crate::watch::PAGE];
+    if fast && previous == 1 && ZERO.get(..bytes.len()) == Some(bytes) {
+        *hits += 1;
+        return 1;
+    }
+    hash_bytes(bytes)
+}
+
+/// The memory a look asks the write watch about, start and length, for a
+/// texture at `memory` of `full_len` bytes that leaves out its `drop` finest
+/// levels (`VICTORY_METAL_TEX_MIP_DROP`), with `VICTORY_METAL_DETILE_FAST=1`
+/// (from macbox-gdk f69e6ff, `tracked_span`): from the first byte to the last
+/// of the levels it has (`drop..mips`, in every slice; `spans` by
+/// `slice * mips + mip`). Nothing is uploaded from the levels left out, so
+/// their pages are not guarded and the title's writes to them cost no fault
+/// and no look. All of the memory with nothing left out, or where the spans
+/// do not say.
+fn watched_span(memory: usize, full_len: usize, spans: &[(usize, usize)], slices: u32, mips: u32, drop: u32) -> (usize, usize) {
+    if full_len == 0 || mips == 0 || slices == 0 {
+        return (memory, 0);
+    }
+    if drop == 0 || spans.is_empty() {
+        return (memory, full_len);
+    }
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for sub in 0..slices.saturating_mul(mips) as usize {
+        if sub as u32 % mips >= drop
+            && let Some(&(a, b)) = spans.get(sub)
+            && a < b
+        {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+    }
+    if lo < hi && hi <= full_len { (memory + lo, hi - lo) } else { (memory, full_len) }
+}
+
+/// What a texture's second phase weighs when a look's work is shared out
+/// among its threads (largest first, each to the thread with the least so
+/// far): its texels, or with `by_bytes` (`VICTORY_METAL_DETILE_FAST=1`, from
+/// macbox-gdk 68188b2) the bytes it has to read: the pages the title wrote
+/// for a texture uploaded before, all of it for a first upload or memory
+/// with no write watch. A large texture with one page written weighed as
+/// much as one streamed in whole, and the others piled up beside it.
+fn detile_weight(dw: &DirtyWork, by_bytes: bool) -> u64 {
+    if !by_bytes {
+        return u64::from(dw.tex.width.max(1)) * u64::from(dw.tex.height.max(1)) * u64::from(dw.tex.depth_or_layers.max(1));
+    }
+    if dw.tried && dw.tracked {
+        dw.copy.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>().max(4096)
+    } else {
+        dw.tex.est_bytes.max(4096)
+    }
+}
+
 fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool {
     if a0 >= b0 {
         return true;
@@ -1811,7 +1905,8 @@ fn promote(t: &MetalTexture, need: super::rt_usage::Need) -> Option<Arc<MetalTex
         return Some(n.clone());
     }
     let lazy = t.lazy.as_ref()?;
-    let mut guard = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    // Its key was made for its memory (`texture_of`): that memory's map.
+    let mut guard = texture_shard(t.memory).write().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     match map.get(&lazy.key).filter(|c| std::ptr::eq(Arc::as_ptr(c), t)).cloned() {
         Some(own) => promote_in(map, &own, need),
@@ -1819,7 +1914,7 @@ fn promote(t: &MetalTexture, need: super::rt_usage::Need) -> Option<Arc<MetalTex
     }
 }
 
-/// Promotes lazily made texture `old`, `TEXTURES` (`map`) locked: a
+/// Promotes lazily made texture `old`, its memory's map of `TEXTURES` (`map`) locked: a
 /// texture of its shape with shader write and pixel format views takes its
 /// place there, with a view for each of its views; the bridge copies its
 /// texels into that one after everything submitted so far and has every
@@ -1831,7 +1926,7 @@ fn promote(t: &MetalTexture, need: super::rt_usage::Need) -> Option<Arc<MetalTex
 /// promoted again. `None` if a texture or view cannot be made or the copy
 /// is refused (the caller then makes one as before, without the texels).
 fn promote_in(
-    map: &mut HashMap<(MemoryKey, u64), Arc<MetalTexture>>,
+    map: &mut TextureMap,
     old: &Arc<MetalTexture>,
     need: super::rt_usage::Need,
 ) -> Option<Arc<MetalTexture>> {
@@ -2046,6 +2141,7 @@ impl MetalTexture {
                         memory: 0,
                         layout: None,
                         spans: Vec::new(),
+                        watched: (0, 0),
                         state: Mutex::new(RefreshState::default()),
                         tracked: Mutex::new(None),
                         tracked_state: AtomicU8::new(2),
@@ -2142,13 +2238,13 @@ impl MetalTexture {
             2 => return false,
             _ => {}
         }
-        let Some(layout) = self.layout.as_ref() else {
+        if self.layout.is_none() {
             self.tracked_state.store(2, Ordering::Release);
             return false;
-        };
-        let end = self.memory + layout.size as usize;
-        let made = crate::watch::track(self.memory, layout.size as usize, true)
-            .filter(|t| t.untracked(self.memory, end).is_empty());
+        }
+        // All of its memory, or with `VICTORY_METAL_DETILE_FAST=1` what it uploads from ([`watched_span`]).
+        let (start, len) = self.watched;
+        let made = crate::watch::track(start, len, true).filter(|t| t.untracked(start, start + len).is_empty());
         let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
         if self.tracked_state.load(Ordering::Relaxed) != 0 {
             let st = self.tracked_state.load(Ordering::Relaxed);
@@ -2251,7 +2347,8 @@ impl MetalTexture {
             return None;
         }
         let layout = self.layout.as_ref()?;
-        let (memory, len) = (self.memory, layout.size as usize);
+        // What the write watch is asked about (the tracker's own memory).
+        let (memory, len) = self.watched;
         if len == 0 {
             return None;
         }
@@ -2354,6 +2451,8 @@ impl MetalTexture {
             }
         };
         type Band = Option<(std::ops::Range<u32>, std::ops::Range<usize>)>;
+        // mac (`VICTORY_METAL_DETILE_FAST=1`, `super::streaming`).
+        let fast = super::streaming::on(super::streaming::Switch::DetileFast);
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
@@ -2404,6 +2503,8 @@ impl MetalTexture {
                 if !dirty_pis.is_empty() {
                     ensure_tiled(&mut tiled_vec);
                     let tiled = &mut tiled_vec[..len];
+                    // mac (`VICTORY_METAL_DETILE_FAST=1`): the pages found all zeros as before, without a hash.
+                    let mut zero_pages = 0u64;
                     for pi in dirty_pis {
                         let p = first_page + pi;
                         let (off_lo, off_hi) = page_range(pi);
@@ -2419,13 +2520,14 @@ impl MetalTexture {
                                 off_hi - off_lo,
                                 false,
                             );
-                            hash_bytes(&tiled[off_lo..off_hi])
+                            page_hash_again(&tiled[off_lo..off_hi], st.page_hashes[pi], fast, &mut zero_pages)
                         };
                         if st.page_hashes[pi] == new_hash {
                             continue;
                         }
                         changed_pages.push((pi, off_lo, off_hi, new_hash));
                     }
+                    super::streaming::add(super::streaming::C::ZeroPages, zero_pages);
                 }
                 let mut merged: Vec<(usize, usize)> = Vec::with_capacity(changed_pages.len());
                 for &(_, a, b, _) in &changed_pages {
@@ -2441,7 +2543,20 @@ impl MetalTexture {
             let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
                 runs.iter().any(|&(f, e)| f < b && a < e)
             };
-            for sub in 0..sub_count {
+            // mac (`VICTORY_METAL_DETILE_FAST=1`, from macbox-gdk 5fc4f60): no page's
+            // bytes changed since the last look, and every subresource the texture
+            // uploads was hashed at an earlier one: the walk below would plan
+            // nothing, and is left out. (A subresource of a level left out,
+            // `VICTORY_METAL_TEX_MIP_DROP`, is never planned: it does not count.)
+            let nothing_to_plan = fast
+                && tried
+                && changed_pages.is_empty()
+                && (0..sub_count).all(|sub| sub as u32 % mips < min_mip.max(self.drop) || st.hashes[sub] != 0);
+            if nothing_to_plan {
+                super::streaming::add(super::streaming::C::CleanLooks, 1);
+            }
+            let walked = if nothing_to_plan { 0 } else { sub_count };
+            for sub in 0..walked {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 if mip < min_mip {
                     continue;
@@ -2492,7 +2607,8 @@ impl MetalTexture {
                 plan.push((sub, None));
             }
         } else {
-            if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
+            // (The memory the sum was taken of.)
+            if sum == 1 && !crate::texture::committed(self.watched.0 as *const u8, self.watched.1) {
                 self.sum.store(1, Ordering::Relaxed);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
@@ -2786,6 +2902,60 @@ mod tests {
         assert_ne!(b, 0);
     }
 
+    /// mac (`VICTORY_METAL_DETILE_FAST=1`, from macbox-gdk f69e6ff): the
+    /// memory watched is from the first to the last byte of the levels a
+    /// texture has, in every slice, and all of it where nothing is left out
+    /// or the spans do not say.
+    #[test]
+    fn the_watched_span_is_the_levels_a_texture_has_in_every_slice() {
+        let base = 0x1000_0000usize;
+        let kib = |n: usize| n << 10;
+        // One slice, four levels: 1 MiB, 256 KiB, 64 KiB, 64 KiB.
+        let one = [(0, kib(1024)), (kib(1024), kib(1280)), (kib(1280), kib(1344)), (kib(1344), kib(1408))];
+        let full = kib(1408);
+        assert_eq!(watched_span(base, full, &one, 1, 4, 0), (base, full), "nothing left out");
+        assert_eq!(watched_span(base, full, &one, 1, 4, 1), (base + kib(1024), kib(384)));
+        assert_eq!(watched_span(base, full, &one, 1, 4, 2), (base + kib(1280), kib(128)));
+        // Two slices, three levels each, slice after slice: from the first slice's level 1 to the
+        // end of the second slice (its level 0 lies between).
+        let two = [(0, kib(512)), (kib(512), kib(640)), (kib(640), kib(704)), (kib(704), kib(1216)), (kib(1216), kib(1344)), (kib(1344), kib(1408))];
+        assert_eq!(watched_span(base, full, &two, 2, 3, 1), (base + kib(512), kib(896)));
+        // No spans, a span past the memory, no level left: all of it; no memory: none.
+        assert_eq!(watched_span(base, full, &[], 1, 4, 1), (base, full));
+        assert_eq!(watched_span(base, kib(1344), &one, 1, 4, 1), (base, kib(1344)));
+        assert_eq!(watched_span(base, full, &one, 1, 4, 4), (base, full));
+        assert_eq!(watched_span(base, 0, &one, 1, 4, 1), (base, 0));
+    }
+
+    /// mac (`VICTORY_METAL_DETILE_FAST=1`, from macbox-gdk 5fc4f60): a page
+    /// looked at again has [`hash_bytes`]' value whether it is compared with
+    /// zeros first or not, and only a page that was and is all zeros is
+    /// counted as not hashed.
+    #[test]
+    fn a_page_looked_at_again_has_the_hash_of_its_bytes_with_and_without_the_compare() {
+        let page = crate::watch::PAGE;
+        for n in (0..=96).chain([4095, 4096, 4097, page - 1, page, page + 1]) {
+            let mut data = vec![0u8; n];
+            let mut hits = 0;
+            assert_eq!(page_hash_again(&data, 1, true, &mut hits), hash_bytes(&data));
+            assert_eq!(hits, u64::from(n <= page), "{n} bytes of zeros that were zeros");
+            assert_eq!(page_hash_again(&data, 1, false, &mut hits), 1);
+            assert_eq!(page_hash_again(&data, 0x1234, true, &mut hits), 1, "zeros that were not");
+            assert_eq!(hits, u64::from(n <= page), "counted without the switch, or for a page that was not zeros");
+            for i in [0, n / 2, n.saturating_sub(1)] {
+                if i < n {
+                    data[i] = 128;
+                    let expected = hash_bytes(&data);
+                    assert_ne!(expected, 1);
+                    assert_eq!(page_hash_again(&data, 1, true, &mut hits), expected, "{n} bytes, byte {i} written");
+                    assert_eq!(page_hash_again(&data, expected, true, &mut hits), expected);
+                    data[i] = 0;
+                }
+            }
+            assert_eq!(hits, u64::from(n <= page));
+        }
+    }
+
     /// mac (`VICTORY_METAL_HASH_ONE_PASS=1`, from macbox-gdk 960466e): one
     /// pass gives a subresource's hash and its pages' as a call each gives
     /// them: pages of data and of zeros, a start and an end that are no
@@ -2849,6 +3019,7 @@ mod tests {
             memory: 0x1234_0000,
             layout: None,
             spans: Vec::new(),
+            watched: (0x1234_0000, 0),
             state: Mutex::new(RefreshState::default()),
             checked: AtomicU64::new(u64::MAX),
             sum: AtomicU64::new(0),
@@ -3080,6 +3251,194 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) };
         }
+    }
+
+    /// mac (`VICTORY_METAL_DETILE_FAST=1`, from macbox-gdk 68188b2): a look's
+    /// work is weighed by the bytes to read (the pages written of a texture
+    /// uploaded before, all of a first upload or of memory with no write
+    /// watch), and by the texels without the switch.
+    #[test]
+    fn a_looks_work_is_weighed_by_the_bytes_to_read_with_detile_fast() {
+        let tex = bare_texture();
+        let work = |tracked: bool, tried: bool, copy: Vec<(usize, usize)>| DirtyWork { tex: tex.clone(), tracked, tried, copy, zero: Vec::new(), sum: 0 };
+        let page = crate::watch::PAGE;
+        let again = work(true, true, vec![(0, page), (3 * page, 5 * page)]);
+        assert_eq!(detile_weight(&again, false), 16, "4x4 texels");
+        assert_eq!(detile_weight(&again, true), 3 * page as u64, "the pages written");
+        assert_eq!(detile_weight(&work(true, true, Vec::new()), true), 4096, "never nothing");
+        // A first upload and memory with no write watch: the texture's bytes (none known here).
+        assert_eq!(detile_weight(&work(true, false, vec![(0, page)]), true), tex.est_bytes.max(4096));
+        assert_eq!(detile_weight(&work(false, true, vec![(0, page)]), true), tex.est_bytes.max(4096));
+    }
+
+    /// mac (from macbox-gdk 68188b2): a texture is in the map of its memory's
+    /// 64 KiB page and no other, is found there again, and is forgotten there
+    /// with the textures of other memory left.
+    #[test]
+    fn a_texture_is_kept_in_the_map_of_its_memory_alone() {
+        let name = "a_texture_is_kept_in_the_map_of_its_memory_alone";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, 28, 0)).expect("desc");
+        // SAFETY: a fresh allocation of ours (64 KiB pages next to each other).
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let (a, b) = (at, at + (1 << 16));
+        assert!(!std::ptr::eq(texture_shard(a), texture_shard(b)), "pages next to each other share a map");
+        assert!(std::ptr::eq(texture_shard(a), texture_shard(a + 0xfff0)), "one page, two maps");
+        assert!(std::ptr::eq(texture_shard(a), texture_shard(a + (TEXTURE_SHARDS << 16))));
+        let (ta, tb) = (texture_of(a, &desc).expect("a texture"), texture_of(b, &desc).expect("a texture"));
+        assert!(!Arc::ptr_eq(&ta, &tb));
+        assert!(Arc::ptr_eq(&texture_of(a, &desc).expect("a texture"), &ta), "made again");
+        // The maps that hold `t`.
+        let held = |t: &Arc<MetalTexture>| -> Vec<usize> {
+            (0..TEXTURE_SHARDS)
+                .filter(|&i| {
+                    let map = TEXTURES[i].read().unwrap_or_else(|e| e.into_inner());
+                    map.as_ref().is_some_and(|m| m.values().any(|x| Arc::ptr_eq(x, t)))
+                })
+                .collect()
+        };
+        let index = |memory: usize| (memory >> 16) & (TEXTURE_SHARDS - 1);
+        assert_eq!(held(&ta), [index(a)]);
+        assert_eq!(held(&tb), [index(b)]);
+        forget_at(a as u64);
+        assert!(held(&ta).is_empty(), "not forgotten");
+        assert_eq!(held(&tb), [index(b)], "the other memory's texture went with it");
+        let again = texture_of(a, &desc).expect("a texture");
+        assert!(!Arc::ptr_eq(&again, &ta), "the forgotten texture was found");
+        assert_eq!(held(&again), [index(a)]);
+        // The look for cold textures goes through every map (nothing is cold or over the marks here).
+        evict_unused(crate::frame::current());
+        assert_eq!((held(&again), held(&tb)), (vec![index(a)], vec![index(b)]));
+        forget_at(a as u64);
+        forget_at(b as u64);
+        assert!(held(&again).is_empty() && held(&tb).is_empty());
+        drop((ta, tb, again));
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// mac (`VICTORY_METAL_DETILE_FAST=1`, from macbox-gdk f69e6ff, 5fc4f60):
+    /// a texture that leaves out its finest level is write-watched over the
+    /// levels it has: the title's write to the level left out is no look,
+    /// where without the switch it is one that uploads nothing. A written
+    /// page whose bytes did not change plans nothing, a page of zeros among
+    /// them found so without a hash, and a changed page is uploaded as
+    /// without the switch.
+    #[test]
+    fn with_detile_fast_only_the_levels_a_texture_has_are_watched_and_a_clean_look_plans_nothing() {
+        let name = "with_detile_fast_only_the_levels_a_texture_has_are_watched_and_a_clean_look_plans_nothing";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        use crate::metal::streaming::{C, Switch, counted, test_set};
+        const RGBA8_UNORM: u32 = 28;
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(1024, 1024, RGBA8_UNORM, 1)).expect("desc");
+        desc.mip_levels = 6;
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        let page = crate::watch::PAGE;
+        // A texture in a pool of its own (write-watched, as the title's), one level left out.
+        let made = |fast: bool| -> (usize, Arc<MetalTexture>) {
+            let pool = crate::watch::tests::pool(size.div_ceil(page));
+            // SAFETY: the pool, which nothing guards yet.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(pool as *mut u8, size) };
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+            }
+            let _switch = test_set(Switch::DetileFast, fast);
+            TEST_DROP.with(|c| c.set(1));
+            let t = make(pool, &desc, 0, None).expect("a texture in the pool");
+            TEST_DROP.with(|c| c.set(0));
+            assert_eq!(t.drop, 1, "no level left out");
+            (pool, Arc::new(t))
+        };
+        // The uploads recorded for `work` (not submitted).
+        let detiled = |work: DirtyWork| -> usize {
+            let mut cmds = Vec::new();
+            let mut batch = StagingBatch::default();
+            work.tex.detile_dirty(&work, &mut cmds, &mut batch);
+            drop(batch.finish());
+            cmds.len()
+        };
+        let write = |at: usize, value: u8| {
+            // SAFETY: inside a pool; a guarded page faults, and the handler opens it.
+            unsafe { (at as *mut u8).write_volatile(value) }
+        };
+
+        let on = test_set(Switch::DetileFast, true);
+        let (pool, t) = made(true);
+        let (start, len) = t.watched;
+        let levels: Vec<(usize, usize)> = (1..t.mips as usize).map(|mip| t.spans[mip]).collect();
+        let (lo, hi) = (levels.iter().map(|s| s.0).min().expect("levels"), levels.iter().map(|s| s.1).max().expect("levels"));
+        assert_eq!((start, len), (pool + lo, hi - lo), "watched: the levels it has");
+        assert!(len < size, "all of it is watched");
+        // A page of level 0 that holds nothing of the levels it has, and a page wholly in level 1.
+        let (zero_lo, zero_hi) = t.spans[0];
+        let left_out = (pool + zero_lo).div_ceil(page) * page;
+        assert!(left_out + page <= pool + zero_hi && (left_out + page <= start || left_out >= start + len), "no such page");
+        let (one_lo, one_hi) = t.spans[1];
+        let kept = (pool + one_lo).div_ceil(page) * page;
+        assert!(kept + 2 * page <= pool + one_hi, "level 1 holds no two whole pages");
+        // The second of them all zeros from the start.
+        // SAFETY: inside the pool, which nothing guards yet.
+        unsafe { std::slice::from_raw_parts_mut((kept + page) as *mut u8, page) }.fill(0);
+
+        let first = t.take_dirty(1).expect("the first look");
+        assert!(first.tracked && !first.tried);
+        assert!(first.copy.iter().all(|&(a, b)| a >= start && b <= start + len), "pages that are not watched were taken: {:?}", first.copy);
+        assert!(detiled(first) > 0, "nothing uploaded at the first look");
+        assert!(t.take_dirty(2).is_none(), "nothing was written");
+        // The title writes the level left out: not seen.
+        write(left_out + 8, 0x5a);
+        assert!(t.take_dirty(3).is_none(), "a write to the level left out was taken");
+        // It writes what is there already, into a page of data and into the page of zeros.
+        // SAFETY: inside the pool.
+        let there = unsafe { ((kept + 16) as *const u8).read_volatile() };
+        write(kept + 16, there);
+        write(kept + page + 16, 0);
+        let (zeros, clean) = (counted(C::ZeroPages), counted(C::CleanLooks));
+        let same = t.take_dirty(4).expect("the pages written are taken");
+        assert!(same.tried && !same.copy.is_empty());
+        assert_eq!(detiled(same), 0, "the same bytes were uploaded again");
+        assert!(counted(C::CleanLooks) > clean, "the look planned its uploads");
+        assert!(counted(C::ZeroPages) > zeros, "the page of zeros was hashed");
+        // It writes other bytes into both: uploaded.
+        write(kept + 16, there ^ 0x80);
+        write(kept + page + 16, 0x5b);
+        let clean = counted(C::CleanLooks);
+        let changed = t.take_dirty(5).expect("the pages written are taken");
+        assert!(detiled(changed) > 0, "changed pages were not uploaded");
+        assert_eq!(counted(C::CleanLooks), clean, "a look with changed pages counted as clean");
+        assert!(t.take_dirty(6).is_none(), "nothing was written since");
+        drop(on);
+
+        // Without the switch: all of the memory is watched, and the write to the level left
+        // out is a look, which uploads nothing; the same bytes written again upload nothing,
+        // and nothing is counted.
+        let _off = test_set(Switch::DetileFast, false);
+        let (pool_off, u) = made(false);
+        assert_eq!(u.watched, (pool_off, size));
+        let first = u.take_dirty(1).expect("the first look");
+        assert!(detiled(first) > 0);
+        write(pool_off + (left_out - pool) + 8, 0x5a);
+        let seen = u.take_dirty(2).expect("without the switch a write to the level left out is taken");
+        let (zeros, clean) = (counted(C::ZeroPages), counted(C::CleanLooks));
+        assert_eq!(detiled(seen), 0, "a level left out was uploaded");
+        let kept_off = pool_off + (kept - pool);
+        // SAFETY: inside the pool.
+        let there = unsafe { ((kept_off + 16) as *const u8).read_volatile() };
+        write(kept_off + 16, there);
+        let same = u.take_dirty(3).expect("the page written is taken");
+        assert_eq!(detiled(same), 0, "the same bytes were uploaded again");
+        assert_eq!((counted(C::ZeroPages), counted(C::CleanLooks)), (zeros, clean), "counted without the switch");
+
+        drop((t, u));
+        crate::watch::tests::free(pool);
+        crate::watch::tests::free(pool_off);
     }
 
     #[test]

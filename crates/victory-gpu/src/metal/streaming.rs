@@ -30,8 +30,8 @@
 //!   parallel bands begin on a micro tile. Smaller blocks are walked by rows
 //!   as without the switch (they measured slower block by block).
 //!
-//! One switch more that `VICTORY_METAL_STREAM_FAST` does not turn on (it
-//! came after that one was measured): only its own variable does.
+//! Two switches more that `VICTORY_METAL_STREAM_FAST` does not turn on (they
+//! came after that one was measured): only their own variables do.
 //!
 //! - `VICTORY_METAL_TAKE_DIRTY_BATCH` (from macbox-gdk 25076a8, 60c3ac4): the
 //!   dirty pages of the textures a look goes through are taken together
@@ -40,6 +40,17 @@
 //!   textures hold guarded once, pages next to each other in one protection
 //!   call), where each texture's take holds the lock and protects its pages
 //!   on its own otherwise.
+//! - `VICTORY_METAL_DETILE_FAST` (from macbox-gdk f69e6ff, 5fc4f60, 68188b2):
+//!   three parts of a look at the viewed textures (`super::texture`). A
+//!   texture that leaves out its finest mip levels
+//!   (`VICTORY_METAL_TEX_MIP_DROP`) is write-watched over the levels it has
+//!   only (`watched_span`), where all of its memory is guarded otherwise. A
+//!   written page that was all zeros at the last look is compared with zeros
+//!   before it is hashed (`page_hash_again`), and a look that finds no page
+//!   changed, every subresource hashed before, leaves out the walk that
+//!   plans the uploads. The second phase's work is shared out among its
+//!   threads by the bytes each texture has to read (`detile_weight`), by its
+//!   texels otherwise.
 //!
 //! The line, "metal streaming split", beside "metal upload split" and "metal
 //! heap sync split" (`super::upload_stats`), per frame: the wrap lookups by
@@ -48,7 +59,9 @@
 //! and bands detiled block by block, and with
 //! `VICTORY_METAL_TAKE_DIRTY_BATCH=1` the textures whose dirty pages were
 //! taken together (`batch_used`) and those taken one by one all the same
-//! (`batch_fallback`, by the reason). Log only; plain std.
+//! (`batch_fallback`, by the reason), and with `VICTORY_METAL_DETILE_FAST=1`
+//! the pages found all zeros without a hash and the looks that planned
+//! nothing. Log only; plain std.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -65,9 +78,11 @@ pub(crate) enum Switch {
     DetileMacro,
     /// Not one of [`ALL`]'s ([`PARTS`]): on by its own variable only.
     TakeDirtyBatch,
+    /// As `TakeDirtyBatch`: on by its own variable only.
+    DetileFast,
 }
 
-const SWITCHES: usize = Switch::TakeDirtyBatch as usize + 1;
+const SWITCHES: usize = Switch::DetileFast as usize + 1;
 
 /// Each switch's variable.
 pub(crate) const NAMES: [&str; SWITCHES] = [
@@ -77,6 +92,7 @@ pub(crate) const NAMES: [&str; SWITCHES] = [
     "VICTORY_METAL_HASH_ONE_PASS",
     "VICTORY_METAL_DETILE_MACRO",
     "VICTORY_METAL_TAKE_DIRTY_BATCH",
+    "VICTORY_METAL_DETILE_FAST",
 ];
 
 /// The variable that turns on every one of the first [`PARTS`] switches not
@@ -117,6 +133,15 @@ fn states() -> &'static [bool; SWITCHES] {
                  look goes through are taken together, in one hold of the guard lock (`together` false: \
                  VICTORY_HOT_OPEN or VICTORY_NMT_PAGES decides per take, so every texture is taken one by one as \
                  without the switch); the frame line's \"metal streaming split\" counts them (batch_used, batch_fallback)"
+            );
+        }
+        if on[Switch::DetileFast as usize] {
+            tracing::info!(
+                "VICTORY_METAL_DETILE_FAST=1 (from macbox-gdk f69e6ff, 5fc4f60, 68188b2): a texture that leaves out mip \
+                 levels (VICTORY_METAL_TEX_MIP_DROP) is write-watched over the levels it has only; a written page that \
+                 was all zeros is compared with zeros before it is hashed, and a look that finds no page changed plans \
+                 nothing; the second phase's work is shared out by the bytes to read; the frame line's \"metal streaming \
+                 split\" counts them (zero pages not hashed, looks that planned nothing)"
             );
         }
         if all.is_some() || on[..PARTS].contains(&true) {
@@ -230,9 +255,15 @@ pub(crate) enum C {
     TakeAloneUntracked,
     TakeAloneBusy,
     TakeAloneOne,
+    /// `VICTORY_METAL_DETILE_FAST=1`: written pages found all zeros as at
+    /// the look before by a compare, with no hash
+    /// (`super::texture::page_hash_again`), and looks at a texture that
+    /// found no page changed and left out the walk that plans its uploads.
+    ZeroPages,
+    CleanLooks,
 }
 
-const COUNTERS: usize = C::TakeAloneOne as usize + 1;
+const COUNTERS: usize = C::CleanLooks as usize + 1;
 static N: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -306,7 +337,7 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
          the slot {:.2}, at the look {:.2}; first hashes {:.1} subresources, {:.2} MB, page hashes in the same pass \
          {:.1}, again {:.1} ({:.2} MB); detiled block by block {:.1}; dirty pages taken together: batch_used {:.1} \
          textures in {:.2} batches, batch_fallback {:.1} (other switches {:.1}, untracked {:.1}, busy {:.1}, a look of \
-         one {:.1})",
+         one {:.1}); detile fast: zero pages not hashed {:.1}, looks that planned nothing {:.1}",
         n(C::WrapCached) + n(C::WrapDir) + n(C::WrapTree) + n(C::WrapMiss),
         n(C::WrapCached),
         n(C::WrapDir),
@@ -333,6 +364,8 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
         n(C::TakeAloneUntracked),
         n(C::TakeAloneBusy),
         n(C::TakeAloneOne),
+        n(C::ZeroPages),
+        n(C::CleanLooks),
     )
 }
 
@@ -361,6 +394,10 @@ mod tests {
         assert!(!said(batch, None, Some(one)), "not turned on by the one for all");
         assert!(said(batch, Some(one), None) && said(batch, Some(one), Some(zero)), "by its own variable");
         assert!(!said(batch, Some(zero), Some(one)));
+        let detile = Switch::DetileFast as usize;
+        assert_eq!(NAMES[detile], "VICTORY_METAL_DETILE_FAST");
+        assert!(!said(detile, None, Some(one)), "not turned on by the one for all");
+        assert!(!said(detile, None, None) && said(detile, Some(one), None), "off unless its own variable says");
     }
 
     /// What the run's switches are is what the environment's variables say
@@ -402,6 +439,8 @@ mod tests {
         t[C::TakeAloneUntracked as usize] = 8;
         t[C::TakeAloneBusy as usize] = 2;
         t[C::TakeAloneOne as usize] = 2;
+        t[C::ZeroPages as usize] = 40;
+        t[C::CleanLooks as usize] = 14;
         let text = line(&t, 2.0);
         assert!(text.starts_with("wrap lookups 200 (cache 150, page directory 40, tree 10, no wrap 0); "), "{text}");
         assert!(text.contains("texture views 25 (the texture 0, kept 25, made 0.00)"), "{text}");
@@ -409,12 +448,13 @@ mod tests {
         assert!(text.contains("2.00 MB, page hashes in the same pass 0.0"), "{text}");
         assert!(text.contains("detiled block by block 3.0; "), "{text}");
         assert!(
-            text.ends_with(
+            text.contains(
                 "batch_used 450.0 textures in 1.00 batches, batch_fallback 6.0 (other switches 0.0, untracked 4.0, busy \
-                 1.0, a look of one 1.0)"
+                 1.0, a look of one 1.0); "
             ),
             "{text}"
         );
+        assert!(text.ends_with("detile fast: zero pages not hashed 20.0, looks that planned nothing 7.0"), "{text}");
     }
 
     #[test]
