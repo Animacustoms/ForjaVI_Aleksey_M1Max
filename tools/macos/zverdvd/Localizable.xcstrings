@@ -261,19 +261,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "no tools/macos/forjavi-play.sh: point to the repository folder"
+            "value": "no tools/macos/forjavi-play.sh: choose the repository folder in Settings (⌘,)"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "falta tools/macos/forjavi-play.sh: indique a pasta do repositório"
+            "value": "falta tools/macos/forjavi-play.sh: escolha a pasta do repositório nos Ajustes (⌘,)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "нет tools/macos/forjavi-play.sh: укажите папку репозитория"
+            "value": "нет tools/macos/forjavi-play.sh: выберите папку репозитория в настройках (⌘,)"
           }
         }
       }
@@ -2183,6 +2183,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "Как в системе (%@)"
+          }
+        }
+      }
+    },
+    "settings.repo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository folder"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasta do repositório"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папка репозитория"
+          }
+        }
+      }
+    },
+    "settings.repo.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The built checkout with tools/macos/forjavi-play.sh. Found by itself when ZverDVD runs from the checkout's build folder; choose it once for a copy in Applications."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O checkout compilado com tools/macos/forjavi-play.sh. É encontrado sozinho quando o ZverDVD roda da pasta build do checkout; escolha-o uma vez para uma cópia em Aplicativos."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Собранный репозиторий с tools/macos/forjavi-play.sh. Находится сам, если ZverDVD запущен из папки build репозитория; для копии в «Программах» выберите его один раз."
           }
         }
       }

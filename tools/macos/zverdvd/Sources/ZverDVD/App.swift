@@ -34,6 +34,20 @@ struct AppSettingsView: View {
                 ForEach(Lang.allCases, id: \.rawValue) { Text(Self.name($0)).tag($0.rawValue) }
             }
             Text(t("settings.language.note")).font(.caption).foregroundStyle(.secondary)
+            // An app outside the checkout (a downloaded release in /Applications) cannot find the scripts by itself.
+            LabeledContent(t("settings.repo")) {
+                HStack {
+                    Text(model.settings.repoRoot.isEmpty ? "—" : model.settings.repoRoot)
+                        .font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                    Button(t("paths.choose")) {
+                        if let p = model.choose(file: false, start: model.settings.repoRoot) {
+                            model.settings.repoRoot = p
+                            model.reloadCatalog()
+                        }
+                    }
+                }
+            }
+            Text(t("settings.repo.note")).font(.caption).foregroundStyle(.secondary)
         }
         .padding(20)
         .frame(width: 460)
