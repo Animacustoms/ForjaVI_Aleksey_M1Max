@@ -155,8 +155,8 @@ Presets:
 
 | Preset | What it is |
 |---|---|
-| **Recommended** (default) | The approved base from the A/B runs on the M1 Max. |
-| **Stable** | For now the same as Recommended. It will leave out the switches still suspected of the GPU page faults (code 3) once the A/B runs settle them. |
+| **Recommended** (default) | The final base of v0.1.0 from the A/B runs on the M1 Max: three runs, 13.7 fps on average at a 1080p output. |
+| **Stable** | For now the same as Recommended. From v0.1.1 it will leave out the two switches that turned out neutral for speed (`RR_FRAG_WAIT`, `CLAMP_NO_SPLIT`), once long runs without them confirm it. |
 | **Diagnostics** | Recommended plus the CPU/GPU timing lines the measurements are read from. |
 | **Custom** | Whatever you set yourself. |
 

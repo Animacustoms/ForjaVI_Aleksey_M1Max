@@ -1871,19 +1871,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Presets are provisional: the A/B series is still running."
+            "value": "This preset is provisional: it will be settled in a later version."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Predefinições provisórias: a série A/B ainda está em andamento."
+            "value": "Esta predefinição é provisória: será fechada numa versão posterior."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Пресеты предварительные: серия A/B ещё идёт."
+            "value": "Этот пресет предварительный: его состав определится в следующих версиях."
           }
         }
       }

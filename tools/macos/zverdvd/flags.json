@@ -2,9 +2,9 @@
  "version": 2,
  "updated": "2026-12-11",
  "provisional_note": {
-  "ru": "Каталог и пресеты предварительные: серия A/B на M1 Max ещё идёт. Цифры — только измеренные, с источником; «A/B 11.12» — ab_results.md (база base_plus6 ×2, шум ~1,7 мс кадра и ~1,9 мс gpu_ms на забег), «легенда» — m1max-legend.md (старые сборки, с текущими числами не сравнивать).",
-  "pt-BR": "Catálogo e predefinições provisórios: a série A/B no M1 Max ainda está em andamento. Só números medidos, com fonte; «A/B 11/12» — ab_results.md (base base_plus6 ×2, ruído ~1,7 ms de quadro e ~1,9 ms de gpu_ms por execução), «legenda» — m1max-legend.md (builds antigos, não comparar com os números atuais).",
-  "en-GB": "Catalogue and presets are provisional: the A/B series on the M1 Max is still running. Measured numbers only, with their source; «A/B 11 Dec» — ab_results.md (base base_plus6 ×2, noise ~1.7 ms of frame and ~1.9 ms of gpu_ms a run), «legend» — m1max-legend.md (older builds, not comparable with today's numbers)."
+  "ru": "Каталог для v0.1.0: серия A/B на M1 Max для этой версии закончена. Цифры — только измеренные, с источником; «A/B 11.12» — ab_results.md (база base2: base_plus6 ×2 + base2_long, шум ~2,3 мс кадра и ~3,2 мс gpu_ms на забег), «легенда» — m1max-legend.md (старые сборки, с текущими числами не сравнивать). «Не доказан» — эффект не вышел за шум или не мерился.",
+  "pt-BR": "Catálogo da v0.1.0: a série A/B no M1 Max para esta versão terminou. Só números medidos, com fonte; «A/B 11/12» — ab_results.md (base base2: base_plus6 ×2 + base2_long, ruído ~2,3 ms de quadro e ~3,2 ms de gpu_ms por execução), «legenda» — m1max-legend.md (builds antigos, não comparar com os números atuais). «Não comprovado» — o efeito não passou do ruído ou não foi medido.",
+  "en-GB": "Catalogue for v0.1.0: the A/B series on the M1 Max is finished for this version. Measured numbers only, with their source; «A/B 11 Dec» — ab_results.md (base base2: base_plus6 ×2 + base2_long, noise ~2.3 ms of frame and ~3.2 ms of gpu_ms a run), «legend» — m1max-legend.md (older builds, not comparable with today's numbers). «Unproven» — the effect stayed within the noise or was not measured."
  },
  "categories": [
   {
@@ -498,26 +498,26 @@
    "ru": {
     "title": "Ожидание только перед фрагментами",
     "what": "Render pass ждёт забор только перед фрагментной стадией, а не перед вершинной.",
-    "gives": "Легенда: −1,9 мс при выводе 720p (71e49fce).",
-    "not_gives": "Легенда, 1080p: уровень 3 хуже — 74,60 против 71,25 и 78,80 против 71,70 (старая сборка). В текущей базе стоит 3; A/B 0 против 3 — первый в очереди.",
-    "risks": "Выключение безопасно (это умолчание).",
-    "source": "легенда 2, 5.3 п.10; ab_results раздел 9"
+    "gives": "A/B 11.12, три забега без него: в сопоставимых по draws окнах gpu_ms −4,3 мс днём, +1,1 и +3,2 мс в ночных сценах — в среднем ≈ 0; модель +0,02 мс (−5,7..+5,7). Кадр — шум.",
+    "not_gives": "Ускорения на 1080p не доказано. Знак зависит от сцены. rend_ms для него не показатель: при уровне 3 он включает перекрытое ожидание.",
+    "risks": "Выключение безопасно (это умолчание). В базе v0.1.0 оставлен: база мерилась с ним. В v0.1.1 снимается только вместе с CLAMP_NO_SPLIT.",
+    "source": "A/B 11.12 (no_rr_frag, no_rr_frag_day ×2); ab_results 00.5, 0.6"
    },
    "pt-BR": {
     "title": "Espera só antes dos fragmentos",
     "what": "Um render pass espera o fence só antes do estágio de fragmentos, não antes dos vértices.",
-    "gives": "Legenda: −1,9 ms com saída 720p (71e49fce).",
-    "not_gives": "Legenda, 1080p: nível 3 pior — 74,60 contra 71,25 e 78,80 contra 71,70 (build antigo). A base atual usa 3; o A/B 0 contra 3 é o primeiro da fila.",
-    "risks": "Desligar é seguro (é o padrão).",
-    "source": "legenda 2, 5.3.10; ab_results seção 9"
+    "gives": "A/B 11/12, três execuções sem ele: em janelas comparáveis por draws, gpu_ms −4,3 ms de dia, +1,1 e +3,2 ms em cenas noturnas — em média ≈ 0; modelo +0,02 ms (−5,7..+5,7). Quadro — ruído.",
+    "not_gives": "Ganho em 1080p não comprovado. O sinal depende da cena. rend_ms não serve para ele: com nível 3 inclui espera sobreposta.",
+    "risks": "Desligar é seguro (é o padrão). Fica na base da v0.1.0: a base foi medida com ele. Na v0.1.1 sai só junto com CLAMP_NO_SPLIT.",
+    "source": "A/B 11/12 (no_rr_frag, no_rr_frag_day ×2); ab_results 00.5, 0.6"
    },
    "en-GB": {
     "title": "Wait before fragments only",
     "what": "A render pass waits for the fence only before its fragment stage, not before its vertex stage.",
-    "gives": "Legend: −1.9 ms at a 720p output (71e49fce).",
-    "not_gives": "Legend, 1080p: level 3 worse — 74.60 against 71.25 and 78.80 against 71.70 (older build). The current base has 3; A/B 0 against 3 is first in the queue.",
-    "risks": "Turning it off is safe (it is the default).",
-    "source": "legend 2, 5.3.10; ab_results section 9"
+    "gives": "A/B 11 Dec, three runs without it: in windows matched by draws, gpu_ms −4.3 ms by day, +1.1 and +3.2 ms in night scenes — about 0 on average; model +0.02 ms (−5.7..+5.7). Frame time — noise.",
+    "not_gives": "No proven gain at 1080p. The sign depends on the scene. rend_ms is no measure for it: at level 3 it includes overlapped waiting.",
+    "risks": "Turning it off is safe (it is the default). Kept in the v0.1.0 base: the base was measured with it. In v0.1.1 it goes only together with CLAMP_NO_SPLIT.",
+    "source": "A/B 11 Dec (no_rr_frag, no_rr_frag_day ×2); ab_results 00.5, 0.6"
    }
   },
   {
@@ -527,30 +527,30 @@
    "off": "0",
    "default": "0",
    "category": "gpu",
-   "status": "risky",
+   "status": "unproven",
    "ru": {
     "title": "Clamp без разрыва энкодера",
     "what": "Indirect dispatch с ограничением без разрыва compute-энкодера (барьер вместо нового энкодера).",
-    "gives": "Меньше разрывов энкодеров (в логе: splits 0). Скорость не измерена.",
-    "not_gives": "—",
-    "risks": "Опирается на то, что барьер упорядочивает чтение indirect-аргументов; комментарий моста говорит обратное. Подозреваемый по code 3 и по корректности.",
-    "source": "легенда 5.1, 5.6"
+    "gives": "Меньше разрывов энкодеров: без него ~106 разрывов за кадр («indirect split»), с ним 0. A/B 11.12: без него кадр +0,4 мс, gpu_ms −2,1 мс — шум.",
+    "not_gives": "Ускорения не доказано: ожидавшиеся ~2 мс одним коротким забегом не различить.",
+    "risks": "Опирается на то, что барьер упорядочивает чтение indirect-аргументов; комментарий моста говорит обратное. Code 3 при загрузке случился и без него (no_clamp_nosplit, 1,3 мин) — причина не он; про сбои на 9–16-й минуте данных нет. В v0.1.1 снимается только вместе с RR_FRAG_WAIT.",
+    "source": "A/B 11.12 (no_clamp_nosplit); ab_results 00.6; легенда 5.1, 5.6"
    },
    "pt-BR": {
     "title": "Clamp sem quebrar o encoder",
     "what": "Um dispatch indireto com clamp não quebra o encoder de compute (uma barreira em vez de um encoder novo).",
-    "gives": "Menos quebras de encoder (log: splits 0). Velocidade não medida.",
-    "not_gives": "—",
-    "risks": "Depende de a barreira ordenar a leitura dos argumentos indiretos; o comentário da própria ponte diz o contrário. Suspeito de code 3 e de correção.",
-    "source": "legenda 5.1, 5.6"
+    "gives": "Menos quebras de encoder: sem ele ~106 quebras por quadro («indirect split»), com ele 0. A/B 11/12: sem ele quadro +0,4 ms, gpu_ms −2,1 ms — ruído.",
+    "not_gives": "Ganho não comprovado: os ~2 ms esperados não se distinguem numa execução curta.",
+    "risks": "Depende de a barreira ordenar a leitura dos argumentos indiretos; o comentário da própria ponte diz o contrário. Um code 3 no carregamento aconteceu também sem ele (no_clamp_nosplit, 1,3 min) — não é a causa; sobre falhas no 9º–16º minuto não há dados. Na v0.1.1 sai só junto com RR_FRAG_WAIT.",
+    "source": "A/B 11/12 (no_clamp_nosplit); ab_results 00.6; legenda 5.1, 5.6"
    },
    "en-GB": {
     "title": "Clamp without encoder split",
     "what": "An indirect dispatch with a clamp does not break the compute encoder (a barrier instead of a new encoder).",
-    "gives": "Fewer encoder splits (log: splits 0). Speed not measured.",
-    "not_gives": "—",
-    "risks": "Relies on a barrier ordering the read of indirect arguments; the bridge's own comment says otherwise. A code 3 and correctness suspect.",
-    "source": "legend 5.1, 5.6"
+    "gives": "Fewer encoder splits: without it ~106 splits a frame («indirect split»), with it 0. A/B 11 Dec: without it frame +0.4 ms, gpu_ms −2.1 ms — noise.",
+    "not_gives": "No proven gain: the ~2 ms expected cannot be told apart in one short run.",
+    "risks": "Relies on a barrier ordering the read of indirect arguments; the bridge's own comment says otherwise. A code 3 at load happened without it too (no_clamp_nosplit, 1.3 min) — it is not the cause; there are no data on failures at minutes 9–16. In v0.1.1 it goes only together with RR_FRAG_WAIT.",
+    "source": "A/B 11 Dec (no_clamp_nosplit); ab_results 00.6; legend 5.1, 5.6"
    }
   },
   {
@@ -1165,26 +1165,26 @@
    "ru": {
     "title": "Быстрый стриминг (5 частей)",
     "what": "Включает пять частей стриминга: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
-    "gives": "Не измерен отдельно; ожидается в upload_ms и heap_sync, в кадре скорее шум.",
-    "not_gives": "—",
-    "risks": "WRAP_CACHE — подозреваемый по code 3. Без UPLOAD_QUEUE слабеет VIEWED_FAST.",
-    "source": "легенда 5.1, 5.3 п.5, 7"
+    "gives": "A/B 11.12, без него, в окнах с движением: upload_ms +1,7 мс, CPU-сторона кадра +4,7 мс, кадр +0,2 мс (шум). Сырые −7 мс кадра без него — нагрузка: персонаж 70% забега стоял.",
+    "not_gives": "На GPU не действует. Выигрыш в кадре одним забегом не доказан.",
+    "risks": "WRAP_CACHE — подозреваемый по code 3 (13,5 мин без него — без code 3, этого мало). Без UPLOAD_QUEUE слабеет VIEWED_FAST. Code 9 посреди игры был и с ним, и без него.",
+    "source": "A/B 11.12 (no_stream_fast); ab_results 00.4; легенда 5.1, 5.3 п.5, 7"
    },
    "pt-BR": {
     "title": "Streaming rápido (5 partes)",
     "what": "Liga cinco partes do streaming: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
-    "gives": "Não medido sozinho; esperado em upload_ms e heap_sync, no quadro provavelmente ruído.",
-    "not_gives": "—",
-    "risks": "WRAP_CACHE é suspeito de code 3. Sem UPLOAD_QUEUE, VIEWED_FAST faz menos.",
-    "source": "legenda 5.1, 5.3.5, 5.3.7"
+    "gives": "A/B 11/12, sem ele, em janelas com movimento: upload_ms +1,7 ms, lado de CPU do quadro +4,7 ms, quadro +0,2 ms (ruído). Os −7 ms brutos sem ele vêm da carga: o personagem ficou parado 70% da execução.",
+    "not_gives": "Não age na GPU. Ganho no quadro não comprovado com uma execução.",
+    "risks": "WRAP_CACHE é suspeito de code 3 (13,5 min sem ele, sem code 3 — é pouco). Sem UPLOAD_QUEUE, VIEWED_FAST faz menos. Code 9 no meio do jogo aconteceu com e sem ele.",
+    "source": "A/B 11/12 (no_stream_fast); ab_results 00.4; legenda 5.1, 5.3.5, 5.3.7"
    },
    "en-GB": {
     "title": "Fast streaming (5 parts)",
     "what": "Turns on five streaming parts: WRAP_DIR, WRAP_CACHE, UPLOAD_QUEUE, HASH_ONE_PASS, DETILE_MACRO.",
-    "gives": "Not measured alone; expected in upload_ms and heap_sync, the frame most likely noise.",
-    "not_gives": "—",
-    "risks": "WRAP_CACHE is a code 3 suspect. Without UPLOAD_QUEUE, VIEWED_FAST does less.",
-    "source": "legend 5.1, 5.3.5, 5.3.7"
+    "gives": "A/B 11 Dec, without it, in windows with movement: upload_ms +1.7 ms, CPU side of the frame +4.7 ms, frame +0.2 ms (noise). The raw −7 ms frame without it came from the load: the character stood still for 70% of the run.",
+    "not_gives": "Does nothing on the GPU. No frame gain proven in one run.",
+    "risks": "WRAP_CACHE is a code 3 suspect (13.5 min without it, no code 3 — too little to tell). Without UPLOAD_QUEUE, VIEWED_FAST does less. A code 9 during play happened both with it and without it.",
+    "source": "A/B 11 Dec (no_stream_fast); ab_results 00.4; legend 5.1, 5.3.5, 5.3.7"
    }
   },
   {
@@ -1200,7 +1200,7 @@
    "ru": {
     "title": "Каталог обёрток",
     "what": "Обёртки памяти ищутся через каталог страниц.",
-    "gives": "Не измерено отдельно.",
+    "gives": "Отдельно не мерился; все пять вместе — см. STREAM_FAST (A/B 11.12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs (лог STREAM_FAST)"
@@ -1208,7 +1208,7 @@
    "pt-BR": {
     "title": "Diretório de wrappers",
     "what": "Os wrappers de memória são achados por um diretório de páginas.",
-    "gives": "Não medido sozinho.",
+    "gives": "Não medido sozinho; as cinco juntas — veja STREAM_FAST (A/B 11/12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs (log do STREAM_FAST)"
@@ -1216,7 +1216,7 @@
    "en-GB": {
     "title": "Wrapper directory",
     "what": "Memory wrappers are found through a page directory.",
-    "gives": "Not measured alone.",
+    "gives": "Not measured alone; all five together — see STREAM_FAST (A/B 11 Dec).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs (STREAM_FAST log)"
@@ -1235,7 +1235,7 @@
    "ru": {
     "title": "Кэш обёрток",
     "what": "Больший кэш обёрток.",
-    "gives": "Не измерено отдельно.",
+    "gives": "Отдельно не мерился; все пять вместе — см. STREAM_FAST (A/B 11.12).",
     "not_gives": "—",
     "risks": "Подозреваемый по code 3 (легенда 5.6).",
     "source": "streaming.rs; легенда 5.6"
@@ -1243,7 +1243,7 @@
    "pt-BR": {
     "title": "Cache de wrappers",
     "what": "Um cache de wrappers maior.",
-    "gives": "Não medido sozinho.",
+    "gives": "Não medido sozinho; as cinco juntas — veja STREAM_FAST (A/B 11/12).",
     "not_gives": "—",
     "risks": "Suspeito de code 3 (legenda 5.6).",
     "source": "streaming.rs; legenda 5.6"
@@ -1251,7 +1251,7 @@
    "en-GB": {
     "title": "Wrapper cache",
     "what": "A larger wrapper cache.",
-    "gives": "Not measured alone.",
+    "gives": "Not measured alone; all five together — see STREAM_FAST (A/B 11 Dec).",
     "not_gives": "—",
     "risks": "A code 3 suspect (legend 5.6).",
     "source": "streaming.rs; legend 5.6"
@@ -1270,7 +1270,7 @@
    "ru": {
     "title": "Очередь первых загрузок",
     "what": "Первые загрузки ставятся в очередь один раз; новые видимые текстуры собираются в просмотре кадра.",
-    "gives": "Не измерено отдельно. Нужна VIEWED_FAST, чтобы снять ожидание потоков heap sync.",
+    "gives": "Отдельно не мерился; все пять вместе — см. STREAM_FAST (A/B 11.12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs; легенда 5.3 п.7"
@@ -1278,7 +1278,7 @@
    "pt-BR": {
     "title": "Fila de primeiros uploads",
     "what": "Os primeiros uploads entram na fila uma vez; texturas vistas pela primeira vez são reunidas na varredura do quadro.",
-    "gives": "Não medido sozinho. VIEWED_FAST precisa dele para tirar a espera das threads de heap sync.",
+    "gives": "Não medido sozinho; as cinco juntas — veja STREAM_FAST (A/B 11/12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs; legenda 5.3.7"
@@ -1286,7 +1286,7 @@
    "en-GB": {
     "title": "First-upload queue",
     "what": "First uploads are queued once; newly viewed textures are gathered in the frame's look.",
-    "gives": "Not measured alone. VIEWED_FAST needs it to lift the heap sync threads' wait.",
+    "gives": "Not measured alone; all five together — see STREAM_FAST (A/B 11 Dec).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs; legend 5.3.7"
@@ -1305,7 +1305,7 @@
    "ru": {
     "title": "Хеш за один проход",
     "what": "Первые загрузки хешируются за один проход.",
-    "gives": "Не измерено отдельно.",
+    "gives": "Отдельно не мерился; все пять вместе — см. STREAM_FAST (A/B 11.12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs"
@@ -1313,7 +1313,7 @@
    "pt-BR": {
     "title": "Hash em uma passada",
     "what": "Os primeiros uploads são hasheados em uma passada.",
-    "gives": "Não medido sozinho.",
+    "gives": "Não medido sozinho; as cinco juntas — veja STREAM_FAST (A/B 11/12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs"
@@ -1321,7 +1321,7 @@
    "en-GB": {
     "title": "One-pass hash",
     "what": "First uploads are hashed in one pass.",
-    "gives": "Not measured alone.",
+    "gives": "Not measured alone; all five together — see STREAM_FAST (A/B 11 Dec).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs"
@@ -1340,7 +1340,7 @@
    "ru": {
     "title": "Детайлинг макротайлами",
     "what": "Детайлинг макротайлами.",
-    "gives": "Не измерено отдельно.",
+    "gives": "Отдельно не мерился; все пять вместе — см. STREAM_FAST (A/B 11.12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs"
@@ -1348,7 +1348,7 @@
    "pt-BR": {
     "title": "Detiling por macro-tiles",
     "what": "Detiling por macro-tiles.",
-    "gives": "Não medido sozinho.",
+    "gives": "Não medido sozinho; as cinco juntas — veja STREAM_FAST (A/B 11/12).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs"
@@ -1356,7 +1356,7 @@
    "en-GB": {
     "title": "Macro-tile detiling",
     "what": "Detiling by macro tiles.",
-    "gives": "Not measured alone.",
+    "gives": "Not measured alone; all five together — see STREAM_FAST (A/B 11 Dec).",
     "not_gives": "—",
     "risks": "—",
     "source": "streaming.rs"
@@ -1373,7 +1373,7 @@
    "ru": {
     "title": "Грязные страницы пачками",
     "what": "Грязные страницы текстур берутся пачками (912 текстур за кадр в 2,7 пачки в логе 10.12).",
-    "gives": "Измерен вместе с HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo против base_plus4): шум.",
+    "gives": "Измерен вместе с HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo против base_plus4): шум. Работает и без STREAM_FAST (счётчики no_stream_fast, A/B 11.12).",
     "not_gives": "—",
     "risks": "Молча откатывается к одиночным взятиям при VICTORY_HOT_OPEN или VICTORY_NMT_PAGES.",
     "source": "легенда 5.1, 5.3 п.6; compare.py 10–11.12"
@@ -1381,7 +1381,7 @@
    "pt-BR": {
     "title": "Páginas sujas em lotes",
     "what": "As páginas sujas das texturas são pegas em lotes (912 texturas por quadro em 2,7 lotes no log de 10/12).",
-    "gives": "Medido junto com HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo contra base_plus4): ruído.",
+    "gives": "Medido junto com HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo contra base_plus4): ruído. Funciona também sem STREAM_FAST (contadores do no_stream_fast, A/B 11/12).",
     "not_gives": "—",
     "risks": "Volta em silêncio para pegas uma a uma com VICTORY_HOT_OPEN ou VICTORY_NMT_PAGES.",
     "source": "legenda 5.1, 5.3.6; compare.py 10–11/12"
@@ -1389,7 +1389,7 @@
    "en-GB": {
     "title": "Dirty pages in batches",
     "what": "Dirty texture pages are taken in batches (912 textures a frame in 2.7 batches in the 10 Dec log).",
-    "gives": "Measured together with HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo against base_plus4): noise.",
+    "gives": "Measured together with HOLD_RELEASE, DIRECT_READ, VIEWED_FAST (combo against base_plus4): noise. Works without STREAM_FAST too (no_stream_fast counters, A/B 11 Dec).",
     "not_gives": "—",
     "risks": "Silently falls back to single takes with VICTORY_HOT_OPEN or VICTORY_NMT_PAGES.",
     "source": "legend 5.1, 5.3.6; compare.py 10–11 Dec"
@@ -1472,7 +1472,7 @@
    "ru": {
     "title": "Чтение текстур на месте",
     "what": "Просмотренные текстуры читаются на месте, а не через ядро.",
-    "gives": "Измерен только в связке четырёх флагов: шум.",
+    "gives": "Измерен только в связке четырёх флагов: шум. Работает и без STREAM_FAST (счётчики no_stream_fast, A/B 11.12).",
     "not_gives": "—",
     "risks": "С BG_REFRESH: см. BG_REFRESH.",
     "source": "легенда 5.1; compare.py"
@@ -1480,7 +1480,7 @@
    "pt-BR": {
     "title": "Leitura direta de texturas",
     "what": "As texturas vistas são lidas no lugar, não pelo kernel.",
-    "gives": "Medido só junto com quatro chaves: ruído.",
+    "gives": "Medido só junto com quatro chaves: ruído. Funciona também sem STREAM_FAST (contadores do no_stream_fast, A/B 11/12).",
     "not_gives": "—",
     "risks": "Com BG_REFRESH: veja BG_REFRESH.",
     "source": "legenda 5.1; compare.py"
@@ -1488,7 +1488,7 @@
    "en-GB": {
     "title": "Direct texture reads",
     "what": "Viewed textures are read in place, not through the kernel.",
-    "gives": "Measured only as part of four switches: noise.",
+    "gives": "Measured only as part of four switches: noise. Works without STREAM_FAST too (no_stream_fast counters, A/B 11 Dec).",
     "not_gives": "—",
     "risks": "With BG_REFRESH: see BG_REFRESH.",
     "source": "legend 5.1; compare.py"
@@ -1516,7 +1516,7 @@
    "ru": {
     "title": "Пропуск неизменённых текстур",
     "what": "Пропускает просмотр текстур без изменившихся страниц.",
-    "gives": "Измерен только в связке четырёх флагов: шум.",
+    "gives": "Измерен только в связке четырёх флагов: шум. Работает и без STREAM_FAST (счётчики no_stream_fast, A/B 11.12).",
     "not_gives": "—",
     "risks": "—",
     "source": "легенда 5.1, 5.3 п.7"
@@ -1524,7 +1524,7 @@
    "pt-BR": {
     "title": "Pular texturas sem mudança",
     "what": "Pula a varredura de texturas sem páginas alteradas.",
-    "gives": "Medido só junto com quatro chaves: ruído.",
+    "gives": "Medido só junto com quatro chaves: ruído. Funciona também sem STREAM_FAST (contadores do no_stream_fast, A/B 11/12).",
     "not_gives": "—",
     "risks": "—",
     "source": "legenda 5.1, 5.3.7"
@@ -1532,7 +1532,7 @@
    "en-GB": {
     "title": "Skip unchanged textures",
     "what": "Skips the look at textures with no changed pages.",
-    "gives": "Measured only as part of four switches: noise.",
+    "gives": "Measured only as part of four switches: noise. Works without STREAM_FAST too (no_stream_fast counters, A/B 11 Dec).",
     "not_gives": "—",
     "risks": "—",
     "source": "legend 5.1, 5.3.7"
@@ -2055,7 +2055,7 @@
     "title": "Бюджет памяти Metal, ГБ",
     "what": "Выше этого размера устройства пустые кучи Metal отдаются сразу. play-main-mac.sh ставит 45% памяти Mac (на 32 ГБ — 14,4).",
     "gives": "A/B 11.12: в игре устройство держит 17–19 ГиБ, бюджет превышен всегда. Порога по памяти для code 3 нет (сбои при 13,8–18,2 ГиБ, без сбоев до 19,1).",
-    "not_gives": "Память не ограничивает.",
+    "not_gives": "Память не ограничивает. A/B 11.12, 22 против 14,4: heap_sync, upload, хвосты — шум. Вердикт: не поднимать; бюджет решает только, держать ли до 5 пустых куч (≤ 0,6 ГиБ).",
     "risks": "Скрипт пишет «14,4» с запятой при русской локали; мост читает atof → 14.",
     "source": "metal-bridge.sh; ab_results раздел 7"
    },
@@ -2063,7 +2063,7 @@
     "title": "Orçamento de memória Metal, GB",
     "what": "Acima desse tamanho do dispositivo, heaps Metal vazios são devolvidos na hora. O play-main-mac.sh define 45% da memória do Mac (14,4 em 32 GB).",
     "gives": "A/B 11/12: no jogo o dispositivo segura 17–19 GiB, o orçamento é sempre excedido. Sem limiar de memória para o code 3 (falhas com 13,8–18,2 GiB, nenhuma até 19,1).",
-    "not_gives": "Não limita a memória.",
+    "not_gives": "Não limita a memória. A/B 11/12, 22 contra 14,4: heap_sync, upload, caudas — ruído. Veredito: não aumentar; o orçamento só decide se guarda até 5 heaps vazios (≤ 0,6 GiB).",
     "risks": "O script escreve «14,4» com vírgula numa localidade russa; o atof da ponte lê 14. O ZverDVD sempre escreve com ponto.",
     "source": "metal-bridge.sh; ab_results seção 7"
    },
@@ -2071,7 +2071,7 @@
     "title": "Metal memory budget, GB",
     "what": "Above this device size, empty Metal heaps are returned at once. play-main-mac.sh sets 45% of the Mac's memory (14.4 on 32 GB).",
     "gives": "A/B 11 Dec: in game the device holds 17–19 GiB, the budget is always exceeded. No memory threshold for code 3 (failures at 13.8–18.2 GiB, none up to 19.1).",
-    "not_gives": "Does not limit memory.",
+    "not_gives": "Does not limit memory. A/B 11 Dec, 22 against 14.4: heap_sync, upload, tails — noise. Verdict: do not raise; the budget only decides whether up to 5 empty heaps (≤ 0.6 GiB) are kept.",
     "risks": "The script writes «14,4» with a comma in a Russian locale; the bridge's atof reads 14. ZverDVD always writes a point.",
     "source": "metal-bridge.sh; ab_results section 7"
    }
@@ -2689,11 +2689,11 @@
     "en-GB": "Recommended"
    },
    "description": {
-    "ru": "Утверждённая база ab_results.md: base_plus6 без MERGE_DRAWS. Без диагностики (A/B мерились с CPU_TIMES, GPU_TIMES, QUEUE_STATS).",
-    "pt-BR": "A base aprovada do ab_results.md: base_plus6 sem MERGE_DRAWS. Sem diagnóstico (os A/B foram medidos com CPU_TIMES, GPU_TIMES, QUEUE_STATS).",
-    "en-GB": "The approved base of ab_results.md: base_plus6 without MERGE_DRAWS. No diagnostics (the A/B runs were measured with CPU_TIMES, GPU_TIMES, QUEUE_STATS)."
+    "ru": "Итоговая база v0.1.0 (base2 в ab_results.md): три забега, 13,7 fps в среднем на выводе 1080p. Без диагностики (A/B мерились с CPU_TIMES, GPU_TIMES, QUEUE_STATS — это пресет «Диагностика»).",
+    "pt-BR": "A base final da v0.1.0 (base2 no ab_results.md): três execuções, 13,7 fps em média com saída 1080p. Sem diagnóstico (os A/B foram medidos com CPU_TIMES, GPU_TIMES, QUEUE_STATS — é a predefinição «Diagnóstico»).",
+    "en-GB": "The final base of v0.1.0 (base2 in ab_results.md): three runs, 13.7 fps on average at a 1080p output. No diagnostics (the A/B runs were measured with CPU_TIMES, GPU_TIMES, QUEUE_STATS — that is the Diagnostics preset)."
    },
-   "provisional": true,
+   "provisional": false,
    "graphics": {
     "VICTORY_OUTPUT": "1920x1080",
     "VICTORY_UI_SIZE": "1920x1080",
@@ -2734,9 +2734,9 @@
     "en-GB": "Stable"
    },
    "description": {
-    "ru": "Пока равен рекомендованному. Отличия (снятие подозреваемых по code 3) заполним после серии A/B.",
-    "pt-BR": "Por enquanto igual ao recomendado. As diferenças (tirar os suspeitos de code 3) virão depois da série A/B.",
-    "en-GB": "Equal to the recommended one for now. The differences (dropping the code 3 suspects) come after the A/B series."
+    "ru": "Пока равен рекомендованному. Отличия придут в v0.1.1: RR_FRAG_WAIT и CLAMP_NO_SPLIT по скорости нейтральны и будут сниматься только вместе, после двух длинных забегов.",
+    "pt-BR": "Por enquanto igual ao recomendado. As diferenças vêm na v0.1.1: RR_FRAG_WAIT e CLAMP_NO_SPLIT são neutros em velocidade e só sairão juntos, depois de duas execuções longas.",
+    "en-GB": "Equal to the recommended one for now. The differences come in v0.1.1: RR_FRAG_WAIT and CLAMP_NO_SPLIT are neutral for speed and will be taken out only together, after two long runs."
    },
    "provisional": true,
    "base": "recommended",
@@ -2754,7 +2754,7 @@
     "pt-BR": "Recomendado + CPU_TIMES, GPU_TIMES, QUEUE_STATS: assim foram feitas as execuções A/B, o compare.py as lê.",
     "en-GB": "Recommended + CPU_TIMES, GPU_TIMES, QUEUE_STATS: the A/B runs were made like this, compare.py reads them."
    },
-   "provisional": true,
+   "provisional": false,
    "base": "recommended",
    "values": {
     "VICTORY_METAL_CPU_TIMES": "1",

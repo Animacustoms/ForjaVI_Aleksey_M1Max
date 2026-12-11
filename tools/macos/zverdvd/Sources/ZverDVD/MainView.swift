@@ -165,9 +165,11 @@ struct MainView: View {
                 }
                 if let p = model.catalog?.preset(model.currentPreset) {
                     Text(p.description(model.lang)).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    if p.provisional {
+                        Label(t("preset.provisional"), systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                 }
-                Label(t("preset.provisional"), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
                 ForEach(model.warnings.filter { !$0.info }.prefix(3)) { w in
                     Label(w.message, systemImage: "exclamationmark.octagon").font(.caption).foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)

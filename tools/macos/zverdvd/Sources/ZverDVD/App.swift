@@ -102,6 +102,8 @@ enum Snapshot {
         if let exe { model.settings.exePath = exe }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? await Task.sleep(for: .milliseconds(400))
+        // What "Copy the command" gives for the default (Recommended) settings, to check against a dry run.
+        try? (model.command + "\n").write(toFile: dir + "/command.txt", atomically: true, encoding: .utf8)
         var written: [String] = []
         for lang in Lang.allCases {
             model.settings.language = lang.rawValue
