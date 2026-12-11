@@ -41,6 +41,11 @@ export WINEDLLPATH="$R/target/$B:${WINEDLLPATH:-}"
 d VICTORY_MSC_LIB "$R/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
 d VICTORY_NATIVE_CLEAR_LOOPS 1;           d VICTORY_NATIVE_SSE4A 1
 
+# FORJAVI_DRY_RUN=1: nothing is stopped, waited for, logged or started; tools/macos/victory.sh prints the environment
+# and the command the game would get.
+if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+    exec tools/macos/play-main-mac.sh "$exe" --console series-s
+fi
 # The run before must be gone, not only told to go: a victory.exe still unloading keeps its GPU memory counted, and a
 # game started beside it ran into the accelerator's limit and froze macOS (10 December). Its wineserver is told to
 # end, then both are waited for (3 minutes at most; then nothing is started).

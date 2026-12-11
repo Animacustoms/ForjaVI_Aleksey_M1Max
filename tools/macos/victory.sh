@@ -37,14 +37,20 @@ if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
     # A build product of this checkout, as its target/ holds them.
     helper="$ROOT/target/dxc-d3dmetal"
     mkdir -p "$ROOT/target"
-    if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
+    if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+        # Not built in a dry run: named as a run would name it once built.
+        [ -x "$helper" ] && [ ! tools/macos/dxc-d3dmetal.sh -nt "$helper" ] ||
+            echo "victory.sh: dry run: $helper would be built first" >&2
+    elif [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
         sh tools/macos/dxc-d3dmetal.sh "$helper" || helper=
     fi
     if [ -n "$helper" ]; then
         export DXC_LIB VICTORY_HELPER_DXC="$helper"
     fi
 fi
-if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
+if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+    : # nothing is built in a dry run
+elif [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
 else
     cargo build --quiet --release -p victory --target "$TARGET"
@@ -88,9 +94,19 @@ export ROSETTA_ADVERTISE_AVX=1
 # the file VICTORY_METAL_BOX names.
 set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
 if [ "${VICTORY_METAL:-0}" = 1 ]; then
-    cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
+    [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
     export VICTORY_METAL_BOX="$target_dir/metal-box.txt"
-    rm -f "$VICTORY_METAL_BOX" "${VICTORY_METAL_BOX%.txt}.claimed"
+    [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || rm -f "$VICTORY_METAL_BOX" "${VICTORY_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libvictory_metal_host.dylib" "$@"
+fi
+# FORJAVI_DRY_RUN=1: the game's environment (the VICTORY_ variables, then Wine's and the others this chain sets) and
+# its command, one argument a line; nothing is started.
+if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+    echo "# environment"
+    env | grep '^VICTORY_' | LC_ALL=C sort
+    env | grep -E '^(WINE[A-Z]*|ROSETTA_ADVERTISE_AVX|DXC_LIB)=' | LC_ALL=C sort
+    echo "# command"
+    for a in "$@"; do printf '%s\n' "$a"; done
+    exit 0
 fi
 exec "$@"
