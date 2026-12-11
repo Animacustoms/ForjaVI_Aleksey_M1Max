@@ -1,14 +1,14 @@
 import AppKit
-import ForjaCore
+import ZverCore
 import SwiftUI
 
 @main
-struct ForjaLauncherApp: App {
+struct ZverDVDApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @State private var model = LauncherModel(snapshot: Snapshot.folder != nil)
 
     var body: some Scene {
-        Window("ForjaVI Launcher", id: "main") {
+        Window("ZverDVD", id: "main") {
             MainWithFlags(model: model)
         }
         .windowResizability(.contentSize)

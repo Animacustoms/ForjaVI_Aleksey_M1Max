@@ -1,4 +1,4 @@
-import ForjaCore
+import ZverCore
 import SwiftUI
 
 struct FlagsView: View {

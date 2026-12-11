@@ -1,8 +1,8 @@
 import Foundation
 
-/// What the launcher keeps between runs (~/Library/Application Support/ForjaLauncher/settings.json).
+/// What ZverDVD keeps between runs (~/Library/Application Support/ZverDVD/settings.json).
 public struct Settings: Codable, Equatable, Sendable {
-    /// The ForjaVI checkout (the folder with tools/macos/forjavi-play.sh); empty: found from where the app is.
+    /// The repository checkout (the folder with tools/macos/forjavi-play.sh); empty: found from where the app is.
     public var repoRoot: String = ""
     /// "system", "ru", "pt-BR" or "en-GB".
     public var language: String = "system"
@@ -61,13 +61,18 @@ public struct Settings: Codable, Equatable, Sendable {
         flags.removeValue(forKey: "VICTORY_TIME_STEP_MAX")
     }
 
-    public static var fileURL: URL {
+    public static var fileURL: URL { file(in: "ZverDVD") }
+
+    /// Where the launcher kept its settings before it was called ZverDVD; read only while fileURL does not exist.
+    public static var oldFileURL: URL { file(in: "ForjaLauncher") }
+
+    static func file(in folder: String) -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("ForjaLauncher", isDirectory: true).appendingPathComponent("settings.json")
+        return base.appendingPathComponent(folder, isDirectory: true).appendingPathComponent("settings.json")
     }
 
     public static func load() -> Settings? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        guard let data = (try? Data(contentsOf: fileURL)) ?? (try? Data(contentsOf: oldFileURL)) else { return nil }
         return try? JSONDecoder().decode(Settings.self, from: data)
     }
 

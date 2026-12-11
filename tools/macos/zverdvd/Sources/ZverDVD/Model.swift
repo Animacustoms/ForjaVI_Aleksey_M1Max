@@ -1,5 +1,5 @@
 import AppKit
-import ForjaCore
+import ZverCore
 import Foundation
 import Observation
 import UniformTypeIdentifiers
@@ -71,7 +71,7 @@ final class LauncherModel {
             return r
         }
         if let repo = findRepo() {
-            let built = URL(fileURLWithPath: repo).appendingPathComponent("tools/macos/launcher/build/ForjaLauncher.app/Contents/Resources")
+            let built = URL(fileURLWithPath: repo).appendingPathComponent("tools/macos/zverdvd/build/ZverDVD.app/Contents/Resources")
             if FileManager.default.fileExists(atPath: built.appendingPathComponent("en-GB.lproj").path) { return built }
         }
         return nil
@@ -111,7 +111,7 @@ final class LauncherModel {
     }
 
     func reloadCatalog() {
-        let candidates = [repo.isEmpty ? nil : inRepo("tools/macos/launcher/flags.json"),
+        let candidates = [repo.isEmpty ? nil : inRepo("tools/macos/zverdvd/flags.json"),
                           Bundle.main.url(forResource: "flags", withExtension: "json")?.path].compactMap { $0 }
         for path in candidates where FileManager.default.fileExists(atPath: path) {
             do {

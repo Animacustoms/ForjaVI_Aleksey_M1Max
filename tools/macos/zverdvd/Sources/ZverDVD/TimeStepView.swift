@@ -1,4 +1,4 @@
-import ForjaCore
+import ZverCore
 import SwiftUI
 
 /// The game-time slow-down slider (VICTORY_TIME_STEP_MAX), apart from Extra flags.

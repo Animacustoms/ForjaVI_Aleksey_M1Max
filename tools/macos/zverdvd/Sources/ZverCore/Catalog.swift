@@ -18,7 +18,7 @@ public struct LText: Decodable, Hashable, Sendable {
     public var isComplete: Bool { Lang.allCases.allSatisfy { !(byLang[$0.rawValue] ?? "").isEmpty } }
 }
 
-/// tools/macos/launcher/flags.json: the switches the launcher knows, with what is known of them.
+/// tools/macos/zverdvd/flags.json: the switches the launcher knows, with what is known of them.
 public struct Catalog: Decodable, Sendable {
     public var version: Int
     public var updated: String

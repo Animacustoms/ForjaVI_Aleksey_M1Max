@@ -1,14 +1,14 @@
 import Foundation
 import XCTest
-@testable import ForjaCore
+@testable import ZverCore
 
-/// The launcher folder (tools/macos/launcher), found from this file.
+/// The ZverDVD folder (tools/macos/zverdvd), found from this file.
 private let launcher = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
 /// The compiled Localizable.xcstrings in a temporary folder (as build.sh puts it into the app), or nil.
 private let compiledStrings: URL? = {
-    let out = FileManager.default.temporaryDirectory.appendingPathComponent("forja-launcher-tests-\(getpid())")
+    let out = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-tests-\(getpid())")
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
@@ -141,7 +141,7 @@ final class LanguageTests: XCTestCase {
                 XCTAssertFalse(value.isEmpty, "\(key) has no \(lang.rawValue)")
             }
         }
-        let sources = launcher.appendingPathComponent("Sources/ForjaLauncher")
+        let sources = launcher.appendingPathComponent("Sources/ZverDVD")
         var used = Set<String>()
         for file in try FileManager.default.contentsOfDirectory(atPath: sources.path) where file.hasSuffix(".swift") {
             let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
