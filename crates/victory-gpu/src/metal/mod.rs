@@ -10,6 +10,7 @@
 mod bridge;
 pub(crate) mod discards;
 pub(crate) mod format;
+mod frame_hist;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
@@ -447,6 +448,9 @@ struct Presenting {
     worst_ns: u64,
     under5: u32,
     under8: u32,
+    /// mac: the frames since the report by their time (the frame line's
+    /// `frame_hist`, for a run's 1% low).
+    hist: frame_hist::Hist,
 }
 
 /// How often the frame line is written.
@@ -484,6 +488,7 @@ impl Metal {
             p.worst_ns = p.worst_ns.max(ns);
             p.under5 += u32::from(ns > 200_000_000);
             p.under8 += u32::from(ns > 125_000_000);
+            p.hist.add(ns);
         }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
@@ -502,6 +507,8 @@ impl Metal {
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let waits = waits::line(&waits::take(), frames);
             let (bytes, wraps, ..) = memory::counts();
+            // Draws and dispatches left out for want of a pipeline: not made yet, refused.
+            let [unmade, refused] = crate::pipeline::take_left_out();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             upload_stats::log(frames);
@@ -529,11 +536,19 @@ impl Metal {
                 wrapped_mib = bytes >> 20,
                 wraps,
                 pipelines = ?crate::pipeline::metal::made(),
+                // Pipelines queued and not made now; and per frame, the draws and dispatches left out
+                // because theirs was not made yet (the price of a short `VICTORY_PIPELINE_WAIT_MS`
+                // and of not waiting twice, `pipeline::make`), or was refused, not translated or skipped.
+                pipelines_waiting = crate::pipeline::making(),
+                skipped_unmade = format_args!("{:.2}", unmade as f64 / frames),
+                skipped_refused = format_args!("{:.2}", refused as f64 / frames),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
                 under5 = p.under5,
                 under8 = p.under8,
+                // The frames by their time: `<under this many ms>:<frames>`, the last `+` (`frame_hist`).
+                frame_hist = %p.hist.text(),
                 // Per frame: CPU time outside the GPU's command buffers, milliseconds/spans (`waits`).
                 waits = %waits,
                 "metal frame summary"
@@ -557,6 +572,7 @@ impl Metal {
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.worst_ns, p.under5, p.under8) = (0, 0, 0);
+            p.hist = frame_hist::Hist::default();
         }
     }
 

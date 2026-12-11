@@ -1130,6 +1130,24 @@ pub fn waiting() -> u64 {
     making()
 }
 
+/// mac: a draw or dispatch with title pipeline `this` is left out because
+/// its Metal pipeline is not there; counted for the Metal frame line
+/// ([`take_left_out`]). Log only.
+#[cfg(windows)]
+pub(crate) fn note_left_out(this: This) {
+    if !this.is_null() {
+        make::note_left_out(&pipeline(this).host);
+    }
+}
+
+/// mac: the draws and dispatches left out since the last call for a
+/// pipeline not made yet, and for one refused, not translated or skipped
+/// (the Metal frame line's `skipped_unmade` and `skipped_refused`).
+#[cfg(windows)]
+pub(crate) fn take_left_out() -> [u64; 2] {
+    make::take_left_out()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

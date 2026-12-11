@@ -52,6 +52,22 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // mac: the switches as this process reads them, one a line at the start
+    // of the log: a switch a shortcut dropped or a launcher overrode shows
+    // here, where the command that was typed says otherwise. Log only.
+    if execute {
+        let mut switches: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                name.starts_with("VICTORY_").then(|| (name, value.to_string_lossy().into_owned()))
+            })
+            .collect();
+        switches.sort();
+        println!("switches       {} VICTORY_ variables in this process's environment", switches.len());
+        for (name, value) in &switches {
+            println!("switch         {name}={value}");
+        }
+    }
     if execute {
         // Before the host's own memory (the image read below, the GPU
         // device, the caches) takes the space the title's 32-bit memory needs.

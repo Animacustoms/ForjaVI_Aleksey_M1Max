@@ -328,6 +328,30 @@ pub(crate) fn state(p: &Pending) -> Option<bool> {
     p.made.get().map(Option::is_some)
 }
 
+/// mac: draws and dispatches left out because their pipeline was not there
+/// ([`note_left_out`]), since the last [`take_left_out`]: not made yet, and
+/// refused, not translated or skipped. For the Metal frame line: what the
+/// short wait for pipelines (`VICTORY_PIPELINE_WAIT_MS`, [`wait_within`])
+/// costs in draws is seen nowhere else. Log only.
+static LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a draw or dispatch left out for want of `p`'s pipeline, by
+/// [`state`] (nothing for one that is made: the draw went for another
+/// reason).
+pub(crate) fn note_left_out(p: &Pending) {
+    match state(p) {
+        None => LEFT_OUT[0].fetch_add(1, Ordering::Relaxed),
+        Some(false) => LEFT_OUT[1].fetch_add(1, Ordering::Relaxed),
+        Some(true) => return,
+    };
+}
+
+/// The draws and dispatches [`note_left_out`] counted since the last call:
+/// with a pipeline not made yet, and with one refused.
+pub(crate) fn take_left_out() -> [u64; 2] {
+    std::array::from_fn(|i| LEFT_OUT[i].swap(0, Ordering::Relaxed))
+}
+
 /// Queues `p` for the workers: once, and once more ahead of the early
 /// starts if a draw waits for it (`now`) while it is still queued.
 fn start(p: &Arc<Pending>, now: bool) {
@@ -682,6 +706,23 @@ mod tests {
         assert!(frames.leave(6, Instant::now()).is_some());
         // No waiting allowed at all (`VICTORY_PIPELINE_WAIT_MS=0`): none.
         assert_eq!(wait_within(&other, 7, Duration::ZERO, &frames), Duration::ZERO);
+    }
+
+    /// A draw left out is counted by what its pipeline is: not made yet,
+    /// or refused (here: made from no shaders); one that is made, not at all.
+    #[test]
+    fn draws_left_out_are_counted_by_the_pipelines_state() {
+        // (Other tests count none: only these.)
+        let _ = take_left_out();
+        let p = Pending::new(Vec::new(), None, &[]);
+        note_left_out(&p);
+        note_left_out(&p);
+        assert_eq!(take_left_out(), [2, 0], "not made yet");
+        p.make();
+        assert_eq!(state(&p), Some(false));
+        note_left_out(&p);
+        assert_eq!(take_left_out(), [0, 1], "refused");
+        assert_eq!(take_left_out(), [0, 0], "taken");
     }
 
     /// A pipeline made while a draw waits for it ends the wait, and what

@@ -1538,7 +1538,11 @@ impl Recording {
         expand: Option<(u32, u32)>,
         pullable: bool,
     ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute) else {
+            // mac: counted for the frame line (`skipped_unmade`, `skipped_refused`).
+            crate::pipeline::note_left_out(self.pipeline as This);
+            return None;
+        };
         let pull = if pullable && p.mesh { self.pull_variant() } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -2290,6 +2294,8 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            // mac: counted for the frame line, as a draw is (`bind_draw_with`).
+            crate::pipeline::note_left_out(r.pipeline as This);
             return;
         };
         r.flush_pending_clears(ClearWhy::Dispatch);
@@ -3112,6 +3118,8 @@ impl Recording {
         }
         if kind == 2 {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
+                // mac: counted for the frame line, as a draw is (`bind_draw_with`).
+                crate::pipeline::note_left_out(self.pipeline as This);
                 return true;
             };
             self.flush_pending_clears(ClearWhy::IndirectDispatch);
