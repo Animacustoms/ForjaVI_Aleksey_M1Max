@@ -1690,7 +1690,7 @@
    "ru": {
     "title": "Представления в записи",
     "what": "Представления записываются целиком в записи, без таблицы и её замка. Ставит play-main-mac.sh.",
-    "gives": "Комментарий скрипта: M5 Pro 24 ГБ, сцена с лодкой 91,6 → 45,9 мс (не наш Mac).",
+    "gives": "Комментарий скрипта: M5 Pro 24 ГБ, тяжёлая сцена 91,6 → 45,9 мс (не наш Mac).",
     "not_gives": "На M1 Max не измерено.",
     "risks": "Низкий.",
     "source": "play-main-mac.sh"
@@ -1698,7 +1698,7 @@
    "pt-BR": {
     "title": "Views embutidas",
     "what": "As views são gravadas inteiras nos registros, sem a tabela e a sua trava. Definido pelo play-main-mac.sh.",
-    "gives": "Comentário do script: M5 Pro 24 GB, cena do barco 91,6 → 45,9 ms (não é o nosso Mac).",
+    "gives": "Comentário do script: M5 Pro 24 GB, cena pesada 91,6 → 45,9 ms (não é o nosso Mac).",
     "not_gives": "Não medido no M1 Max.",
     "risks": "Baixo.",
     "source": "play-main-mac.sh"
@@ -1706,7 +1706,7 @@
    "en-GB": {
     "title": "Inline views",
     "what": "Views are written whole into records, without the table and its lock. Set by play-main-mac.sh.",
-    "gives": "The script's comment: M5 Pro 24 GB, boat scene 91.6 → 45.9 ms (not our Mac).",
+    "gives": "The script's comment: M5 Pro 24 GB, heavy scene 91.6 → 45.9 ms (not our Mac).",
     "not_gives": "Not measured on the M1 Max.",
     "risks": "Low.",
     "source": "play-main-mac.sh"
@@ -2064,7 +2064,7 @@
     "what": "Acima desse tamanho do dispositivo, heaps Metal vazios são devolvidos na hora. O play-main-mac.sh define 45% da memória do Mac (14,4 em 32 GB).",
     "gives": "A/B 11/12: no jogo o dispositivo segura 17–19 GiB, o orçamento é sempre excedido. Sem limiar de memória para o code 3 (falhas com 13,8–18,2 GiB, nenhuma até 19,1).",
     "not_gives": "Não limita a memória.",
-    "risks": "O script escreve «14,4» com vírgula numa localidade russa; o atof da ponte lê 14. O lançador sempre escreve com ponto.",
+    "risks": "O script escreve «14,4» com vírgula numa localidade russa; o atof da ponte lê 14. O ZverDVD sempre escreve com ponto.",
     "source": "metal-bridge.sh; ab_results seção 7"
    },
    "en-GB": {
@@ -2072,7 +2072,7 @@
     "what": "Above this device size, empty Metal heaps are returned at once. play-main-mac.sh sets 45% of the Mac's memory (14.4 on 32 GB).",
     "gives": "A/B 11 Dec: in game the device holds 17–19 GiB, the budget is always exceeded. No memory threshold for code 3 (failures at 13.8–18.2 GiB, none up to 19.1).",
     "not_gives": "Does not limit memory.",
-    "risks": "The script writes «14,4» with a comma in a Russian locale; the bridge's atof reads 14. The launcher always writes a point.",
+    "risks": "The script writes «14,4» with a comma in a Russian locale; the bridge's atof reads 14. ZverDVD always writes a point.",
     "source": "metal-bridge.sh; ab_results section 7"
    }
   },
@@ -2420,7 +2420,7 @@
    ],
    "ru": {
     "title": "Экспозиция по реальному времени",
-    "what": "Адаптация экспозиции (PS_CalculateExposure) по реальному времени кадра. forjavi-play.sh ставит 0, перебивая 1 из play-main-mac.sh.",
+    "what": "Адаптация экспозиции по реальному времени кадра. forjavi-play.sh ставит 0, перебивая 1 из play-main-mac.sh.",
     "gives": "Не измерено.",
     "not_gives": "—",
     "risks": "Картинка: скорость привыкания глаза при низком fps.",
@@ -2428,7 +2428,7 @@
    },
    "pt-BR": {
     "title": "Exposição em tempo real",
-    "what": "Adaptação de exposição (PS_CalculateExposure) pelo tempo real do quadro. O forjavi-play.sh define 0, por cima do 1 do play-main-mac.sh.",
+    "what": "Adaptação de exposição pelo tempo real do quadro. O forjavi-play.sh define 0, por cima do 1 do play-main-mac.sh.",
     "gives": "Não medido.",
     "not_gives": "—",
     "risks": "Imagem: a velocidade de adaptação do olho com fps baixo.",
@@ -2436,7 +2436,7 @@
    },
    "en-GB": {
     "title": "Real-time exposure",
-    "what": "Exposure adaptation (PS_CalculateExposure) by the real frame time. forjavi-play.sh sets 0, over play-main-mac.sh's 1.",
+    "what": "Exposure adaptation by the real frame time. forjavi-play.sh sets 0, over play-main-mac.sh's 1.",
     "gives": "Not measured.",
     "not_gives": "—",
     "risks": "Picture: how fast the eye adapts at low fps.",

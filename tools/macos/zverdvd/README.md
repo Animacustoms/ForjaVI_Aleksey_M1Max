@@ -1,93 +1,225 @@
-# ForjaVI Launcher (macOS)
+# ZverDVD
 
-Нативное приложение (SwiftUI, macOS 14+, Apple Silicon) поверх `tools/macos/forjavi-play.sh`. Скрипты оно не меняет: собирает переменные окружения и вызывает `tools/macos/forjavi-play.sh <профиль> '<Windows-путь exe>'` из корня репозитория. Так же запускаются забеги из терминала.
+ZverDVD is a native macOS app (SwiftUI) for starting the console runtime in this repository on an Apple Silicon Mac. It sets the switches, paths and profile in one window and then runs the repository's own launch script, `tools/macos/forjavi-play.sh`, from the repository root. A run started from ZverDVD is the same as one typed into Terminal: **Copy the command** gives you that exact command.
 
-## Сборка
+ZverDVD changes no scripts and no code. It only builds the environment the script is started with.
+
+ZverDVD contains no game files, and none come with the repository. You need your own copy of a console build.
+
+## Requirements
+
+| What | Notes |
+|---|---|
+| Apple Silicon Mac (M1 or newer) | Measured on an M1 Max with 32 GB. 16 GB runs out of GPU memory in the world. |
+| macOS 14 Sonoma or newer for ZverDVD itself | The runtime's one-step setup (`./setup.sh`) asks for macOS 15 Sequoia or newer. |
+| Rosetta 2 | `softwareupdate --install-rosetta` |
+| A built checkout of this repository | ZverDVD only starts what the checkout has built (see below). |
+| Wine | Built by `./setup.sh` from CrossOver's source into `target/wine-cx/`. |
+| Apple's Game Porting Toolkit | Free from developer.apple.com → Downloads. `./setup.sh` takes D3DMetal and the Metal shader converter from it. |
+| Xcode Command Line Tools, Homebrew, rustup | Needed to build the runtime. `./setup.sh` installs the rest (llvm, lld, mingw-w64…). |
+| Xcode (Swift 5.9+) | Only to build ZverDVD from source. |
+
+### The checkout ZverDVD needs
+
+ZverDVD checks for these before it lets you press **Play**, and says which one is missing:
 
 ```sh
-tools/macos/launcher/build.sh
-open tools/macos/launcher/build/ForjaLauncher.app
+./setup.sh                                   # once: Homebrew tools, Wine, D3DMetal (about an hour)
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
+sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 
-Что нужно: Xcode (Swift 5.9+, `xcstringstool` для строк). Сторонних зависимостей нет. `build.sh` делает `swift build -c release --arch arm64`, собирает `build/ForjaLauncher.app` (Info.plist, копия `flags.json`, строки из `Localizable.xcstrings`, скомпилированные `xcrun xcstringstool compile` в `ru.lproj`, `pt-BR.lproj`, `en-GB.lproj`) и подписывает его ad-hoc (`codesign -s -`), без аккаунта разработчика. `build/` и `.build/` в git не попадают.
+The full walk-through is in [docs/USAGE.md](../../../docs/USAGE.md).
 
-Пакет: библиотека `ForjaCore` (каталог, настройки, окружение, числа, языки, ползунок времени; без SwiftUI) и приложение `ForjaLauncher`. Тесты:
+## Installing a release build
+
+1. Download `ZverDVD.zip` from the release page and check it against the `.sha256` file next to it:
+   ```sh
+   shasum -a 256 -c ZverDVD.zip.sha256
+   ```
+2. Unzip it and move `ZverDVD.app` to Applications (or anywhere you like).
+3. Open it the first time as described in [Opening an unsigned app](#opening-an-unsigned-app).
+4. In **ZverDVD → Settings… (⌘,)**, choose **Repository folder**: the built checkout from the previous section. ZverDVD remembers it.
+
+## Building from source
 
 ```sh
-cd tools/macos/launcher && swift test
+cd <your checkout>
+tools/macos/zverdvd/build.sh
+open tools/macos/zverdvd/build/ZverDVD.app
 ```
 
-Тесты проверяют: числа в окружении всегда с точкой при любом языке и локали процесса (баг `METAL_BUDGET_GB=14,4`); `14,4` из поля ввода уходит как `14.4`; скорость времени при 10 fps (67% / 100% / 100% / 100%); выбор языка системы; полноту `Localizable.xcstrings` и `flags.json` на трёх языках; что каждый ключ, который спрашивает код, есть в каталоге строк; британскую орфографию в en-GB; загрузку старых настроек.
+`build.sh` does these steps:
+1. Runs `swift build -c release --arch arm64`.
+2. Puts the result together as `build/ZverDVD.app`: the app's `Info.plist`, a copy of `flags.json`, and the interface strings compiled with `xcrun xcstringstool` into `ru.lproj`, `pt-BR.lproj` and `en-GB.lproj`.
+3. Signs the app ad hoc (`codesign -s -`). No developer account is needed.
 
-Корень репозитория приложение находит само: поднимается от `.app` до папки с `tools/macos/forjavi-play.sh`. Каталог флагов читается из `tools/macos/launcher/flags.json` в репозитории, поэтому правка JSON не требует пересборки: достаточно перезапустить приложение. Копия внутри `.app` используется, только если файл в репозитории не найден.
+There are no third-party dependencies, and `build/` and `.build/` are not tracked by git.
 
-Скриншоты без записи экрана (окна рисуются вне экрана, игра не запускается):
+An app built inside the checkout finds the repository by itself: it walks up from the `.app` to the folder that holds `tools/macos/forjavi-play.sh`.
+
+Tests:
 
 ```sh
-tools/macos/launcher/build/ForjaLauncher.app/Contents/MacOS/ForjaLauncher --snapshot <папка> [--snapshot-exe <путь к exe>]
+cd tools/macos/zverdvd && swift test
 ```
 
-Пишет на каждом языке главное окно, справку ползунка времени, Extra flags и ⓘ одного флага, плюс главное окно на русском с шагом 0,1 с, Series X и бюджетом, введённым как «14,4».
+The package has two parts:
+- `ZverCore` is a library without SwiftUI: the flag catalogue, settings, the environment, numbers, languages and the time slider. The tests cover it.
+- `ZverDVD` is the app.
 
-## Языки
+## Opening an unsigned app
 
-Русский, португальский (Бразилия) и английский (британский). Язык выбирается в настройках приложения (⌘,) независимо от языка системы; по умолчанию — язык системы, если он один из трёх (любой португальский — pt-BR, любой английский — en-GB), иначе en-GB.
+ZverDVD is not signed with an Apple Developer ID and not notarised, so the first time you open it macOS says it cannot check it for malicious software.
 
-- Строки интерфейса — только в `Localizable.xcstrings`, в коде текста нет.
-- Описания флагов, пресетов, групп, правил и вариантов в `flags.json` — объекты `ru` / `pt-BR` / `en-GB`.
-- Числа на экране пишутся по языку (в ru и pt-BR — десятичная запятая), но всё, что уходит в окружение игры, пишется с точкой (`EnvNumber`), а введённое с запятой число флага приводится к точке.
+1. Double-click `ZverDVD.app`, and close the warning with **Done** (not **Move to Bin**).
+2. Open **System Settings → Privacy & Security**.
+3. Scroll to the **Security** section. You'll see a line saying ZverDVD was blocked. Click **Open Anyway**.
+4. Confirm with your password or Touch ID, then click **Open Anyway** once more.
 
-## Что в окне
+macOS remembers this choice. You only do it once for each copy of the app.
 
-- **Сведения о Mac.** Всё берётся из системы:
-  - модель: IORegistry `IODeviceTree:/product` → `product-name`;
-  - чип: `machdep.cpu.brand_string`;
-  - ядра CPU: `hw.perflevel0/1.physicalcpu`;
-  - ядра GPU: `AGXAccelerator` → `gpu-core-count`;
-  - память: `hw.memsize`;
-  - версия macOS;
-  - Metal: `MTLCreateSystemDefaultDevice().name` и `recommendedMaxWorkingSetSize`.
-- **Профиль консоли.**
-  - Series S — так идут все забеги; лаунчер ничего не передаёт, скрипт сам ставит `--console series-s`.
-  - Series X передаётся как `VICTORY_CONSOLE=series-x` (`forjavi-play.sh` берёт консоль оттуда с 82dacd49). На M1 Max не проверялась: экспериментально.
-  - Профиль `forjavi-play.sh`: recomendado / balanceado / baja / ultra-calidad.
-- **Графика.**
-  - `VICTORY_OUTPUT` и `VICTORY_UI_SIZE`: только режимы игры (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160).
-  - `VICTORY_RENDER_SIZE`: размеры той же формы, что выход, 0,5–2,0 от него, не больше 3840x2160. Экспериментально, в забегах не измерялся.
-  - `VICTORY_METAL_TEX_MIP_DROP`: 0–3, число отбрасываемых самых детальных мипов у больших текстур.
-- **Замедление времени** (`VICTORY_TIME_STEP_MAX`, наибольший шаг игрового времени за кадр; скорость = min(1, шаг × fps)).
-  - 0,1 с и 0,2 с передаются; 0,25 с — значение `play-main-mac.sh`, лаунчер его не передаёт, и команда остаётся как в забегах A/B.
-  - «Как на консоли» (1/15 с) неактивна: загрузчик принимает только значения больше 1/15, а пустое значение `play-main-mac.sh` отдаёт игре как есть, и она отвергает его с WARNING. Появится после этапа B (B7 в `legacy_cleanup.md`).
-  - ⓘ: что делает, калькулятор (свой средний fps → скорость игрового времени на каждой позиции) и «на практике».
-- **Пути.**
-  - exe игры — обязательно.
-  - `VICTORY_DATA_DIR` — сохранения, `<title id>/saves`.
-  - `VICTORY_CACHE_DIR` — шейдеры и пайплайны.
-  - Пустое поле — флаг не передаётся, работают пути по умолчанию: `%LOCALAPPDATA%\victory\{data,cache}` в `target/wineprefix-play`.
-  - Пути macOS переводятся в пути Wine: внутри `drive_c` префикса — `C:\…`, остальное — `Z:\…`.
-- **Пресет флагов** и окно **Extra flags.**
-  - Каталог `flags.json`: категории, статусы, группы, зависимости, правила конфликтов, пресеты.
-  - У каждого флага ⓘ: что делает / что даёт / что не даёт / риски / источник.
-  - Флаги «мёртв на Metal» и «пустой» по умолчанию скрыты.
-- **Запуск.**
-  - Проверки перед запуском: репозиторий, Wine (`target/wine-cx/bin/wine`), libmetalirconverter, `victory_metal.dll`/`.so`, `victory.exe`, exe игры, папки. Если что-то не найдено, кнопка «Играть» неактивна и показана причина.
-  - Живые `victory.exe`/`wineserver` — только предупреждение: скрипт сам ждёт их до 180 с.
-  - «Остановить»: `wineserver -k` для префикса, затем завершение скрипта.
-  - «Открыть папку логов»: `runs/` или `FORJA_LOG_DIR`.
-  - «Скопировать команду»: та же env-команда для терминала (запускать из корня репозитория).
+**Fallback.** If there is no **Open Anyway** button (it disappears after about an hour), remove the quarantine flag that the download put on the app. Then open it as usual:
 
-## Как флаг попадает в запуск
+```sh
+xattr -dr com.apple.quarantine /Applications/ZverDVD.app
+```
 
-- Флаг без значения в лаунчере не передаётся. Тогда работает значение скрипта (в окне серым: «скрипт: …») или самой программы.
-- Если выключить флаг, который ставит скрипт, передаётся `=0` (или `''` у списков вроде `CONCURRENT_PIPES`): `d()` в скриптах считает пустое значение заданным.
-- `CPU_TIMES`/`GPU_TIMES` включаются любым значением, поэтому «выкл.» значит «не передавать».
-- Группы с главным флагом (`MESH_PULL`, `STREAM_FAST`, синхронизация кучи) переключаются целиком.
-- Части `STREAM_FAST` наследуют его значение, если не заданы сами.
+Only do this for a copy whose SHA-256 you have checked.
 
-## Настройки
+## The window
 
-Хранятся в `~/Library/Application Support/ForjaLauncher/settings.json`. Переменные `VICTORY_*` и `FORJA_*` из окружения, в котором запущено приложение, игре не передаются: передаётся только то, что показано в команде.
+### This Mac
 
-## Статус
+This panel shows the model, chip, CPU and GPU core counts, memory, the macOS version, and the Metal device with its `recommendedMaxWorkingSetSize`. All of it is read from the system.
 
-Этап 1: каркас, три языка, ползунок времени. Каталог и пресеты предварительные до конца серии A/B. Этап 2: дозаполнить каталог и пресеты по итогам серии и перенести готовые конфигурации в профили.
+### Console profile: Series S / Series X
+
+The runtime can present itself as either console. The two differ in how much memory the title gets and how many GPU compute units it is told about.
+
+| Profile | What is passed | Status |
+|---|---|---|
+| **Xbox Series S** (default) | Nothing: the script passes `--console series-s` itself. | All measured runs use it. |
+| **Xbox Series X** | `VICTORY_CONSOLE=series-x` | More title memory (10 + 3.5 GiB) and 52 compute units. Not tested on the M1 Max, so treat it as experimental. |
+
+**Script profile** is the script's first argument:
+- `recomendado` is the default and the one measured.
+- `balanceado`, `baja` and `ultra-calidad` each bring defaults of their own.
+
+### Graphics
+
+| Setting | Variable | Notes |
+|---|---|---|
+| Output | `VICTORY_OUTPUT` | Only the title's own modes: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160. |
+| Interface | `VICTORY_UI_SIZE` | The size the HUD and subtitles are laid out for. Usually the same as the output. |
+| Render | `VICTORY_RENDER_SIZE` | The same shape as the output, 0.5–2.0 times its size, at most 3840x2160. Experimental, not measured. |
+| Textures | `VICTORY_METAL_TEX_MIP_DROP` | 0–3: large textures lose that many of their most detailed levels. 1 is "High". |
+
+### Game-time slow-down
+
+This slider sets `VICTORY_TIME_STEP_MAX`, the longest step of game time that one frame may count. While frames are shorter than the step, game time runs with the clock. When a frame takes longer than the step, game time slows down for that frame:
+
+speed = min(1, step × fps)
+
+| Position | Slows down below | Passed? |
+|---|---|---|
+| 0.25 s (default) | 4 fps | No, it's the script's own value. The command stays the same as the measured runs. |
+| 0.2 s | 5 fps | `VICTORY_TIME_STEP_MAX=0.2` |
+| 0.1 s | 10 fps | `VICTORY_TIME_STEP_MAX=0.1` |
+| As on the console (1/15 s) | 15 fps | Not available yet: it needs a fix in the launch script first. |
+
+- **Smaller steps** give smoother motion in heavy scenes. The catch is that timers, physics and AI fall behind the clock.
+- **The ⓘ button** has a calculator: type your average fps to see the game-time speed at each position.
+
+### Paths
+
+| Field | Variable | Empty means |
+|---|---|---|
+| **Game executable** (required) | the script's second argument | — |
+| **Data** (saves) | `VICTORY_DATA_DIR` | `%LOCALAPPDATA%\victory\data` in the Wine prefix `target/wineprefix-play` |
+| **Caches** (shaders, pipelines) | `VICTORY_CACHE_DIR` | `%LOCALAPPDATA%\victory\cache` in the same prefix |
+
+- **Path conversion.** You pick Mac paths. ZverDVD turns them into the paths Wine sees: `C:\…` inside the prefix's `drive_c`, `Z:\…` for anything else.
+- **Saves.** The data folder keeps one `<title id>/{saves, storage, temp}` folder per title. ZverDVD shows how many saves it finds there.
+- **Caches.** A new cache folder means the first run is cold: shaders are translated again.
+
+### Flag preset and Extra flags
+
+The switches ZverDVD knows are listed in `flags.json`, in Russian, Portuguese (Brazil) and English. For each one it gives:
+- category and status;
+- group and dependencies;
+- what it does, what it gives, what it doesn't give, its risks and its source.
+
+Presets:
+
+| Preset | What it is |
+|---|---|
+| **Recommended** (default) | The approved base from the A/B runs on the M1 Max. |
+| **Stable** | For now the same as Recommended. It will leave out the switches still suspected of the GPU page faults (code 3) once the A/B runs settle them. |
+| **Diagnostics** | Recommended plus the CPU/GPU timing lines the measurements are read from. |
+| **Custom** | Whatever you set yourself. |
+
+**Extra flags…** opens the full list:
+- **ⓘ** on any switch shows its card;
+- switches that are dead on Metal or empty are hidden until you tick **Show «dead on Metal» and «empty»**.
+
+How a switch reaches the run:
+- **No value in ZverDVD:** the switch is not passed. The script's value (shown in grey as "script: …") or the program's own default applies.
+- **Turning off a switch the script sets:** ZverDVD passes `=0`, or an empty value for lists. The scripts treat an empty value as set.
+- **Grouped switches:** a group with a main switch (`MESH_PULL`, `STREAM_FAST`, the heap sync) is switched as a whole. Parts of `STREAM_FAST` follow it unless set themselves.
+- **Numbers:** they always go into the environment with a decimal point, whatever the interface language. `14,4` typed into a field is passed as `14.4`.
+
+The catalogue is read from `tools/macos/zverdvd/flags.json` in the repository. To change it, edit the JSON and restart ZverDVD; no rebuild is needed. The copy inside the app is used only when the repository's file is not found.
+
+### Launch
+
+- **Checks.** Before a run ZverDVD checks for:
+  - the repository and Wine (`target/wine-cx/bin/wine`);
+  - the Metal shader converter;
+  - the bridge (`victory_metal.dll` / `.so`) and `victory.exe`;
+  - the game executable and the folders.
+
+  If anything is missing, **Play** is disabled and the reason is shown.
+- **A run still alive.** If an earlier `victory.exe` or `wineserver` is still running, ZverDVD only warns: the script itself waits for it for up to 180 s.
+- **Stop** ends the prefix's Wine server (`wineserver -k`), then the script.
+- **Copy the command** gives the same run as a Terminal command, to be run from the repository root.
+
+## Logs
+
+Every run writes one log to `runs/` in the repository, named `<yyyymmdd_hhmmss>_<profile>.log`. **Open the logs folder** opens it.
+
+The log begins with a header:
+- the commit;
+- when `victory.exe` and the Metal bridge were built;
+- the switches given from outside.
+
+After the header come the runtime's lines. With the Diagnostics preset these include the per-frame CPU/GPU timing lines.
+
+## Settings and languages
+
+- **Settings file:** `~/Library/Application Support/ZverDVD/settings.json`. On first start, ZverDVD reads the settings of the older launcher folder if there are any.
+- **Environment:** `VICTORY_*` variables from the environment ZverDVD was opened in are not passed to the run. Only what the command shows is passed.
+- **Settings window (⌘,):**
+  - **Interface language:** Russian, Portuguese (Brazil) or English (UK). The default follows the system: any Portuguese gives pt-BR, any English gives en-GB, anything else gives en-GB.
+  - **Repository folder**.
+
+## Screenshots without screen recording
+
+The windows are drawn off screen, and no game is started:
+
+```sh
+tools/macos/zverdvd/build/ZverDVD.app/Contents/MacOS/ZverDVD --snapshot <folder> [--snapshot-exe <path>]
+```
+
+For each language it writes:
+- the main window;
+- the time slider's help;
+- Extra flags;
+- one switch's ⓘ card.
+
+It also writes one Russian main window with a 0.1 s step, Series X and a budget typed as "14,4".
+
+## Licence
+
+GPL-3.0-or-later, like the rest of the repository.

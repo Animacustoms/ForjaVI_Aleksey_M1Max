@@ -133,11 +133,19 @@ struct MainView: View {
 
     private func dataNote(_ t: Loc) -> String {
         let base = model.settings.dataDir.isEmpty ? (model.defaultLocalAppData as NSString).appendingPathComponent("data") : model.settings.dataDir
-        let saves = (base as NSString).appendingPathComponent("<title id>/saves")
-        if let n = (try? FileManager.default.contentsOfDirectory(atPath: saves))?.filter({ !$0.hasPrefix(".") }).count {
-            return t("paths.data.saves", n)
+        // The data folder holds one <title id>/{saves, storage, temp} per title: count the saves of all of them.
+        let fm = FileManager.default
+        let titles = (try? fm.contentsOfDirectory(atPath: base))?.filter { !$0.hasPrefix(".") } ?? []
+        var found = false
+        var n = 0
+        for title in titles {
+            let saves = ((base as NSString).appendingPathComponent(title) as NSString).appendingPathComponent("saves")
+            if let files = try? fm.contentsOfDirectory(atPath: saves) {
+                found = true
+                n += files.filter { !$0.hasPrefix(".") }.count
+            }
         }
-        return t("paths.data.no_saves")
+        return found ? t("paths.data.saves", n) : t("paths.data.no_saves")
     }
 
     // MARK: Preset

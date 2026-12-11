@@ -100,19 +100,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Game exe"
+            "value": "Game executable"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "exe do jogo"
+            "value": "Executável do jogo"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "exe игры"
+            "value": "Путь к exe игры"
           }
         }
       }
@@ -238,19 +238,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "ForjaVI repository"
+            "value": "Repository"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Repositório ForjaVI"
+            "value": "Repositório"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Репозиторий ForjaVI"
+            "value": "Репозиторий"
           }
         }
       }
@@ -307,19 +307,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "<game exe>"
+            "value": "<game executable>"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "<exe do jogo>"
+            "value": "<executável do jogo>"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "<exe игры>"
+            "value": "<путь к exe игры>"
           }
         }
       }
@@ -376,19 +376,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "forjavi-play profile"
+            "value": "Script profile"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Perfil do forjavi-play"
+            "value": "Perfil do script"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Профиль forjavi-play"
+            "value": "Профиль скрипта"
           }
         }
       }
@@ -721,19 +721,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "A switch with no launcher value is not passed: the script's value (grey text) or the program's applies. Catalogue: %@"
+            "value": "A switch with no ZverDVD value is not passed: the script's value (grey text) or the program's applies. Catalogue: %@"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uma flag sem valor do lançador não é passada: vale o valor do script (texto cinza) ou do programa. Catálogo: %@"
+            "value": "Uma flag sem valor do ZverDVD não é passada: vale o valor do script (texto cinza) ou do programa. Catálogo: %@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Флаг без значения лаунчера не передаётся: работает значение скрипта (серый текст) или программы. Каталог: %@"
+            "value": "Флаг без значения ZverDVD не передаётся: работает значение скрипта (серый текст) или программы. Каталог: %@"
           }
         }
       }
@@ -1687,19 +1687,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; no <title id>/saves folder yet."
+            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; no saves folder yet."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; a pasta <title id>/saves ainda não existe."
+            "value": "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; ainda não há pasta saves."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; папки <title id>/saves пока нет."
+            "value": "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; папки saves пока нет."
           }
         }
       }
@@ -1733,19 +1733,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; saves in <title id>/saves: %ld."
+            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; saves found: %ld."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; saves em <title id>/saves: %ld."
+            "value": "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; saves encontrados: %ld."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; сохранений в <title id>/saves: %ld."
+            "value": "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; найдено сохранений: %ld."
           }
         }
       }
@@ -1756,19 +1756,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Game exe *"
+            "value": "Game executable *"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "exe do jogo *"
+            "value": "Executável do jogo *"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "exe игры *"
+            "value": "Путь к exe игры *"
           }
         }
       }
@@ -2515,19 +2515,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Game time slows down below %1$@ fps, so it almost always runs with the clock. It is the script's value (VICTORY_TIME_STEP_MAX=%2$@): the launcher does not pass it."
+            "value": "Game time slows down below %1$@ fps, so it almost always runs with the clock. It is the script's value (VICTORY_TIME_STEP_MAX=%2$@): ZverDVD does not pass it."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O tempo do jogo desacelera abaixo de %1$@ fps, ou seja, quase sempre anda como o real. É o valor do script (VICTORY_TIME_STEP_MAX=%2$@): o lançador não o passa."
+            "value": "O tempo do jogo desacelera abaixo de %1$@ fps, ou seja, quase sempre anda como o real. É o valor do script (VICTORY_TIME_STEP_MAX=%2$@): o ZverDVD não o passa."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Игровое время замедляется ниже %1$@ fps, то есть почти всегда идёт как реальное. Это значение скрипта (VICTORY_TIME_STEP_MAX=%2$@): лаунчер его не передаёт."
+            "value": "Игровое время замедляется ниже %1$@ fps, то есть почти всегда идёт как реальное. Это значение скрипта (VICTORY_TIME_STEP_MAX=%2$@): ZverDVD его не передаёт."
           }
         }
       }
