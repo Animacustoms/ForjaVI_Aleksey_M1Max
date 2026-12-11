@@ -474,13 +474,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         // long runs, and a share of ranges gave one worker most of the slots (or, with
                         // fewer than four ranges, this thread all of them).
                         let workers = rayon::current_num_threads().clamp(1, 6);
-                        // mac (`VICTORY_METAL_HEAP_SYNC_FAST=1`, `metal::ranges_fast`): compared first,
-                        // and the changed slots shared out, not the told ones.
-                        let fast = metal::ranges_fast();
-                        let parts = if !fast && slots_n >= 4096 && workers > 1 { slot_shares(&ranges, slots_n, workers) } else { Vec::new() };
-                        if fast {
-                            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
-                        } else if parts.len() > 1 {
+                        let parts = if slots_n >= 4096 && workers > 1 { slot_shares(&ranges, slots_n, workers) } else { Vec::new() };
+                        if parts.len() > 1 {
                             use rayon::prelude::*;
                             parts.par_iter().for_each(|slice| {
                                 twin.sync_ranges(slice, start, step);
@@ -525,11 +520,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             at = seg_end.max(at + 1);
                         }
                     }
-                    if metal::ranges_fast() {
-                        // mac (`VICTORY_METAL_HEAP_SYNC_FAST=1`): as for the told slots above.
-                        let slots_n = ranges.iter().map(|&(first, last)| u64::from(last - first)).sum();
-                        twin.sync_ranges_parallel(&ranges, slots_n, start, step);
-                    } else if ranges.len() >= 4 {
+                    if ranges.len() >= 4 {
                         use rayon::prelude::*;
                         let workers = rayon::current_num_threads().clamp(1, 6);
                         let chunk = ranges.len().div_ceil(workers);
